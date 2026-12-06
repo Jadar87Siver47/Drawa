@@ -1,0 +1,856 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use mlua::{
+    Error, FromLua, Function, IntoLua, Lua, MetaMethod, Table, UserData, UserDataMethods, Value,
+    Variadic,
+};
+
+use crate::shader::codegen::{MAX_TEXTURES, MAX_UNIFORMS, generate};
+use crate::shader::types::{
+    Arena, BinaryOp, Builtin, Expr, Func, Node, Ty, UnaryOp, Uniform, swizzle_index,
+};
+
+type SharedArena = Rc<RefCell<Arena>>;
+
+#[derive(Clone, Debug)]
+pub struct TextureBinding {
+    pub name: String,
+    pub source: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShaderSpec {
+    name: String,
+    uniforms: Vec<Uniform>,
+    textures: Vec<TextureBinding>,
+    values: Vec<[f32; 4]>,
+    glsl: String,
+}
+
+impl ShaderSpec {
+    pub fn raw(name: String, glsl: String) -> Self {
+        Self {
+            name,
+            uniforms: Vec::new(),
+            textures: Vec::new(),
+            values: Vec::new(),
+            glsl,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn uniforms(&self) -> &[Uniform] {
+        &self.uniforms
+    }
+
+    pub fn textures(&self) -> &[TextureBinding] {
+        &self.textures
+    }
+
+    pub fn values(&self) -> &[[f32; 4]] {
+        &self.values
+    }
+
+    pub fn values_mut(&mut self) -> &mut [[f32; 4]] {
+        &mut self.values
+    }
+
+    pub fn glsl(&self) -> &str {
+        &self.glsl
+    }
+
+    pub fn set_uniform(&mut self, name: &str, values: [f32; 4]) -> bool {
+        let Some(slot) = self.uniforms.iter().position(|u| u.name == name) else {
+            return false;
+        };
+        self.values[slot] = values;
+        true
+    }
+}
+
+#[derive(Clone)]
+struct ExprHandle {
+    arena: SharedArena,
+    expr: Expr,
+}
+
+struct ShaderEnv {
+    arena: SharedArena,
+    textures: Rc<HashMap<String, usize>>,
+}
+
+struct UniformProxy {
+    arena: SharedArena,
+    slots: Rc<HashMap<String, (usize, Ty)>>,
+}
+
+fn runtime<T>(message: impl Into<String>) -> mlua::Result<T> {
+    Err(Error::RuntimeError(message.into()))
+}
+
+fn expr_value(lua: &Lua, arena: &SharedArena, expr: Expr) -> mlua::Result<Value> {
+    ExprHandle {
+        arena: arena.clone(),
+        expr,
+    }
+    .into_lua(lua)
+}
+
+fn number_value(value: &Value) -> Option<f32> {
+    if let Some(n) = value.as_number() {
+        return Some(n as f32);
+    }
+    value.as_integer().map(|i| i as f32)
+}
+
+fn to_expr(_lua: &Lua, value: Value, arena: &SharedArena) -> mlua::Result<Expr> {
+    if let Some(n) = number_value(&value) {
+        return Ok(arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![n])));
+    }
+    if let Some(flag) = value.as_boolean() {
+        return Ok(arena
+            .borrow_mut()
+            .add(Node::Const(Ty::Bool, vec![if flag { 1.0 } else { 0.0 }])));
+    }
+    if let Some(ud) = value.as_userdata() {
+        let handle = ud.borrow::<ExprHandle>()?;
+        if !Rc::ptr_eq(&handle.arena, arena) {
+            return runtime("shader expression belongs to a different shader");
+        }
+        return Ok(handle.expr);
+    }
+    if let Some(table) = value.as_table() {
+        let mut args = Vec::new();
+        for item in table.clone().sequence_values::<Value>() {
+            args.push(to_expr(_lua, item?, arena)?);
+        }
+        if (1..=4).contains(&args.len()) {
+            let ty = Ty::from_components(args.len()).unwrap();
+            return Ok(arena.borrow_mut().add(Node::Construct(ty, args)));
+        }
+        return runtime("shader table must contain 1 to 4 numeric components");
+    }
+    runtime("expected shader expression, number, or numeric table")
+}
+
+fn binary_expr(
+    lua: &Lua,
+    args: (Value, Value),
+    arena: &SharedArena,
+    op: BinaryOp,
+) -> mlua::Result<Value> {
+    let lhs = to_expr(lua, args.0, arena)?;
+    let rhs = to_expr(lua, args.1, arena)?;
+    let expr = arena.borrow_mut().add(Node::Binary(op, lhs, rhs));
+    expr_value(lua, arena, expr)
+}
+
+impl UserData for ExprHandle {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_function(MetaMethod::Add, |lua, args: (Value, Value)| {
+            let arena = match args.0.as_userdata() {
+                Some(ud) => ud.borrow::<ExprHandle>()?.arena.clone(),
+                None => match args.1.as_userdata() {
+                    Some(ud) => ud.borrow::<ExprHandle>()?.arena.clone(),
+                    None => return runtime("shader expression required"),
+                },
+            };
+            binary_expr(lua, args, &arena, BinaryOp::Add)
+        });
+        methods.add_meta_function(MetaMethod::Sub, |lua, args: (Value, Value)| {
+            let arena = match args.0.as_userdata() {
+                Some(ud) => ud.borrow::<ExprHandle>()?.arena.clone(),
+                None => match args.1.as_userdata() {
+                    Some(ud) => ud.borrow::<ExprHandle>()?.arena.clone(),
+                    None => return runtime("shader expression required"),
+                },
+            };
+            binary_expr(lua, args, &arena, BinaryOp::Sub)
+        });
+        methods.add_meta_function(MetaMethod::Mul, |lua, args: (Value, Value)| {
+            let arena = match args.0.as_userdata() {
+                Some(ud) => ud.borrow::<ExprHandle>()?.arena.clone(),
+                None => match args.1.as_userdata() {
+                    Some(ud) => ud.borrow::<ExprHandle>()?.arena.clone(),
+                    None => return runtime("shader expression required"),
+                },
+            };
+            binary_expr(lua, args, &arena, BinaryOp::Mul)
+        });
+        methods.add_meta_function(MetaMethod::Div, |lua, args: (Value, Value)| {
+            let arena = match args.0.as_userdata() {
+                Some(ud) => ud.borrow::<ExprHandle>()?.arena.clone(),
+                None => match args.1.as_userdata() {
+                    Some(ud) => ud.borrow::<ExprHandle>()?.arena.clone(),
+                    None => return runtime("shader expression required"),
+                },
+            };
+            binary_expr(lua, args, &arena, BinaryOp::Div)
+        });
+        methods.add_meta_function(MetaMethod::Mod, |lua, args: (Value, Value)| {
+            let arena = match args.0.as_userdata() {
+                Some(ud) => ud.borrow::<ExprHandle>()?.arena.clone(),
+                None => match args.1.as_userdata() {
+                    Some(ud) => ud.borrow::<ExprHandle>()?.arena.clone(),
+                    None => return runtime("shader expression required"),
+                },
+            };
+            binary_expr(lua, args, &arena, BinaryOp::Mod)
+        });
+        methods.add_meta_function(MetaMethod::Unm, |lua, value: Value| {
+            let arena = value
+                .as_userdata()
+                .ok_or_else(|| Error::RuntimeError("shader expression required".into()))?
+                .borrow::<ExprHandle>()?
+                .arena
+                .clone();
+            let inner = to_expr(lua, value, &arena)?;
+            let expr = arena.borrow_mut().add(Node::Unary(UnaryOp::Neg, inner));
+            expr_value(lua, &arena, expr)
+        });
+        methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
+            let ty = this
+                .arena
+                .borrow()
+                .ty(this.expr)
+                .map_err(Error::RuntimeError)?;
+            let mut indices = Vec::new();
+            for ch in key.chars() {
+                indices.push(swizzle_index(ty, ch).ok_or_else(|| {
+                    Error::RuntimeError(format!("invalid swizzle '{}' for {}", key, ty.glsl()))
+                })?);
+            }
+            if indices.is_empty() || indices.len() > 4 {
+                return runtime("swizzle must contain 1 to 4 components");
+            }
+            let expr = this
+                .arena
+                .borrow_mut()
+                .add(Node::Swizzle(this.expr, indices));
+            expr_value(lua, &this.arena, expr)
+        });
+    }
+}
+
+fn make_fn<F>(lua: &Lua, f: F) -> mlua::Result<Value>
+where
+    F: Fn(&Lua, Variadic<Value>) -> mlua::Result<Value> + 'static,
+{
+    lua.create_function(f)?.into_lua(lua)
+}
+
+fn func_value(lua: &Lua, arena: &SharedArena, func: Func, arity: usize) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        if args.len() != arity {
+            return runtime(format!("{} expects {} arguments", func.glsl(), arity));
+        }
+        let mut exprs = Vec::new();
+        for arg in args {
+            exprs.push(to_expr(lua, arg, &arena)?);
+        }
+        let expr = arena.borrow_mut().add(Node::Call(func, exprs));
+        expr_value(lua, &arena, expr)
+    })
+}
+
+fn compare_value(lua: &Lua, arena: &SharedArena, op: BinaryOp) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        if args.len() != 2 {
+            return runtime("comparison expects two arguments");
+        }
+        let lhs = to_expr(lua, args[0].clone(), &arena)?;
+        let rhs = to_expr(lua, args[1].clone(), &arena)?;
+        let expr = arena.borrow_mut().add(Node::Binary(op, lhs, rhs));
+        arena.borrow().ty(expr).map_err(Error::RuntimeError)?;
+        expr_value(lua, &arena, expr)
+    })
+}
+
+fn constructor_value(lua: &Lua, arena: &SharedArena, ty: Ty) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        let mut exprs = Vec::new();
+        for arg in args {
+            exprs.push(to_expr(lua, arg, &arena)?);
+        }
+        let expr = arena.borrow_mut().add(Node::Construct(ty, exprs));
+        arena.borrow().ty(expr).map_err(Error::RuntimeError)?;
+        expr_value(lua, &arena, expr)
+    })
+}
+
+fn texture_value(
+    lua: &Lua,
+    arena: &SharedArena,
+    textures: &Rc<HashMap<String, usize>>,
+    linear: bool,
+) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    let textures = textures.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        let (slot, coord_arg) = match args.as_slice() {
+            [] => (None, None),
+            [Value::String(name)] => {
+                let name = name.to_str()?.to_string();
+                let slot = textures.get(&name).copied().ok_or_else(|| {
+                    Error::RuntimeError(format!("unknown shader texture '{}'", name))
+                })?;
+                (Some(slot), None)
+            }
+            [arg] => (None, Some(arg.clone())),
+            [Value::String(name), arg] => {
+                let name = name.to_str()?.to_string();
+                let slot = textures.get(&name).copied().ok_or_else(|| {
+                    Error::RuntimeError(format!("unknown shader texture '{}'", name))
+                })?;
+                (Some(slot), Some(arg.clone()))
+            }
+            _ => return runtime("tex expects [texture], [uv] or [texture, uv]"),
+        };
+        let coord = if let Some(arg) = coord_arg {
+            to_expr(lua, arg, &arena)?
+        } else {
+            arena.borrow_mut().add(Node::Builtin(Builtin::Uv))
+        };
+        let expr = arena.borrow_mut().add(Node::Texture(coord, slot, linear));
+        arena.borrow().ty(expr).map_err(Error::RuntimeError)?;
+        expr_value(lua, &arena, expr)
+    })
+}
+
+fn saturate_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        if args.len() != 1 {
+            return runtime("sat expects one argument");
+        }
+        let value = to_expr(lua, args[0].clone(), &arena)?;
+        let zero = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![0.0]));
+        let one = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![1.0]));
+        let expr = arena
+            .borrow_mut()
+            .add(Node::Call(Func::Clamp, vec![value, zero, one]));
+        expr_value(lua, &arena, expr)
+    })
+}
+
+fn sum_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        if args.len() != 2 {
+            return runtime("sum expects count and function");
+        }
+        let count = number_value(&args[0])
+            .ok_or_else(|| Error::RuntimeError("sum count must be a number".into()))?
+            as usize;
+        if count > 64 {
+            return runtime("sum count must be at most 64");
+        }
+        let func = Function::from_lua(args[1].clone(), lua)?;
+        let mut acc = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![0.0]));
+        for i in 0..count {
+            let index = arena
+                .borrow_mut()
+                .add(Node::Const(Ty::Scalar, vec![i as f32]));
+            let item = expr_value(lua, &arena, index)?;
+            let value: Value = func.call(item)?;
+            let expr = to_expr(lua, value, &arena)?;
+            acc = arena
+                .borrow_mut()
+                .add(Node::Binary(BinaryOp::Add, acc, expr));
+        }
+        expr_value(lua, &arena, acc)
+    })
+}
+
+fn range_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        if !(2..=3).contains(&args.len()) {
+            return runtime("range expects start, stop, [step] or count and function");
+        }
+        if let Some(func) = args.get(1).and_then(Value::as_function) {
+            let count = number_value(&args[0])
+                .ok_or_else(|| Error::RuntimeError("range count must be a number".into()))?
+                as usize;
+            if count > 64 {
+                return runtime("range count must be at most 64");
+            }
+            let mut acc = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![0.0]));
+            for i in 0..count {
+                let index = arena
+                    .borrow_mut()
+                    .add(Node::Const(Ty::Scalar, vec![i as f32]));
+                let item = expr_value(lua, &arena, index)?;
+                let value: Value = func.call(item)?;
+                let expr = to_expr(lua, value, &arena)?;
+                acc = arena
+                    .borrow_mut()
+                    .add(Node::Binary(BinaryOp::Add, acc, expr));
+            }
+            return expr_value(lua, &arena, acc);
+        }
+        let start = number_value(&args[0])
+            .ok_or_else(|| Error::RuntimeError("range start must be a number".into()))?;
+        let stop = number_value(&args[1])
+            .ok_or_else(|| Error::RuntimeError("range stop must be a number".into()))?;
+        let step = args.get(2).and_then(number_value).unwrap_or(1.0);
+        if step == 0.0 {
+            return runtime("range step must not be zero");
+        }
+        let mut values = Vec::new();
+        let mut current = start;
+        let limit = 64;
+        while ((step > 0.0 && current < stop) || (step < 0.0 && current > stop))
+            && values.len() < limit
+        {
+            values.push(current);
+            current += step;
+        }
+        let mut items = Vec::with_capacity(values.len());
+        for value in values {
+            items.push(arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![value])));
+        }
+        let table = lua.create_table_with_capacity(items.len(), 0)?;
+        for (index, item) in items.into_iter().enumerate() {
+            table.set(index + 1, expr_value(lua, &arena, item)?)?;
+        }
+        Ok(Value::Table(table))
+    })
+}
+
+fn copy_args(lua: &Lua, arena: &SharedArena, args: Vec<Value>) -> mlua::Result<Vec<Expr>> {
+    let mut exprs = Vec::with_capacity(args.len());
+    for arg in args {
+        exprs.push(to_expr(lua, arg, arena)?);
+    }
+    Ok(exprs)
+}
+
+fn component_call_value(
+    lua: &Lua,
+    arena: &SharedArena,
+    func: Func,
+    passthrough: bool,
+) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        let exprs = copy_args(lua, &arena, args)?;
+        if !exprs.is_empty()
+            && !exprs
+                .iter()
+                .all(|expr| arena.borrow().ty(*expr).is_ok_and(|ty| ty == Ty::Scalar))
+        {
+            let ty = arena.borrow().ty(exprs[0]).map_err(Error::RuntimeError)?;
+            if ty.is_vector()
+                && (exprs.len() == 1
+                    || (passthrough
+                        && exprs[1..].iter().all(|expr| {
+                            arena
+                                .borrow()
+                                .ty(*expr)
+                                .is_ok_and(|other| other == ty || other == Ty::Scalar)
+                        })))
+            {
+                let expr = arena.borrow_mut().add(Node::Call(func, exprs));
+                arena.borrow().ty(expr).map_err(Error::RuntimeError)?;
+                return expr_value(lua, &arena, expr);
+            }
+            let mut components = Vec::with_capacity(ty.components());
+            for index in 0..ty.components() {
+                let mut call_args = Vec::with_capacity(exprs.len());
+                for expr in &exprs {
+                    let other = arena.borrow().ty(*expr).map_err(Error::RuntimeError)?;
+                    if other == Ty::Scalar {
+                        call_args.push(*expr);
+                    } else if other == ty {
+                        call_args.push(
+                            arena
+                                .borrow_mut()
+                                .add(Node::Swizzle(*expr, vec![index as u8])),
+                        );
+                    } else {
+                        return runtime(format!(
+                            "{} expects matching vector or scalar arguments",
+                            func.glsl()
+                        ));
+                    }
+                }
+                components.push(arena.borrow_mut().add(Node::Call(func, call_args)));
+            }
+            let expr = arena.borrow_mut().add(Node::Construct(ty, components));
+            arena.borrow().ty(expr).map_err(Error::RuntimeError)?;
+            return expr_value(lua, &arena, expr);
+        }
+        let expr = arena.borrow_mut().add(Node::Call(func, exprs));
+        arena.borrow().ty(expr).map_err(Error::RuntimeError)?;
+        expr_value(lua, &arena, expr)
+    })
+}
+
+fn func_or_component_value(
+    lua: &Lua,
+    arena: &SharedArena,
+    func: Func,
+    arity: usize,
+) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        if args.len() != arity {
+            return runtime(format!("{} expects {} arguments", func.glsl(), arity));
+        }
+        let exprs = copy_args(lua, &arena, args)?;
+        let first = arena.borrow().ty(exprs[0]).map_err(Error::RuntimeError)?;
+        if first.is_vector() {
+            let mut components = Vec::with_capacity(first.components());
+            for index in 0..first.components() {
+                let mut call_args = Vec::with_capacity(exprs.len());
+                for expr in &exprs {
+                    let ty = arena.borrow().ty(*expr).map_err(Error::RuntimeError)?;
+                    if ty == Ty::Scalar {
+                        call_args.push(*expr);
+                    } else if ty == first {
+                        call_args.push(
+                            arena
+                                .borrow_mut()
+                                .add(Node::Swizzle(*expr, vec![index as u8])),
+                        );
+                    } else {
+                        return runtime(format!(
+                            "{} expects matching vector or scalar arguments",
+                            func.glsl()
+                        ));
+                    }
+                }
+                components.push(arena.borrow_mut().add(Node::Call(func, call_args)));
+            }
+            let expr = arena.borrow_mut().add(Node::Construct(first, components));
+            arena.borrow().ty(expr).map_err(Error::RuntimeError)?;
+            return expr_value(lua, &arena, expr);
+        }
+        let expr = arena.borrow_mut().add(Node::Call(func, exprs));
+        arena.borrow().ty(expr).map_err(Error::RuntimeError)?;
+        expr_value(lua, &arena, expr)
+    })
+}
+
+fn builtin_value(lua: &Lua, arena: &SharedArena, builtin: Builtin) -> mlua::Result<Value> {
+    let expr = arena.borrow_mut().add(Node::Builtin(builtin));
+    expr_value(lua, arena, expr)
+}
+
+impl UserData for ShaderEnv {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
+            match key.as_str() {
+                "uv" => builtin_value(lua, &this.arena, Builtin::Uv),
+                "pixel" => builtin_value(lua, &this.arena, Builtin::Pixel),
+                "resolution" => builtin_value(lua, &this.arena, Builtin::Resolution),
+                "time" => builtin_value(lua, &this.arena, Builtin::Time),
+                "delta" => builtin_value(lua, &this.arena, Builtin::Delta),
+                "vec2" | "v2" => constructor_value(lua, &this.arena, Ty::Vec2),
+                "vec3" | "v3" => constructor_value(lua, &this.arena, Ty::Vec3),
+                "vec4" | "v4" => constructor_value(lua, &this.arena, Ty::Vec4),
+                "tex" | "sample" => texture_value(lua, &this.arena, &this.textures, false),
+                "texlinear" | "samplelinear" => {
+                    texture_value(lua, &this.arena, &this.textures, true)
+                }
+                "sin" => component_call_value(lua, &this.arena, Func::Sin, false),
+                "cos" => component_call_value(lua, &this.arena, Func::Cos, false),
+                "tan" => component_call_value(lua, &this.arena, Func::Tan, false),
+                "atan2" => func_or_component_value(lua, &this.arena, Func::Atan, 2),
+                "abs" => component_call_value(lua, &this.arena, Func::Abs, false),
+                "sign" => component_call_value(lua, &this.arena, Func::Sign, false),
+                "floor" => component_call_value(lua, &this.arena, Func::Floor, false),
+                "ceil" => component_call_value(lua, &this.arena, Func::Ceil, false),
+                "fract" => component_call_value(lua, &this.arena, Func::Fract, false),
+                "sqrt" => component_call_value(lua, &this.arena, Func::Sqrt, false),
+                "exp" => component_call_value(lua, &this.arena, Func::Exp, false),
+                "log" => component_call_value(lua, &this.arena, Func::Log, false),
+                "pow" => func_or_component_value(lua, &this.arena, Func::Pow, 2),
+                "min" => func_or_component_value(lua, &this.arena, Func::Min, 2),
+                "max" => func_or_component_value(lua, &this.arena, Func::Max, 2),
+                "clamp" => func_or_component_value(lua, &this.arena, Func::Clamp, 3),
+                "mix" | "lerp" => func_value(lua, &this.arena, Func::Mix, 3),
+                "smoothstep" => func_value(lua, &this.arena, Func::Smoothstep, 3),
+                "step" => func_value(lua, &this.arena, Func::Step, 2),
+                "dot" => func_value(lua, &this.arena, Func::Dot, 2),
+                "cross" => func_value(lua, &this.arena, Func::Cross, 2),
+                "length" | "len" => func_value(lua, &this.arena, Func::Length, 1),
+                "distance" => func_value(lua, &this.arena, Func::Distance, 2),
+                "normalize" => func_value(lua, &this.arena, Func::Normalize, 1),
+                "reflect" => func_value(lua, &this.arena, Func::Reflect, 2),
+                "sat" | "saturate" => saturate_value(lua, &this.arena),
+                "eq" => compare_value(lua, &this.arena, BinaryOp::Eq),
+                "ne" => compare_value(lua, &this.arena, BinaryOp::Ne),
+                "lt" => compare_value(lua, &this.arena, BinaryOp::Lt),
+                "lte" => compare_value(lua, &this.arena, BinaryOp::Le),
+                "gt" => compare_value(lua, &this.arena, BinaryOp::Gt),
+                "gte" => compare_value(lua, &this.arena, BinaryOp::Ge),
+                "select" | "sel" => func_value(lua, &this.arena, Func::Select, 3),
+                "sum" => sum_value(lua, &this.arena),
+                "range" => range_value(lua, &this.arena),
+                _ => runtime(format!("unknown shader field '{}'", key)),
+            }
+        });
+    }
+}
+
+impl UserData for UniformProxy {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
+            let slot = this
+                .slots
+                .get(&key)
+                .ok_or_else(|| Error::RuntimeError(format!("unknown uniform '{}'", key)))?;
+            let expr = this.arena.borrow_mut().add(Node::Uniform(slot.0, slot.1));
+            expr_value(lua, &this.arena, expr)
+        });
+    }
+}
+
+fn uniform_value(value: Value) -> mlua::Result<(Ty, [f32; 4])> {
+    if let Some(n) = number_value(&value) {
+        return Ok((Ty::Scalar, [n, 0.0, 0.0, 0.0]));
+    }
+    if let Some(table) = value.as_table() {
+        let mut values = [0.0; 4];
+        let mut count = 0;
+        for item in table.clone().sequence_values::<Value>() {
+            if count >= 4 {
+                return runtime("uniform vector must have 2 to 4 components");
+            }
+            values[count] = number_value(&item?)
+                .ok_or_else(|| Error::RuntimeError("uniform component must be a number".into()))?;
+            count += 1;
+        }
+        if !(2..=4).contains(&count) {
+            return runtime("uniform vector must have 2 to 4 components");
+        }
+        return Ok((Ty::from_components(count).unwrap(), values));
+    }
+    runtime("uniform default must be a number or numeric table")
+}
+
+fn resolve_shader_name(
+    lua: &Lua,
+    arena: &SharedArena,
+    slots: &HashMap<String, (usize, Ty)>,
+    textures: &Rc<HashMap<String, usize>>,
+    key: &str,
+) -> mlua::Result<Option<Value>> {
+    let value = match key {
+        "uv" => builtin_value(lua, arena, Builtin::Uv)?,
+        "pixel" => builtin_value(lua, arena, Builtin::Pixel)?,
+        "resolution" => builtin_value(lua, arena, Builtin::Resolution)?,
+        "time" => builtin_value(lua, arena, Builtin::Time)?,
+        "delta" => builtin_value(lua, arena, Builtin::Delta)?,
+        "vec2" | "v2" => constructor_value(lua, arena, Ty::Vec2)?,
+        "vec3" | "v3" => constructor_value(lua, arena, Ty::Vec3)?,
+        "vec4" | "v4" => constructor_value(lua, arena, Ty::Vec4)?,
+        "tex" | "sample" => texture_value(lua, arena, textures, false)?,
+        "texlinear" | "samplelinear" => texture_value(lua, arena, textures, true)?,
+        "sin" => component_call_value(lua, arena, Func::Sin, false)?,
+        "cos" => component_call_value(lua, arena, Func::Cos, false)?,
+        "tan" => component_call_value(lua, arena, Func::Tan, false)?,
+        "atan" | "atan2" => func_or_component_value(lua, arena, Func::Atan, 2)?,
+        "abs" => component_call_value(lua, arena, Func::Abs, false)?,
+        "sign" => component_call_value(lua, arena, Func::Sign, false)?,
+        "floor" => component_call_value(lua, arena, Func::Floor, false)?,
+        "ceil" => component_call_value(lua, arena, Func::Ceil, false)?,
+        "fract" => component_call_value(lua, arena, Func::Fract, false)?,
+        "sqrt" => component_call_value(lua, arena, Func::Sqrt, false)?,
+        "exp" => component_call_value(lua, arena, Func::Exp, false)?,
+        "log" => component_call_value(lua, arena, Func::Log, false)?,
+        "pow" => func_or_component_value(lua, arena, Func::Pow, 2)?,
+        "min" => func_or_component_value(lua, arena, Func::Min, 2)?,
+        "max" => func_or_component_value(lua, arena, Func::Max, 2)?,
+        "clamp" => func_or_component_value(lua, arena, Func::Clamp, 3)?,
+        "mix" | "lerp" => func_value(lua, arena, Func::Mix, 3)?,
+        "smoothstep" => func_value(lua, arena, Func::Smoothstep, 3)?,
+        "step" => func_value(lua, arena, Func::Step, 2)?,
+        "dot" => func_value(lua, arena, Func::Dot, 2)?,
+        "cross" => func_value(lua, arena, Func::Cross, 2)?,
+        "length" | "len" => func_value(lua, arena, Func::Length, 1)?,
+        "distance" => func_value(lua, arena, Func::Distance, 2)?,
+        "normalize" => func_value(lua, arena, Func::Normalize, 1)?,
+        "reflect" => func_value(lua, arena, Func::Reflect, 2)?,
+        "sat" | "saturate" => saturate_value(lua, arena)?,
+        "eq" => compare_value(lua, arena, BinaryOp::Eq)?,
+        "ne" => compare_value(lua, arena, BinaryOp::Ne)?,
+        "lt" => compare_value(lua, arena, BinaryOp::Lt)?,
+        "lte" => compare_value(lua, arena, BinaryOp::Le)?,
+        "gt" => compare_value(lua, arena, BinaryOp::Gt)?,
+        "gte" => compare_value(lua, arena, BinaryOp::Ge)?,
+        "select" | "sel" => func_value(lua, arena, Func::Select, 3)?,
+        "sum" => sum_value(lua, arena)?,
+        "range" => range_value(lua, arena)?,
+        _ => {
+            if let Some(slot) = slots.get(key) {
+                let expr = arena.borrow_mut().add(Node::Uniform(slot.0, slot.1));
+                expr_value(lua, arena, expr)?
+            } else {
+                return Ok(None);
+            }
+        }
+    };
+    Ok(Some(value))
+}
+
+fn sanitize_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
+        out.insert(0, 'u');
+    }
+    out
+}
+
+pub fn compile_shader(lua: &Lua, name: String, spec: Table) -> mlua::Result<ShaderSpec> {
+    let mut uniforms = Vec::new();
+    let mut slots = HashMap::new();
+    let mut textures = Vec::new();
+    let mut texture_slots = HashMap::new();
+
+    if let Some(table) = spec.get::<Option<Table>>("textures")? {
+        for entry in table.pairs::<String, Value>() {
+            let (key, value) = entry?;
+            if texture_slots.contains_key(&key) {
+                return runtime(format!("duplicate texture '{}'", key));
+            }
+            if textures.len() >= MAX_TEXTURES {
+                return runtime(format!("too many textures: maximum is {}", MAX_TEXTURES));
+            }
+            let source = match value {
+                Value::String(source) => source.to_str()?.to_string(),
+                _ => return runtime("texture source must be \"source\""),
+            };
+            if source != "source" {
+                return runtime("texture source must be \"source\"");
+            }
+            texture_slots.insert(key.clone(), textures.len());
+            textures.push(TextureBinding { name: key, source });
+        }
+    }
+
+    if let Some(table) = spec.get::<Option<Table>>("uniforms")? {
+        for entry in table.pairs::<String, Value>() {
+            let (key, value) = entry?;
+            if slots.contains_key(&key) {
+                return runtime(format!("duplicate uniform '{}'", key));
+            }
+            if uniforms.len() >= MAX_UNIFORMS {
+                return runtime(format!("too many uniforms: maximum is {}", MAX_UNIFORMS));
+            }
+            let (ty, default) = uniform_value(value)?;
+            let slot = uniforms.len();
+            uniforms.push(Uniform {
+                name: key.clone(),
+                glsl_name: sanitize_name(&key),
+                ty,
+                default,
+            });
+            slots.insert(key, (slot, ty));
+        }
+    }
+
+    let frag: Function = spec.get("frag")?;
+    let arena = Rc::new(RefCell::new(Arena::default()));
+    let texture_slots = Rc::new(texture_slots);
+    let env = ShaderEnv {
+        arena: arena.clone(),
+        textures: texture_slots.clone(),
+    };
+    let slots = Rc::new(slots);
+    let proxy = UniformProxy {
+        arena: arena.clone(),
+        slots: slots.clone(),
+    };
+
+    let env_table = lua.create_table()?;
+    let globals = lua.globals();
+    let arena_for_env = arena.clone();
+    let slots_for_env = slots.clone();
+    let textures_for_env = texture_slots.clone();
+    let meta = lua.create_table()?;
+    meta.set(
+        "__index",
+        lua.create_function(move |lua, (_, key): (Value, String)| {
+            if let Some(value) =
+                resolve_shader_name(lua, &arena_for_env, &slots_for_env, &textures_for_env, &key)?
+            {
+                return Ok(value);
+            }
+            globals.get::<Value>(key)
+        })?,
+    )?;
+    let _ = env_table.set_metatable(Some(meta));
+    let _ = frag.set_environment(env_table);
+
+    let result: Value = frag.call((env, proxy))?;
+    let mut root = to_expr(lua, result, &arena)?;
+    let root_ty = arena.borrow().ty(root).map_err(Error::RuntimeError)?;
+    root = match root_ty {
+        Ty::Vec4 => root,
+        Ty::Vec3 => {
+            let one = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![1.0]));
+            let r = arena.borrow_mut().add(Node::Swizzle(root, vec![0]));
+            let g = arena.borrow_mut().add(Node::Swizzle(root, vec![1]));
+            let b = arena.borrow_mut().add(Node::Swizzle(root, vec![2]));
+            arena
+                .borrow_mut()
+                .add(Node::Construct(Ty::Vec4, vec![r, g, b, one]))
+        }
+        Ty::Vec2 => {
+            let zero = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![0.0]));
+            let one = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![1.0]));
+            let x = arena.borrow_mut().add(Node::Swizzle(root, vec![0]));
+            let y = arena.borrow_mut().add(Node::Swizzle(root, vec![1]));
+            arena
+                .borrow_mut()
+                .add(Node::Construct(Ty::Vec4, vec![x, y, zero, one]))
+        }
+        Ty::Scalar => {
+            let one = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![1.0]));
+            arena
+                .borrow_mut()
+                .add(Node::Construct(Ty::Vec4, vec![root, root, root, one]))
+        }
+        Ty::Bool => return runtime("fragment shader must return vec4, got bool"),
+    };
+    let glsl =
+        generate(&arena.borrow(), root, &uniforms, textures.len()).map_err(Error::RuntimeError)?;
+    let values = uniforms.iter().map(|u| u.default).collect();
+
+    Ok(ShaderSpec {
+        name,
+        uniforms,
+        textures,
+        values,
+        glsl,
+    })
+}

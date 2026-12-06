@@ -1,0 +1,799 @@
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct Canvas {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+fn pixel_len(width: usize, height: usize) -> usize {
+    width.saturating_mul(height).saturating_mul(4)
+}
+
+fn color_to_rgba(color: [f32; 4]) -> [u8; 4] {
+    [
+        (color[0] * 255.0).round() as u8,
+        (color[1] * 255.0).round() as u8,
+        (color[2] * 255.0).round() as u8,
+        (color[3] * 255.0).round() as u8,
+    ]
+}
+
+impl Canvas {
+    pub fn new(width: usize, height: usize, color: [f32; 4]) -> Self {
+        let rgba = color_to_rgba(color);
+        let mut pixels = vec![0; pixel_len(width, height)];
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&rgba);
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Canvases {
+    pub items: Vec<Option<Canvas>>,
+    pub active: usize,
+}
+
+impl Canvases {
+    pub fn new() -> Self {
+        Self {
+            items: vec![None],
+            active: 0,
+        }
+    }
+
+    pub fn create(&mut self, width: usize, height: usize, color: [f32; 4]) -> usize {
+        let canvas = Canvas::new(width, height, color);
+        self.items.push(Some(canvas));
+        self.items.len() - 1
+    }
+
+    pub fn get(&self, id: usize) -> Option<&Canvas> {
+        self.items.get(id)?.as_ref()
+    }
+
+    pub fn get_mut(&mut self, id: usize) -> Option<&mut Canvas> {
+        self.items.get_mut(id)?.as_mut()
+    }
+
+    pub fn remove(&mut self, id: usize) -> bool {
+        if id == 0 || id >= self.items.len() || self.items[id].is_none() {
+            return false;
+        }
+        self.items[id] = None;
+        if self.active == id {
+            self.active = 0;
+        }
+        true
+    }
+
+    pub fn count(&self) -> usize {
+        self.items.iter().skip(1).flatten().count()
+    }
+
+    pub fn set_active(&mut self, id: usize) -> bool {
+        if id == 0 {
+            self.active = 0;
+            return true;
+        }
+        if self.get(id).is_some() {
+            self.active = id;
+            return true;
+        }
+        false
+    }
+
+    pub fn active_id(&self) -> usize {
+        self.active
+    }
+
+    pub fn clear_target(
+        &mut self,
+        width: usize,
+        height: usize,
+        window_pixels: &mut [u8],
+        color: [f32; 4],
+    ) {
+        let rgba = color_to_rgba(color);
+        if self.active == 0 {
+            let len = pixel_len(width, height).min(window_pixels.len());
+            for pixel in window_pixels[..len].as_chunks_mut::<4>().0 {
+                pixel.copy_from_slice(&rgba);
+            }
+            return;
+        }
+        if let Some(canvas) = self.get_mut(self.active) {
+            if canvas.width != width || canvas.height != height {
+                canvas.width = width;
+                canvas.height = height;
+                canvas.pixels.resize(pixel_len(width, height), 0);
+            }
+            for pixel in canvas.pixels.as_chunks_mut::<4>().0 {
+                pixel.copy_from_slice(&rgba);
+            }
+        }
+    }
+
+    pub fn size(&self, id: usize) -> Option<(usize, usize)> {
+        self.get(id).map(|canvas| (canvas.width, canvas.height))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum GradientMode {
+    Vertical,
+    Horizontal,
+    Diagonal,
+    Radial,
+}
+
+impl GradientMode {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "vertical" | "0" => Some(Self::Vertical),
+            "horizontal" | "1" => Some(Self::Horizontal),
+            "diagonal" | "2" => Some(Self::Diagonal),
+            "radial" | "3" => Some(Self::Radial),
+            _ => None,
+        }
+    }
+}
+
+pub fn gradient_t(mode: GradientMode, x: usize, y: usize, width: usize, height: usize) -> f32 {
+    let nx = if width > 1 {
+        x as f64 / (width - 1) as f64
+    } else {
+        0.0
+    };
+    let ny = if height > 1 {
+        y as f64 / (height - 1) as f64
+    } else {
+        0.0
+    };
+    let t = match mode {
+        GradientMode::Vertical => ny,
+        GradientMode::Horizontal => nx,
+        GradientMode::Diagonal => (nx + ny) * 0.5,
+        GradientMode::Radial => {
+            let center_x = width.saturating_sub(1) as f64 * 0.5;
+            let center_y = height.saturating_sub(1) as f64 * 0.5;
+            let dx = x as f64 - center_x;
+            let dy = y as f64 - center_y;
+            let radius = (center_x * center_x + center_y * center_y).sqrt().max(1.0);
+            (dx * dx + dy * dy).sqrt() / radius
+        }
+    };
+    t.clamp(0.0, 1.0) as f32
+}
+
+pub fn mix_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0) as f64;
+    [
+        (a[0] as f64 * (1.0 - t) + b[0] as f64 * t).round() as u8,
+        (a[1] as f64 * (1.0 - t) + b[1] as f64 * t).round() as u8,
+        (a[2] as f64 * (1.0 - t) + b[2] as f64 * t).round() as u8,
+    ]
+}
+
+#[derive(Debug, Clone)]
+pub struct TerminalCell {
+    pub text: String,
+    pub color: [u8; 3],
+}
+
+impl TerminalCell {
+    fn blank(color: [u8; 3]) -> Self {
+        Self {
+            text: " ".to_string(),
+            color,
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        self.text == " "
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Terminal {
+    width: usize,
+    height: usize,
+    cells: Vec<TerminalCell>,
+    last: Vec<TerminalCell>,
+    screen_active: bool,
+    full_redraw: bool,
+    dirty: bool,
+}
+
+impl Terminal {
+    pub fn new(width: usize, height: usize, color: [u8; 3]) -> Self {
+        let blank = TerminalCell::blank(color);
+        Self {
+            width,
+            height,
+            cells: vec![blank.clone(); width.saturating_mul(height)],
+            last: vec![blank; width.saturating_mul(height)],
+            screen_active: false,
+            full_redraw: true,
+            dirty: false,
+        }
+    }
+
+    pub fn resize(&mut self, width: usize, height: usize, color: [u8; 3]) {
+        let blank = TerminalCell::blank(color);
+        self.width = width;
+        self.height = height;
+        self.cells = vec![blank.clone(); width.saturating_mul(height)];
+        self.last = vec![blank; width.saturating_mul(height)];
+        self.full_redraw = true;
+        self.dirty = true;
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    fn index(&self, x: i64, y: i64) -> Option<usize> {
+        if x < 0 || y < 0 || x >= self.width as i64 || y >= self.height as i64 {
+            return None;
+        }
+        Some(y as usize * self.width + x as usize)
+    }
+
+    pub fn set(&mut self, x: i64, y: i64, text: &str, color: [u8; 3]) -> bool {
+        let Some(index) = self.index(x, y) else {
+            return false;
+        };
+        let cell = &mut self.cells[index];
+        if cell.text != text || cell.color != color {
+            cell.text.clear();
+            cell.text.push_str(text);
+            cell.color = color;
+            self.dirty = true;
+        }
+        true
+    }
+
+    pub fn get(&self, x: i64, y: i64) -> Option<(&str, [u8; 3])> {
+        let index = self.index(x, y)?;
+        let cell = &self.cells[index];
+        Some((cell.text.as_str(), cell.color))
+    }
+
+    pub fn clear(&mut self, color: [u8; 3]) {
+        let blank = TerminalCell::blank(color);
+        for cell in &mut self.cells {
+            *cell = blank.clone();
+        }
+        self.dirty = true;
+    }
+
+    fn write_positioned<W: Write>(
+        out: &mut W,
+        x: usize,
+        y: usize,
+        cell: &TerminalCell,
+    ) -> std::io::Result<()> {
+        write!(out, "\x1b[{};{}H", y + 1, x + 1)?;
+        if cell.is_blank() {
+            write!(out, "\x1b[0m ")?;
+        } else {
+            write!(
+                out,
+                "\x1b[38;2;{};{};{}m{}",
+                cell.color[0], cell.color[1], cell.color[2], cell.text
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn present(&mut self) -> bool {
+        if !self.dirty && self.screen_active {
+            return true;
+        }
+        let mut frame = Vec::with_capacity(256 + self.width.saturating_mul(self.height) * 8);
+        let mut result = Ok(());
+        if !self.screen_active {
+            result = write!(frame, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+            if result.is_ok() {
+                self.screen_active = true;
+                self.full_redraw = true;
+            }
+        }
+        if result.is_ok() && self.full_redraw {
+            result = write!(frame, "\x1b[2J\x1b[H");
+            if result.is_ok() {
+                for y in 0..self.height {
+                    if result.is_err() {
+                        break;
+                    }
+                    result = write!(frame, "\x1b[{};1H", y + 1);
+                    for x in 0..self.width {
+                        if result.is_err() {
+                            break;
+                        }
+                        let cell = &self.cells[y * self.width + x];
+                        result = if cell.is_blank() {
+                            write!(frame, " ")
+                        } else {
+                            write!(
+                                frame,
+                                "\x1b[38;2;{};{};{}m{}",
+                                cell.color[0], cell.color[1], cell.color[2], cell.text
+                            )
+                        };
+                    }
+                }
+            }
+        } else if result.is_ok() {
+            for y in 0..self.height {
+                if result.is_err() {
+                    break;
+                }
+                for x in 0..self.width {
+                    if result.is_err() {
+                        break;
+                    }
+                    let index = y * self.width + x;
+                    if self.cells[index].text != self.last[index].text
+                        || self.cells[index].color != self.last[index].color
+                    {
+                        result = Self::write_positioned(&mut frame, x, y, &self.cells[index]);
+                    }
+                }
+            }
+        }
+        if result.is_ok() {
+            result = write!(frame, "\x1b[0m");
+        }
+        if result.is_err() {
+            return false;
+        }
+        let mut out = std::io::stdout().lock();
+        if out.write_all(&frame).and_then(|_| out.flush()).is_err() {
+            return false;
+        }
+        self.last.clone_from(&self.cells);
+        self.full_redraw = false;
+        self.dirty = false;
+        true
+    }
+
+    pub fn stop(&mut self) -> bool {
+        if !self.screen_active {
+            self.dirty = false;
+            return true;
+        }
+        let mut out = std::io::stdout().lock();
+        let result = write!(out, "\x1b[0m\x1b[?25h\x1b[?1049l").and_then(|_| out.flush());
+        self.screen_active = false;
+        self.dirty = false;
+        result.is_ok()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Animation {
+    pub name: String,
+    pub frames: Vec<String>,
+    pub fps: f64,
+    pub started: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct Animations {
+    pub map: HashMap<String, Animation>,
+    pub order: Vec<String>,
+}
+
+impl Animations {
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: Vec::new(),
+        }
+    }
+
+    pub fn register(&mut self, name: impl Into<String>, frames: Vec<String>, fps: f64) -> usize {
+        let name = name.into();
+        if !self.map.contains_key(&name) {
+            self.order.push(name.clone());
+        }
+        let animation = Animation {
+            name: name.clone(),
+            frames,
+            fps,
+            started: Instant::now(),
+        };
+        self.map.insert(name, animation);
+        self.count()
+    }
+
+    pub fn frame(&self, name: &str, now: Instant) -> Option<&str> {
+        let animation = self.map.get(name)?;
+        if animation.frames.is_empty() {
+            return None;
+        }
+        let elapsed = now
+            .saturating_duration_since(animation.started)
+            .as_secs_f64();
+        let index = if animation.fps > 0.0 {
+            ((elapsed * animation.fps) as usize) % animation.frames.len()
+        } else {
+            0
+        };
+        Some(animation.frames[index].as_str())
+    }
+
+    pub fn count(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn remove(&mut self, name: &str) -> bool {
+        if self.map.remove(name).is_some() {
+            self.order.retain(|item| item != name);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.order
+            .iter()
+            .filter(|name| self.map.contains_key(name.as_str()))
+            .cloned()
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Particle {
+    pub x: f64,
+    pub y: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub life: f64,
+    pub max_life: f64,
+    pub color: [f32; 4],
+    pub size: f64,
+    pub gravity: f64,
+    pub drag: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Particles {
+    pub max: usize,
+    pub items: Vec<Particle>,
+}
+
+impl Particles {
+    pub fn new(max: usize) -> Self {
+        Self {
+            max,
+            items: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(
+        &mut self,
+        x: f64,
+        y: f64,
+        vx: f64,
+        vy: f64,
+        life: f64,
+        color: [f32; 4],
+        size: f64,
+        gravity: f64,
+        drag: f64,
+    ) -> usize {
+        if self.items.len() >= self.max {
+            return usize::MAX;
+        }
+        let id = self.items.len();
+        self.items.push(Particle {
+            x,
+            y,
+            vx,
+            vy,
+            life,
+            max_life: life,
+            color,
+            size,
+            gravity,
+            drag,
+        });
+        id
+    }
+
+    pub fn update(&mut self, dt: f64) -> usize {
+        for particle in &mut self.items {
+            let damping = (1.0 - particle.drag * dt).max(0.0);
+            particle.vx *= damping;
+            particle.vy = (particle.vy + particle.gravity * dt) * damping;
+            particle.x += particle.vx * dt;
+            particle.y += particle.vy * dt;
+            particle.life -= dt;
+        }
+        self.items.retain(|particle| particle.life > 0.0);
+        self.items.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn count(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Particle> {
+        self.items.iter()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Easing {
+    Linear,
+    QuadIn,
+    QuadOut,
+    QuadInOut,
+    CubicOut,
+    SineInOut,
+    BackOut,
+    ElasticOut,
+}
+
+impl From<&str> for Easing {
+    fn from(value: &str) -> Self {
+        match value.to_ascii_lowercase().as_str() {
+            "quadin" => Self::QuadIn,
+            "quadout" => Self::QuadOut,
+            "quadinout" => Self::QuadInOut,
+            "cubicout" => Self::CubicOut,
+            "sineinout" => Self::SineInOut,
+            "backout" => Self::BackOut,
+            "elasticout" => Self::ElasticOut,
+            _ => Self::Linear,
+        }
+    }
+}
+
+impl From<String> for Easing {
+    fn from(value: String) -> Self {
+        Self::from(value.as_str())
+    }
+}
+
+impl From<&String> for Easing {
+    fn from(value: &String) -> Self {
+        Self::from(value.as_str())
+    }
+}
+
+impl Easing {
+    pub fn apply(self, t: f64) -> f64 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => t,
+            Self::QuadIn => t * t,
+            Self::QuadOut => 1.0 - (1.0 - t) * (1.0 - t),
+            Self::QuadInOut => {
+                if t < 0.5 {
+                    2.0 * t * t
+                } else {
+                    1.0 - (-2.0 * t + 2.0) * (-2.0 * t + 2.0) / 2.0
+                }
+            }
+            Self::CubicOut => 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t),
+            Self::SineInOut => -(std::f64::consts::PI * t).cos() / 2.0 + 0.5,
+            Self::BackOut => {
+                let c1 = 1.70158;
+                let c3 = c1 + 1.0;
+                let u = t - 1.0;
+                1.0 + c3 * u * u * u + c1 * u * u
+            }
+            Self::ElasticOut => {
+                if t == 0.0 {
+                    0.0
+                } else if t == 1.0 {
+                    1.0
+                } else {
+                    let c4 = (2.0 * std::f64::consts::PI) / 3.0;
+                    2.0_f64.powf(-10.0 * t) * ((t * 10.0 - 0.75) * c4).sin() + 1.0
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Tween {
+    pub from: f64,
+    pub to: f64,
+    pub duration: f64,
+    pub delay: f64,
+    pub elapsed: f64,
+    pub easing: Easing,
+}
+
+#[derive(Debug, Clone)]
+pub struct Tweens {
+    pub max: usize,
+    pub items: Vec<Option<Tween>>,
+}
+
+impl Tweens {
+    pub fn new(max: usize) -> Self {
+        Self {
+            max,
+            items: Vec::new(),
+        }
+    }
+
+    pub fn create<E: Into<Easing>>(
+        &mut self,
+        from: f64,
+        to: f64,
+        duration: f64,
+        easing: E,
+        delay: f64,
+    ) -> usize {
+        let tween = Tween {
+            from,
+            to,
+            duration,
+            delay,
+            elapsed: 0.0,
+            easing: easing.into(),
+        };
+        if let Some(id) = self.items.iter().position(Option::is_none) {
+            self.items[id] = Some(tween);
+            return id;
+        }
+        if self.items.len() < self.max {
+            self.items.push(Some(tween));
+            return self.items.len() - 1;
+        }
+        usize::MAX
+    }
+
+    pub fn value(&self, id: usize) -> Option<(f64, bool)> {
+        let tween = self.items.get(id)?.as_ref()?;
+        let local = tween.elapsed - tween.delay;
+        if local <= 0.0 {
+            return Some((tween.from, false));
+        }
+        let done = tween.duration <= 0.0 || local >= tween.duration;
+        let t = if tween.duration <= 0.0 {
+            1.0
+        } else {
+            (local / tween.duration).clamp(0.0, 1.0)
+        };
+        let value = tween.from + (tween.to - tween.from) * tween.easing.apply(t);
+        Some((value, done))
+    }
+
+    pub fn update(&mut self, dt: f64) -> usize {
+        let mut active = 0;
+        for tween in self.items.iter_mut().flatten() {
+            tween.elapsed += dt;
+            if tween.elapsed < tween.delay + tween.duration {
+                active += 1;
+            }
+        }
+        active
+    }
+
+    pub fn remove(&mut self, id: usize) -> bool {
+        if id < self.items.len() && self.items[id].is_some() {
+            self.items[id] = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn count(&self) -> usize {
+        self.items.iter().flatten().count()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TileMap {
+    pub name: String,
+    pub rows: Vec<Vec<i32>>,
+    pub tiles: Vec<String>,
+    pub size: i32,
+    pub solid_all: bool,
+    pub solid: Vec<i32>,
+    pub body_ids: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TileMaps {
+    pub map: HashMap<String, TileMap>,
+    pub order: Vec<String>,
+}
+
+impl TileMaps {
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: Vec::new(),
+        }
+    }
+
+    pub fn register(
+        &mut self,
+        name: impl Into<String>,
+        rows: Vec<Vec<i32>>,
+        tiles: Vec<String>,
+        size: i32,
+    ) -> usize {
+        let name = name.into();
+        if !self.map.contains_key(&name) {
+            self.order.push(name.clone());
+        }
+        let tilemap = TileMap {
+            name: name.clone(),
+            rows,
+            tiles,
+            size,
+            solid_all: false,
+            solid: Vec::new(),
+            body_ids: Vec::new(),
+        };
+        self.map.insert(name, tilemap);
+        self.count()
+    }
+
+    pub fn remove(&mut self, name: &str) -> bool {
+        if self.map.remove(name).is_some() {
+            self.order.retain(|item| item != name);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn get(&self, name: &str) -> Option<&TileMap> {
+        self.map.get(name)
+    }
+
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut TileMap> {
+        self.map.get_mut(name)
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.order
+            .iter()
+            .filter(|name| self.map.contains_key(name.as_str()))
+            .cloned()
+            .collect()
+    }
+}

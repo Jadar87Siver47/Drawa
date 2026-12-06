@@ -1,0 +1,28 @@
+[package]
+name = "draw"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "draw"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+framebuffer = ["dep:env_logger", "dep:log"]
+
+[dependencies]
+ab_glyph = "0.2"
+bytemuck = { version = "1", features = ["derive"] }
+gilrs = "0.11.2"
+mlua = { version = "0.12.3", features = ["lua54", "module"] }
+log = { version = "0.4", optional = true }
+env_logger = { version = "0.11", optional = true }
+pollster = "0.4"
+raw-window-handle = "0.6"
+rodio = "0.23.0"
+wgpu = { version = "30", features = ["glsl"] }
+winit = "0.29"
+
+[profile.release]
+strip = true

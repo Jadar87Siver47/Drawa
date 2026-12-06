@@ -1,0 +1,7261 @@
+pub mod shader;
+
+mod audio_extra;
+mod font;
+mod image_gif;
+mod image_png;
+mod physics;
+mod runtime;
+#[cfg(feature = "framebuffer")]
+mod runtime_fb;
+mod support;
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use ab_glyph::{Font, FontVec, ScaleFont, point};
+use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Replay, Ticks};
+use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
+use mlua::{Error, FromLua, Function, Lua, MultiValue, Table, Value, Variadic};
+use rodio::source::{SawtoothWave, SineWave, Source, SquareWave, TriangleWave};
+use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
+
+use crate::audio_extra::AudioExtra;
+use crate::physics::{Body, BodyType, Joint, ShapeKind, Vec2, World};
+#[cfg(not(feature = "framebuffer"))]
+use crate::runtime::Runtime;
+use crate::runtime::{BATCH_CAPACITY, MouseState, PostPass, RectInstance};
+#[cfg(feature = "framebuffer")]
+use crate::runtime_fb::Runtime;
+use crate::shader::dsl::{ShaderSpec, compile_shader};
+use crate::support::{
+    Animations, Canvases, GradientMode, Particles, Terminal, TileMap, TileMaps, Tweens, gradient_t,
+    mix_rgb,
+};
+
+const SOFT_SPEC: &str = r##"
+{
+    uniforms = { amount = 0.35 },
+    frag = function(s, u)
+        local c = s.tex(s.uv)
+        local blur = s.sum(4, function(i)
+            local angle = i * 1.5707963
+            return s.texlinear(s.uv + s.vec2(s.cos(angle), s.sin(angle)) * 0.002)
+        end)
+        return s.mix(c, blur * 0.25, u.amount)
+    end
+}
+"##;
+
+const HELP: &[(&str, &str)] = &[
+    ("open", "draw.open(width, height, [fps])"),
+    ("mode", "draw.mode([name]) -> string | nil"),
+    ("vsync", "draw.vsync([enabled]) -> boolean"),
+    ("present", "draw.present() -> boolean"),
+    ("close", "draw.close()"),
+    ("term", "draw.term([width, height]) -> boolean"),
+    ("termclear", "draw.termclear([color]) -> boolean"),
+    ("write", "draw.write(x, y, text, [color]) -> boolean"),
+    ("read", "draw.read(x, y) -> text, r, g, b | nil"),
+    (
+        "termgradient",
+        "draw.termgradient(x, y, w, h, color1, color2, [mode], [symbol]) -> boolean",
+    ),
+    ("clear", "draw.clear([color])"),
+    ("pixel", "draw.pixel(x, y, color)"),
+    ("getpixel", "draw.getpixel(x, y) -> r, g, b, a | nil"),
+    ("width", "draw.width() -> number"),
+    ("height", "draw.height() -> number"),
+    ("title", "draw.title([text]) -> string | nil"),
+    ("delta", "draw.delta() -> number"),
+    ("alpha", "draw.alpha([a]) -> number | nil"),
+    ("mouse", "draw.mouse() -> dx, dy"),
+    (
+        "mouseposition",
+        "draw.mouseposition([axis]) -> x, y | number",
+    ),
+    ("mousebutton", "draw.mousebutton() -> string | nil"),
+    ("lastkey", "draw.lastkey() -> string | nil"),
+    ("key", "draw.key(name) -> boolean"),
+    ("keypress", "draw.keypress(name) -> boolean"),
+    ("mousepress", "draw.mousepress(button) -> boolean"),
+    ("wheel", "draw.wheel() -> dx, dy"),
+    ("gamepadcount", "draw.gamepadcount() -> number"),
+    ("gamepadname", "draw.gamepadname([index]) -> string | nil"),
+    (
+        "gamepadbutton",
+        "draw.gamepadbutton(name, [index]) -> boolean",
+    ),
+    (
+        "gamepadpress",
+        "draw.gamepadpress(name, [index]) -> boolean",
+    ),
+    ("gamepadstick", "draw.gamepadstick(name, [index]) -> number"),
+    (
+        "gamepadrumble",
+        "draw.gamepadrumble(left, right, [ms], [index]) -> boolean",
+    ),
+    ("line", "draw.line(x1, y1, x2, y2, color, [width])"),
+    ("circle", "draw.circle(x, y, radius, color, [fill])"),
+    ("square", "draw.square(x, y, w, h, color, [fill], [angle])"),
+    (
+        "gradient",
+        "draw.gradient(x, y, w, h, color1, color2, [mode])",
+    ),
+    (
+        "triangle",
+        "draw.triangle(x1, y1, x2, y2, x3, y3, color, [fill])",
+    ),
+    ("text", "draw.text(x, y, text, [font], [color])"),
+    (
+        "palette",
+        "draw.palette(name_or_index, r, g, b, [a]) -> index",
+    ),
+    ("import", "draw.import(name_or_path, [opts]) -> index | id"),
+    (
+        "frames",
+        "draw.frames(name, path, [opts]) -> index, count, fps",
+    ),
+    ("animation", "draw.animation(name, frames, [fps]) -> index"),
+    (
+        "draw",
+        "draw.draw(x, y, name, [scale], [angle], [flip], [tint], [pivot])",
+    ),
+    ("canvas", "draw.canvas(width, height, [color]) -> id"),
+    ("setcanvas", "draw.setcanvas([id]) -> previous"),
+    ("canvasclear", "draw.canvasclear([color])"),
+    ("canvassize", "draw.canvassize(id) -> width, height"),
+    ("canvasremove", "draw.canvasremove(id) -> boolean"),
+    ("canvascount", "draw.canvascount() -> count"),
+    (
+        "canvasdraw",
+        "draw.canvasdraw(id, x, y, [scale], [angle], [flip], [tint], [pivot], [alpha])",
+    ),
+    (
+        "shader",
+        "draw.shader(name, fragment_source, [vertex_source]) -> id",
+    ),
+    ("setshader", "draw.setshader([id or name]) -> previous"),
+    ("postfx", "draw.postfx([shader or list]) -> count"),
+    ("postfxcount", "draw.postfxcount() -> count"),
+    (
+        "shaderparam",
+        "draw.shaderparam(id or name, uniform, x[, y[, z[, w]]]) -> boolean",
+    ),
+    ("shaderremove", "draw.shaderremove(id or name) -> boolean"),
+    ("shadercount", "draw.shadercount() -> count"),
+    (
+        "particle",
+        "draw.particle(x, y, vx, vy, life, color, [size], [gravity], [drag]) -> id",
+    ),
+    (
+        "emit",
+        "draw.emit(x, y, count, speed, life, color, [size], [angle], [spread], [gravity], [drag]) -> count",
+    ),
+    ("particleupdate", "draw.particleupdate([dt]) -> count"),
+    ("particledraw", "draw.particledraw()"),
+    ("particleclear", "draw.particleclear() -> boolean"),
+    ("particlecount", "draw.particlecount() -> count"),
+    (
+        "tween",
+        "draw.tween(from, to, duration, [easing], [delay]) -> id",
+    ),
+    ("tweenvalue", "draw.tweenvalue(id) -> value, done"),
+    ("tweenupdate", "draw.tweenupdate([dt]) -> active"),
+    ("tweenremove", "draw.tweenremove(id) -> boolean"),
+    ("tweenclear", "draw.tweenclear() -> boolean"),
+    ("tweencount", "draw.tweencount() -> count"),
+    (
+        "playsample",
+        "draw.playsample(name, [volume], [loops], [x], [y], [pan]) -> channel",
+    ),
+    (
+        "playmusic",
+        "draw.playmusic(name, [loops], [volume]) -> boolean",
+    ),
+    ("stopmusic", "draw.stopmusic() -> boolean"),
+    ("musicpause", "draw.musicpause([pause]) -> boolean"),
+    ("musicplaying", "draw.musicplaying() -> boolean"),
+    ("musicvolume", "draw.musicvolume([volume]) -> volume"),
+    ("mastervolume", "draw.mastervolume([volume]) -> volume"),
+    (
+        "channelvolume",
+        "draw.channelvolume(channel, [volume]) -> volume",
+    ),
+    (
+        "channelpan",
+        "draw.channelpan(channel, [pan]) -> pan | boolean",
+    ),
+    ("stopchannel", "draw.stopchannel(channel) -> boolean"),
+    (
+        "listener",
+        "draw.listener([x], [y], [spread]) -> x, y, spread",
+    ),
+    ("mixerremove", "draw.mixerremove(name, [kind]) -> boolean"),
+    ("mixercount", "draw.mixercount() -> count"),
+    (
+        "ttftext",
+        "draw.ttftext(x, y, font, text, [color], [alpha])",
+    ),
+    ("ttfsize", "draw.ttfsize(font, text) -> width, height"),
+    ("ttfremove", "draw.ttfremove(font) -> boolean"),
+    ("ttfcount", "draw.ttfcount() -> count"),
+    ("drawtilemap", "draw.drawtilemap(name, [camx], [camy])"),
+    ("camera", "draw.camera([x], [y]) -> x, y"),
+    (
+        "screentoworld",
+        "draw.screentoworld(x, y) -> worldx, worldy",
+    ),
+    ("tilemapremove", "draw.tilemapremove(name) -> boolean"),
+    ("tilemapcount", "draw.tilemapcount() -> count"),
+    ("collision", "draw.collision(a, b) -> boolean"),
+    (
+        "contactangle",
+        "draw.contactangle(a, b, old_b) -> angle, x, y | nil",
+    ),
+    (
+        "play",
+        "draw.play(name, [volume], [speed], [wave]) -> boolean",
+    ),
+    ("stop", "draw.stop()"),
+    ("physicsworld", "draw.physicsworld([gx], [gy]) -> gx, gy"),
+    ("physicsclear", "draw.physicsclear() -> boolean"),
+    ("physicsbody", "draw.physicsbody(shape) -> id"),
+    ("physicsstep", "draw.physicsstep([dt]) -> contacts"),
+    ("physicsdraw", "draw.physicsdraw([color])"),
+    ("physicsposition", "draw.physicsposition(id) -> x, y, angle"),
+    (
+        "physicsvelocity",
+        "draw.physicsvelocity(id) -> vx, vy, omega",
+    ),
+    (
+        "physicssetposition",
+        "draw.physicssetposition(id, x, y, [angle])",
+    ),
+    (
+        "physicssetvelocity",
+        "draw.physicssetvelocity(id, vx, vy, [omega])",
+    ),
+    ("physicsapplyforce", "draw.physicsapplyforce(id, fx, fy)"),
+    (
+        "physicsapplyimpulse",
+        "draw.physicsapplyimpulse(id, ix, iy)",
+    ),
+    (
+        "physicsfilter",
+        "draw.physicsfilter(id, [category], [mask]) -> category, mask",
+    ),
+    ("physicsremove", "draw.physicsremove(id) -> boolean"),
+    ("physicscontacts", "draw.physicscontacts() -> table"),
+    ("physicscallback", "draw.physicscallback([fn]) -> boolean"),
+    (
+        "physicsjoint",
+        "draw.physicsjoint(kind, a, b, [options]) -> id",
+    ),
+    (
+        "physicsjointremove",
+        "draw.physicsjointremove(id) -> boolean",
+    ),
+    (
+        "physicsraycast",
+        "draw.physicsraycast(x1, y1, x2, y2, [cat], [mask]) -> hit | nil",
+    ),
+    ("physicsbodycount", "draw.physicsbodycount() -> number"),
+    ("physicsjointcount", "draw.physicsjointcount() -> number"),
+    ("help", "draw.help([command])"),
+];
+
+#[derive(Clone, Copy)]
+struct Note {
+    frequency: f32,
+    beats: f32,
+}
+
+#[allow(dead_code)]
+struct TtfFont {
+    font: FontVec,
+    size: f32,
+    style: String,
+    outline: f32,
+}
+
+#[derive(Clone)]
+struct BitmapFont {
+    sprite: String,
+    cell_width: usize,
+    cell_height: usize,
+    first: u8,
+    scale: usize,
+}
+
+#[derive(Default)]
+struct GamepadSlotState {
+    held: HashSet<String>,
+    pressed: HashSet<String>,
+    axes: HashMap<String, f32>,
+}
+
+#[derive(Clone)]
+struct Sprite {
+    width: usize,
+    height: usize,
+    rows: Vec<Vec<i32>>,
+    colors: Vec<[f32; 4]>,
+}
+
+struct Draw {
+    shaders: HashMap<String, ShaderSpec>,
+    sprites: HashMap<String, Sprite>,
+    sprite_order: Vec<String>,
+    ids: HashMap<usize, String>,
+    next_id: usize,
+    active: Option<String>,
+    postfx: Vec<String>,
+    palette: HashMap<String, [f32; 4]>,
+    palette_slots: Vec<[f32; 4]>,
+    palette_order: Vec<String>,
+    alpha: u8,
+    canvases: Canvases,
+    terminal: Option<Terminal>,
+    animations: Animations,
+    tilemaps: TileMaps,
+    camera: (f64, f64),
+    mouse: MouseState,
+    particles: Particles,
+    tweens: Tweens,
+    melodies: HashMap<String, Vec<Note>>,
+    midi_speeds: HashMap<String, f64>,
+    ttf_fonts: HashMap<String, TtfFont>,
+    ttf_order: Vec<String>,
+    bitmap_fonts: HashMap<String, BitmapFont>,
+    bitmap_order: Vec<String>,
+    listener_spread: f64,
+    audio: Option<MixerDeviceSink>,
+    players: Vec<Player>,
+    audio_extra: AudioExtra,
+    frame: Vec<u8>,
+    width: usize,
+    height: usize,
+    gpu_mode: bool,
+    gpu_batch: Vec<RectInstance>,
+    gpu_clear: [f32; 4],
+    vsync: bool,
+    runtime: Option<Runtime>,
+    held: HashSet<String>,
+    pressed: HashSet<String>,
+    gamepad: Option<Gilrs>,
+    gamepad_held: HashSet<String>,
+    gamepad_pressed: HashSet<String>,
+    gamepad_axes: HashMap<String, f32>,
+    gamepad_slots: Vec<GamepadSlotState>,
+    gamepad_count: usize,
+    rumbles: Vec<(gilrs::ff::Effect, Instant)>,
+    physics: World,
+    physics_callback: Option<Function>,
+    title: String,
+    started: Instant,
+    last: Instant,
+    closed: bool,
+}
+
+impl Default for Draw {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            shaders: HashMap::new(),
+            sprites: HashMap::new(),
+            sprite_order: Vec::new(),
+            ids: HashMap::new(),
+            next_id: 1,
+            active: None,
+            postfx: Vec::new(),
+            palette: HashMap::new(),
+            palette_slots: Vec::new(),
+            palette_order: Vec::new(),
+            alpha: 255,
+            canvases: Canvases::new(),
+            terminal: None,
+            animations: Animations::new(),
+            tilemaps: TileMaps::new(),
+            camera: (0.0, 0.0),
+            mouse: MouseState::default(),
+            particles: Particles::new(2048),
+            tweens: Tweens::new(128),
+            melodies: HashMap::new(),
+            midi_speeds: HashMap::new(),
+            ttf_fonts: HashMap::new(),
+            ttf_order: Vec::new(),
+            bitmap_fonts: HashMap::new(),
+            bitmap_order: Vec::new(),
+            listener_spread: 220.0,
+            audio: None,
+            players: Vec::new(),
+            audio_extra: AudioExtra::new(),
+            frame: vec![0; 4],
+            width: 1,
+            height: 1,
+            gpu_mode: false,
+            gpu_batch: Vec::new(),
+            gpu_clear: [0.0, 0.0, 0.0, 1.0],
+            vsync: true,
+            runtime: None,
+            held: HashSet::new(),
+            pressed: HashSet::new(),
+            gamepad: None,
+            gamepad_held: HashSet::new(),
+            gamepad_pressed: HashSet::new(),
+            gamepad_axes: HashMap::new(),
+            gamepad_slots: Vec::new(),
+            gamepad_count: 0,
+            rumbles: Vec::new(),
+            physics: World::default(),
+            physics_callback: None,
+            title: "draw".to_string(),
+            started: now,
+            last: now,
+            closed: false,
+        }
+    }
+}
+
+fn runtime<T>(message: impl Into<String>) -> mlua::Result<T> {
+    Err(Error::RuntimeError(message.into()))
+}
+
+fn key_alias(name: &str) -> String {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "esc" => "escape".to_string(),
+        "control" => "ctrl".to_string(),
+        "return" => "enter".to_string(),
+        "del" => "delete".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn number_value(value: &Value) -> Option<f32> {
+    if let Some(number) = value.as_number() {
+        return Some(number as f32);
+    }
+    value.as_integer().map(|integer| integer as f32)
+}
+
+fn number_f64(value: &Value) -> Option<f64> {
+    if let Some(number) = value.as_number() {
+        return Some(number);
+    }
+    value.as_integer().map(|integer| integer as f64)
+}
+
+fn finite_number(value: f64, message: &str) -> mlua::Result<f64> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        runtime(message)
+    }
+}
+
+fn field_number(table: &Table, key: &str, default: f64) -> mlua::Result<f64> {
+    let value: Value = table.get(key)?;
+    if matches!(value, Value::Nil) {
+        return Ok(default);
+    }
+    let value = number_f64(&value)
+        .ok_or_else(|| Error::RuntimeError(format!("{} must be a number", key)))?;
+    finite_number(value, &format!("{} must be finite", key))
+}
+
+fn field_bool(table: &Table, key: &str, default: bool) -> mlua::Result<bool> {
+    let value: Value = table.get(key)?;
+    if matches!(value, Value::Nil) {
+        return Ok(default);
+    }
+    value
+        .as_boolean()
+        .ok_or_else(|| Error::RuntimeError(format!("{} must be a boolean", key)))
+}
+
+fn field_u32(table: &Table, key: &str, default: u32) -> mlua::Result<u32> {
+    let value: Value = table.get(key)?;
+    if matches!(value, Value::Nil) {
+        return Ok(default);
+    }
+    let number = number_f64(&value)
+        .ok_or_else(|| Error::RuntimeError(format!("{} must be an integer", key)))?;
+    if !number.is_finite() || number < 0.0 || number > u32::MAX as f64 {
+        return runtime(format!("{} must be 0..4294967295", key));
+    }
+    Ok(number as u32)
+}
+
+fn resolve_name(lua: &Lua, state: &Draw, value: Value) -> mlua::Result<String> {
+    if let Value::String(_) = &value {
+        return String::from_lua(value, lua);
+    }
+    let id = i64::from_lua(value, lua)?;
+    state
+        .ids
+        .get(&(id as usize))
+        .cloned()
+        .ok_or_else(|| Error::RuntimeError(format!("unknown shader id {}", id)))
+}
+
+fn value_vec4(value: Value, default: [f32; 4]) -> mlua::Result<[f32; 4]> {
+    let mut out = default;
+    if let Some(number) = number_value(&value) {
+        out[0] = number;
+        return Ok(out);
+    }
+    let table = value.as_table().ok_or_else(|| {
+        Error::RuntimeError("uniform value must be a number or numeric table".into())
+    })?;
+    let mut count = 0;
+    for item in table.clone().sequence_values::<Value>() {
+        if count >= 4 {
+            return runtime("uniform value must have at most 4 components");
+        }
+        out[count] = number_value(&item?)
+            .ok_or_else(|| Error::RuntimeError("uniform component must be a number".into()))?;
+        count += 1;
+    }
+    if count == 0 {
+        return runtime("uniform value must have at least 1 component");
+    }
+    Ok(out)
+}
+
+fn color_value(state: &Draw, value: Value) -> mlua::Result<[f32; 4]> {
+    if let Some(name) = value.as_string().and_then(|string| string.to_str().ok()) {
+        return state
+            .palette
+            .get(name.as_ref())
+            .copied()
+            .ok_or_else(|| Error::RuntimeError(format!("unknown palette '{}'", name)));
+    }
+    if let Some(index) = value.as_integer() {
+        if index < 0 || index as usize >= state.palette_slots.len() {
+            return runtime("palette index is out of range");
+        }
+        return Ok(state.palette_slots[index as usize]);
+    }
+    let table = value.as_table().ok_or_else(|| {
+        Error::RuntimeError("color must be a palette name, index, or numeric table".into())
+    })?;
+    let mut values = [0.0f32, 0.0, 0.0, 1.0];
+    let mut count = 0;
+    for item in table.clone().sequence_values::<Value>() {
+        if count >= 4 {
+            return runtime("color must have at most 4 components");
+        }
+        values[count] = number_value(&item?)
+            .ok_or_else(|| Error::RuntimeError("color component must be a number".into()))?;
+        count += 1;
+    }
+    if !(3..=4).contains(&count) {
+        return runtime("color must have 3 or 4 components");
+    }
+    values[0] /= 255.0;
+    values[1] /= 255.0;
+    values[2] /= 255.0;
+    if count == 4 && values[3] > 1.0 {
+        values[3] /= 255.0;
+    }
+    Ok(values)
+}
+
+enum TerminalColorSpec {
+    Solid([u8; 3]),
+    Gradient {
+        from: [u8; 3],
+        to: [u8; 3],
+        mode: GradientMode,
+    },
+}
+
+fn rgb_from_color(color: [f32; 4]) -> [u8; 3] {
+    [
+        (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+fn terminal_color_spec(
+    state: &Draw,
+    value: Value,
+    default_mode: GradientMode,
+) -> mlua::Result<TerminalColorSpec> {
+    if let Some(table) = value.as_table() {
+        let from = table.get::<Value>("from")?;
+        let to = table.get::<Value>("to")?;
+        if !from.is_nil() || !to.is_nil() {
+            if from.is_nil() || to.is_nil() {
+                return runtime("gradient color requires both 'from' and 'to'");
+            }
+            let mode = match table.get::<Value>("mode")? {
+                Value::String(text) => {
+                    let text = text.to_str()?.to_ascii_lowercase();
+                    GradientMode::from_name(&text).ok_or_else(|| {
+                        Error::RuntimeError(format!("unknown gradient mode '{}'", text))
+                    })?
+                }
+                Value::Nil => default_mode,
+                _ => return runtime("gradient mode must be a string"),
+            };
+            return Ok(TerminalColorSpec::Gradient {
+                from: rgb_from_color(color_value(state, from)?),
+                to: rgb_from_color(color_value(state, to)?),
+                mode,
+            });
+        }
+    }
+    Ok(TerminalColorSpec::Solid(rgb_from_color(color_value(
+        state, value,
+    )?)))
+}
+
+fn restore_canvas(draw: &mut Draw) {
+    let id = draw.canvases.active_id();
+    if id == 0 {
+        return;
+    }
+    if let Some(canvas) = draw.canvases.get_mut(id) {
+        std::mem::swap(&mut draw.frame, &mut canvas.pixels);
+        std::mem::swap(&mut draw.width, &mut canvas.width);
+        std::mem::swap(&mut draw.height, &mut canvas.height);
+    }
+    draw.canvases.active = 0;
+}
+
+fn select_canvas(draw: &mut Draw, id: usize) -> mlua::Result<usize> {
+    let previous = draw.canvases.active_id();
+    restore_canvas(draw);
+    if id == 0 {
+        return Ok(previous);
+    }
+    if draw.canvases.get(id).is_none() {
+        return runtime("draw.setcanvas: canvas is not defined");
+    }
+    {
+        let canvas = draw.canvases.get_mut(id).unwrap();
+        std::mem::swap(&mut draw.frame, &mut canvas.pixels);
+        std::mem::swap(&mut draw.width, &mut canvas.width);
+        std::mem::swap(&mut draw.height, &mut canvas.height);
+    }
+    draw.canvases.active = id;
+    Ok(previous)
+}
+
+fn alpha_value(value: f64) -> f64 {
+    if value <= 1.0 {
+        value.clamp(0.0, 1.0)
+    } else {
+        (value / 255.0).clamp(0.0, 1.0)
+    }
+}
+
+fn mixer_volume(value: f64) -> f64 {
+    if value <= 1.0 {
+        (value * 255.0).clamp(0.0, 255.0)
+    } else {
+        value.clamp(0.0, 255.0)
+    }
+}
+
+fn extra_volume(value: f64) -> f64 {
+    mixer_volume(value) / 255.0 * 100.0
+}
+
+fn legacy_volume(value: f64) -> f64 {
+    (value / 100.0 * 255.0).clamp(0.0, 255.0)
+}
+
+fn master_gain(master_volume: f64) -> f32 {
+    (master_volume / 100.0).clamp(0.0, 1.0) as f32
+}
+
+fn extra_pan(value: f64) -> f64 {
+    value.clamp(-1.0, 1.0) * 100.0
+}
+
+fn legacy_pan(value: f64) -> f64 {
+    value / 100.0
+}
+
+pub(crate) struct LoadedImage {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) pixels: Vec<[u8; 4]>,
+}
+
+fn ppm_token(bytes: &[u8], cursor: &mut usize) -> Option<Vec<u8>> {
+    while *cursor < bytes.len() {
+        match bytes[*cursor] {
+            b'#' => {
+                while *cursor < bytes.len() && bytes[*cursor] != b'\n' {
+                    *cursor += 1;
+                }
+            }
+            byte if byte.is_ascii_whitespace() => *cursor += 1,
+            _ => break,
+        }
+    }
+    let start = *cursor;
+    while *cursor < bytes.len() && !bytes[*cursor].is_ascii_whitespace() {
+        *cursor += 1;
+    }
+    if start == *cursor {
+        return None;
+    }
+    Some(bytes[start..*cursor].to_vec())
+}
+
+fn load_image(path: &str) -> Option<LoadedImage> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        return image_png::decode(&bytes);
+    }
+    if bytes.starts_with(b"P6") || bytes.starts_with(b"P3") {
+        let ascii = bytes[1] == b'3';
+        let mut cursor = 2;
+        let width: usize = String::from_utf8_lossy(&ppm_token(&bytes, &mut cursor)?)
+            .to_string()
+            .parse()
+            .ok()?;
+        let height: usize = String::from_utf8_lossy(&ppm_token(&bytes, &mut cursor)?)
+            .to_string()
+            .parse()
+            .ok()?;
+        let max_value: u16 = String::from_utf8_lossy(&ppm_token(&bytes, &mut cursor)?)
+            .to_string()
+            .parse()
+            .ok()?;
+        if width == 0 || height == 0 || max_value == 0 {
+            return None;
+        }
+        if ascii {
+            let mut pixels = Vec::with_capacity(width * height);
+            for _ in 0..width * height {
+                let mut color = [0u8; 4];
+                for channel in color.iter_mut().take(3) {
+                    let token = ppm_token(&bytes, &mut cursor)?;
+                    let value: u32 = String::from_utf8_lossy(&token).parse().ok()?;
+                    *channel = (value.min(max_value as u32) * 255 / max_value as u32) as u8;
+                }
+                color[3] = 255;
+                pixels.push(color);
+            }
+            return Some(LoadedImage {
+                width,
+                height,
+                pixels,
+            });
+        }
+        if cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let count = width * height * 3;
+        if bytes.len() < cursor + count {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity(width * height);
+        for pixel in bytes[cursor..cursor + count].as_chunks::<3>().0 {
+            pixels.push([
+                (pixel[0] as u32 * 255 / max_value as u32) as u8,
+                (pixel[1] as u32 * 255 / max_value as u32) as u8,
+                (pixel[2] as u32 * 255 / max_value as u32) as u8,
+                255,
+            ]);
+        }
+        return Some(LoadedImage {
+            width,
+            height,
+            pixels,
+        });
+    }
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return None;
+    }
+    let offset = u32::from_le_bytes(bytes[10..14].try_into().ok()?) as usize;
+    let header = u32::from_le_bytes(bytes[14..18].try_into().ok()?) as usize;
+    if header < 40 || bytes.len() < 54 {
+        return None;
+    }
+    let width = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
+    let raw_height = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
+    let bpp = u16::from_le_bytes(bytes[28..30].try_into().ok()?);
+    let compressed = u32::from_le_bytes(bytes[30..34].try_into().ok()?);
+    if width <= 0 || raw_height == 0 || compressed != 0 || !(bpp == 24 || bpp == 32) {
+        return None;
+    }
+    let width = width as usize;
+    let top_down = raw_height < 0;
+    let height = raw_height.unsigned_abs() as usize;
+    let stride = (width * bpp as usize).div_ceil(32) * 4;
+    if bytes.len() < offset + stride * height {
+        return None;
+    }
+    let mut pixels = vec![[0u8; 4]; width * height];
+    for row in 0..height {
+        let source_row = if top_down { row } else { height - 1 - row };
+        for column in 0..width {
+            let index = offset + source_row * stride + column * bpp as usize / 8;
+            let blue = bytes[index];
+            let green = bytes[index + 1];
+            let red = bytes[index + 2];
+            let alpha = if bpp == 32 { bytes[index + 3] } else { 255 };
+            pixels[row * width + column] = [red, green, blue, alpha];
+        }
+    }
+    Some(LoadedImage {
+        width,
+        height,
+        pixels,
+    })
+}
+
+fn tile_from_char(ch: char) -> Option<i32> {
+    if ch == '.' || ch == ' ' {
+        return Some(-1);
+    }
+    if ch.is_ascii_digit() {
+        return Some((ch as u8 - b'0') as i32);
+    }
+    if ch.is_ascii_lowercase() {
+        return Some(10 + (ch as u8 - b'a') as i32);
+    }
+    if ch.is_ascii_uppercase() {
+        return Some(36 + (ch as u8 - b'A') as i32);
+    }
+    None
+}
+
+fn tile_rows(value: &Value) -> mlua::Result<Vec<Vec<i32>>> {
+    let table = value
+        .as_table()
+        .ok_or_else(|| Error::RuntimeError("tilemap rows must be a table".into()))?;
+    let mut rows = Vec::new();
+    for row in table.clone().sequence_values::<Value>() {
+        let row = row?;
+        let mut cells = Vec::new();
+        if let Some(text) = row.as_string().and_then(|text| text.to_str().ok()) {
+            for ch in text.chars() {
+                cells.push(
+                    tile_from_char(ch)
+                        .ok_or_else(|| Error::RuntimeError("invalid tile character".into()))?,
+                );
+            }
+        } else if let Some(table) = row.as_table() {
+            for cell in table.clone().sequence_values::<Value>() {
+                let cell = cell?;
+                if matches!(cell, Value::Nil) {
+                    cells.push(-1);
+                } else {
+                    cells.push(
+                        number_f64(&cell)
+                            .ok_or_else(|| Error::RuntimeError("tile must be a number".into()))?
+                            as i32,
+                    );
+                }
+            }
+        } else {
+            return runtime("tilemap row must be a string or table");
+        }
+        rows.push(cells);
+    }
+    Ok(rows)
+}
+
+fn read_vlq(bytes: &[u8], cursor: &mut usize) -> Option<u32> {
+    let mut value = 0u32;
+    for _ in 0..4 {
+        let byte = *bytes.get(*cursor)?;
+        *cursor += 1;
+        value = (value << 7) | (byte & 0x7f) as u32;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn midi_note_frequency(note: u8) -> f32 {
+    440.0 * 2.0f32.powf((note as f32 - 69.0) / 12.0)
+}
+
+fn parse_midi(path: &str) -> Option<(Vec<Note>, f64)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 14 || &bytes[0..4] != b"MThd" {
+        return None;
+    }
+    let header_len = u32::from_be_bytes(bytes[4..8].try_into().ok()?) as usize;
+    if bytes.len() < 8 + header_len {
+        return None;
+    }
+    let division = u16::from_be_bytes(bytes[12..14].try_into().ok()?) as f64;
+    if division < 1.0 {
+        return None;
+    }
+    let mut cursor = 8 + header_len;
+    let mut tempo = 500_000u32;
+    let mut events: Vec<(u64, u8, u8, u64)> = Vec::new();
+    while cursor + 8 <= bytes.len() {
+        if &bytes[cursor..cursor + 4] != b"MTrk" {
+            break;
+        }
+        let length = u32::from_be_bytes(bytes[cursor + 4..cursor + 8].try_into().ok()?) as usize;
+        cursor += 8;
+        if bytes.len() < cursor + length {
+            return None;
+        }
+        let end = cursor + length;
+        let mut tick = 0u64;
+        let mut running_status = 0u8;
+        while cursor < end {
+            tick += read_vlq(&bytes[..end], &mut cursor)? as u64;
+            let mut status = *bytes.get(cursor)?;
+            if status & 0x80 != 0 {
+                cursor += 1;
+                if status != 0xff {
+                    running_status = status;
+                }
+            } else {
+                status = running_status;
+            }
+            if status == 0xff {
+                let kind = *bytes.get(cursor)?;
+                cursor += 1;
+                let size = read_vlq(&bytes[..end], &mut cursor)? as usize;
+                if cursor + size > end {
+                    return None;
+                }
+                if kind == 0x51 && size >= 3 {
+                    tempo = ((bytes[cursor] as u32) << 16)
+                        | ((bytes[cursor + 1] as u32) << 8)
+                        | bytes[cursor + 2] as u32;
+                }
+                cursor += size;
+                continue;
+            }
+            let channel = status & 0x0f;
+            let kind = status & 0xf0;
+            let (a, b) = match kind {
+                0x80 | 0x90 | 0xa0 | 0xb0 | 0xe0 => {
+                    if cursor + 2 > end {
+                        return None;
+                    }
+                    let values = (bytes[cursor], bytes[cursor + 1]);
+                    cursor += 2;
+                    values
+                }
+                0xc0 | 0xd0 => {
+                    let value = *bytes.get(cursor)?;
+                    cursor += 1;
+                    (value, 0)
+                }
+                _ => return None,
+            };
+            if channel == 9 {
+                continue;
+            }
+            if kind == 0x90 && b > 0 {
+                events.push((tick, a, b, 0));
+            } else if kind == 0x80 || (kind == 0x90 && b == 0) {
+                let note = a;
+                if let Some(position) = events
+                    .iter()
+                    .rposition(|item| item.1 == note && item.3 == 0)
+                {
+                    events[position].3 = tick;
+                }
+            }
+        }
+        cursor = end;
+    }
+    let beats_per_second = 60_000_000.0 / tempo as f64 / 60.0;
+    let mut notes = Vec::new();
+    for (start, note, _, end) in events {
+        if end <= start {
+            continue;
+        }
+        notes.push(Note {
+            frequency: midi_note_frequency(note),
+            beats: ((end - start) as f64 / division) as f32,
+        });
+    }
+    notes.sort_by_key(|note| (note.frequency * 1000.0) as u64);
+    Some((notes, beats_per_second))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LegacyShapeKind {
+    Point,
+    Circle,
+    Polygon,
+}
+
+struct LegacyShape {
+    kind: LegacyShapeKind,
+    center: (f64, f64),
+    radius: f64,
+    points: Vec<(f64, f64)>,
+}
+
+impl LegacyShape {
+    fn contains(&self, point: (f64, f64)) -> bool {
+        match self.kind {
+            LegacyShapeKind::Point => {
+                (point.0 - self.center.0).abs() < 0.6 && (point.1 - self.center.1).abs() < 0.6
+            }
+            LegacyShapeKind::Circle => {
+                let dx = point.0 - self.center.0;
+                let dy = point.1 - self.center.1;
+                dx * dx + dy * dy <= self.radius * self.radius
+            }
+            LegacyShapeKind::Polygon => {
+                if self.points.len() < 3 {
+                    return false;
+                }
+                let mut inside = false;
+                let mut previous = self.points.len() - 1;
+                for current in 0..self.points.len() {
+                    let (ax, ay) = self.points[previous];
+                    let (bx, by) = self.points[current];
+                    if (ay > point.1) != (by > point.1)
+                        && point.0 < (bx - ax) * (point.1 - ay) / (by - ay) + ax
+                    {
+                        inside = !inside;
+                    }
+                    previous = current;
+                }
+                inside
+            }
+        }
+    }
+}
+
+fn shape_field_number(table: &Table, key: &str) -> mlua::Result<f64> {
+    let value: Value = table.get(key)?;
+    number_f64(&value).ok_or_else(|| Error::RuntimeError(format!("shape {} must be a number", key)))
+}
+
+fn rotate_points(points: &[(f64, f64)], center: (f64, f64), angle_deg: f64) -> Vec<(f64, f64)> {
+    let radians = angle_deg.to_radians();
+    let c = radians.cos();
+    let s = radians.sin();
+    points
+        .iter()
+        .map(|(x, y)| {
+            let dx = x - center.0;
+            let dy = y - center.1;
+            (center.0 + dx * c - dy * s, center.1 + dx * s + dy * c)
+        })
+        .collect()
+}
+
+fn parse_legacy_shape(lua: &Lua, draw: &Draw, value: Value) -> mlua::Result<LegacyShape> {
+    let table = value
+        .as_table()
+        .ok_or_else(|| Error::RuntimeError("collision arguments must be tables".into()))?;
+    for key in ["point", "circle", "square", "triangle"] {
+        let part: Value = table.get(key)?;
+        if let Some(part) = part.as_table() {
+            return match key {
+                "point" => {
+                    let x = shape_field_number(part, "x")?;
+                    let y = shape_field_number(part, "y")?;
+                    Ok(LegacyShape {
+                        kind: LegacyShapeKind::Point,
+                        center: (x, y),
+                        radius: 0.0,
+                        points: vec![(x, y)],
+                    })
+                }
+                "circle" => {
+                    let x = shape_field_number(part, "x")?;
+                    let y = shape_field_number(part, "y")?;
+                    let radius = shape_field_number(part, "radius")?.abs();
+                    Ok(LegacyShape {
+                        kind: LegacyShapeKind::Circle,
+                        center: (x, y),
+                        radius,
+                        points: Vec::new(),
+                    })
+                }
+                "square" => {
+                    let x = shape_field_number(part, "x")?;
+                    let y = shape_field_number(part, "y")?;
+                    let width = shape_field_number(part, "width")?.abs();
+                    let height = shape_field_number(part, "height")?.abs();
+                    let angle: f64 = {
+                        let value: Value = part.get("angle")?;
+                        value.as_number().unwrap_or(0.0)
+                    };
+                    let center = (x + width * 0.5, y + height * 0.5);
+                    let corners = [
+                        (x, y),
+                        (x + width, y),
+                        (x + width, y + height),
+                        (x, y + height),
+                    ];
+                    Ok(LegacyShape {
+                        kind: LegacyShapeKind::Polygon,
+                        center,
+                        radius: width.max(height) * 0.5,
+                        points: rotate_points(&corners, center, angle),
+                    })
+                }
+                _ => {
+                    let x1 = shape_field_number(part, "x1")?;
+                    let y1 = shape_field_number(part, "y1")?;
+                    let x2 = shape_field_number(part, "x2")?;
+                    let y2 = shape_field_number(part, "y2")?;
+                    let x3 = shape_field_number(part, "x3")?;
+                    let y3 = shape_field_number(part, "y3")?;
+                    Ok(LegacyShape {
+                        kind: LegacyShapeKind::Polygon,
+                        center: ((x1 + x2 + x3) / 3.0, (y1 + y2 + y3) / 3.0),
+                        radius: 0.0,
+                        points: vec![(x1, y1), (x2, y2), (x3, y3)],
+                    })
+                }
+            };
+        }
+    }
+    let name: String = {
+        let value: Value = table.get("sprite")?;
+        if let Some(name) = value.as_string().and_then(|name| name.to_str().ok()) {
+            name.to_string()
+        } else if let Some(part) = value.as_table() {
+            String::from_lua(part.get("name")?, lua)?
+        } else {
+            return runtime("draw.collision: expected sprite, point, circle, square, or triangle");
+        }
+    };
+    let sprite = draw
+        .sprites
+        .get(&name)
+        .ok_or_else(|| Error::RuntimeError(format!("unknown sprite '{}'", name)))?;
+    let x = shape_field_number(table, "x")?;
+    let y = shape_field_number(table, "y")?;
+    let scale = {
+        let value: Value = table.get("scale")?;
+        value.as_number().unwrap_or(1.0).max(1.0)
+    };
+    let angle = {
+        let value: Value = table.get("angle")?;
+        value.as_number().unwrap_or(0.0)
+    };
+    let flip: Value = table.get("flip")?;
+    let flip_x = flip
+        .as_table()
+        .and_then(|table| table.raw_get::<Value>(1).ok())
+        .and_then(|value| value.as_boolean())
+        .unwrap_or(false);
+    let flip_y = flip
+        .as_table()
+        .and_then(|table| table.raw_get::<Value>(2).ok())
+        .and_then(|value| value.as_boolean())
+        .unwrap_or(false);
+    let pivot: Value = table.get("pivot")?;
+    let pivot_x = pivot
+        .as_table()
+        .and_then(|table| table.raw_get::<Value>(1).ok())
+        .and_then(|value| number_f64(&value))
+        .unwrap_or(sprite.width as f64 * 0.5);
+    let pivot_y = pivot
+        .as_table()
+        .and_then(|table| table.raw_get::<Value>(2).ok())
+        .and_then(|value| number_f64(&value))
+        .unwrap_or(sprite.height as f64 * 0.5);
+    let flipped_pivot_x = if flip_x {
+        sprite.width as f64 - pivot_x
+    } else {
+        pivot_x
+    };
+    let flipped_pivot_y = if flip_y {
+        sprite.height as f64 - pivot_y
+    } else {
+        pivot_y
+    };
+    let start_x = x - flipped_pivot_x * scale;
+    let start_y = y - flipped_pivot_y * scale;
+    let center = (
+        start_x + sprite.width as f64 * scale * 0.5,
+        start_y + sprite.height as f64 * scale * 0.5,
+    );
+    let radians = angle.to_radians();
+    let c = radians.cos();
+    let s = radians.sin();
+    let mut points = Vec::new();
+    for (row_index, row) in sprite.rows.iter().enumerate() {
+        for (column, index) in row.iter().enumerate() {
+            if *index < 0 {
+                continue;
+            }
+            let local_x = column as f64 * scale + scale * 0.5;
+            let local_y = row_index as f64 * scale + scale * 0.5;
+            let dx = local_x - sprite.width as f64 * scale * 0.5;
+            let dy = local_y - sprite.height as f64 * scale * 0.5;
+            points.push((center.0 + dx * c - dy * s, center.1 + dx * s + dy * c));
+        }
+    }
+    Ok(LegacyShape {
+        kind: LegacyShapeKind::Polygon,
+        center,
+        radius: 0.0,
+        points,
+    })
+}
+
+fn point_segment_distance(point: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let length_sq = dx * dx + dy * dy;
+    let t = if length_sq <= 0.0 {
+        0.0
+    } else {
+        (((point.0 - a.0) * dx + (point.1 - a.1) * dy) / length_sq).clamp(0.0, 1.0)
+    };
+    let projected = (a.0 + dx * t, a.1 + dy * t);
+    ((point.0 - projected.0).powi(2) + (point.1 - projected.1).powi(2)).sqrt()
+}
+
+fn shapes_overlap(a: &LegacyShape, b: &LegacyShape) -> bool {
+    match (a.kind, b.kind) {
+        (LegacyShapeKind::Circle, LegacyShapeKind::Circle) => {
+            let dx = a.center.0 - b.center.0;
+            let dy = a.center.1 - b.center.1;
+            (dx * dx + dy * dy).sqrt() <= a.radius + b.radius
+        }
+        (LegacyShapeKind::Circle, _) | (_, LegacyShapeKind::Circle) => {
+            let (circle, polygon) = if a.kind == LegacyShapeKind::Circle {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            if polygon.contains(circle.center) {
+                return true;
+            }
+            polygon.points.iter().any(|point| {
+                let dx = point.0 - circle.center.0;
+                let dy = point.1 - circle.center.1;
+                dx * dx + dy * dy <= circle.radius * circle.radius
+            }) || polygon.points.windows(2).any(|pair| {
+                point_segment_distance(circle.center, pair[0], pair[1]) <= circle.radius
+            }) || (polygon.points.len() > 2
+                && point_segment_distance(
+                    circle.center,
+                    polygon.points[polygon.points.len() - 1],
+                    polygon.points[0],
+                ) <= circle.radius)
+        }
+        _ => {
+            if !a.points.is_empty() && a.points.iter().any(|point| b.contains(*point)) {
+                return true;
+            }
+            if !b.points.is_empty() && b.points.iter().any(|point| a.contains(*point)) {
+                return true;
+            }
+            if a.points.len() >= 3 && b.points.len() >= 3 {
+                for polygon in [a.points.as_slice(), b.points.as_slice()] {
+                    let mut edges: Vec<[(f64, f64); 2]> =
+                        polygon.windows(2).map(|pair| [pair[0], pair[1]]).collect();
+                    if polygon.len() > 2 {
+                        edges.push([polygon[polygon.len() - 1], polygon[0]]);
+                    }
+                    for pair in &edges {
+                        let dx = pair[1].0 - pair[0].0;
+                        let dy = pair[1].1 - pair[0].1;
+                        let length = (dx * dx + dy * dy).sqrt();
+                        if length <= 0.0 {
+                            continue;
+                        }
+                        let axis = (-dy / length, dx / length);
+                        let project = |points: &[(f64, f64)]| {
+                            let mut min = f64::INFINITY;
+                            let mut max = f64::NEG_INFINITY;
+                            for point in points {
+                                let value = point.0 * axis.0 + point.1 * axis.1;
+                                min = min.min(value);
+                                max = max.max(value);
+                            }
+                            (min, max)
+                        };
+                        let (amin, amax) = project(&a.points);
+                        let (bmin, bmax) = project(&b.points);
+                        if amax < bmin || bmax < amin {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn legacy_angle_from_vector(dx: f64, dy: f64) -> Option<f64> {
+    if !dx.is_finite() || !dy.is_finite() || dx * dx + dy * dy < 1e-18 {
+        return None;
+    }
+    let degrees = dy.atan2(dx).to_degrees().round().rem_euclid(360.0);
+    Some(degrees)
+}
+
+fn legacy_shapes_same_kind(a: &LegacyShape, b: &LegacyShape) -> bool {
+    a.kind == b.kind && a.points.len() == b.points.len()
+}
+
+fn interpolate_legacy_shape(a: &LegacyShape, b: &LegacyShape, t: f64) -> Option<LegacyShape> {
+    if !legacy_shapes_same_kind(a, b) {
+        return None;
+    }
+    let lerp = |x: f64, y: f64| x + (y - x) * t;
+    let points = if a.points.is_empty() {
+        Vec::new()
+    } else {
+        a.points
+            .iter()
+            .zip(b.points.iter())
+            .map(|(from, to)| (lerp(from.0, to.0), lerp(from.1, to.1)))
+            .collect()
+    };
+    Some(LegacyShape {
+        kind: a.kind,
+        center: (lerp(a.center.0, b.center.0), lerp(a.center.1, b.center.1)),
+        radius: lerp(a.radius, b.radius),
+        points,
+    })
+}
+
+fn legacy_surface_angle(
+    shape: &LegacyShape,
+    contact: (f64, f64),
+    other_center: (f64, f64),
+) -> Option<f64> {
+    match shape.kind {
+        LegacyShapeKind::Point => legacy_angle_from_vector(
+            other_center.0 - shape.center.0,
+            other_center.1 - shape.center.1,
+        ),
+        LegacyShapeKind::Circle => {
+            let mut dx = contact.0 - shape.center.0;
+            let mut dy = contact.1 - shape.center.1;
+            if dx * dx + dy * dy < 1e-12 {
+                dx = other_center.0 - shape.center.0;
+                dy = other_center.1 - shape.center.1;
+            }
+            legacy_angle_from_vector(dx, dy)
+        }
+        LegacyShapeKind::Polygon => {
+            if shape.points.len() < 3 {
+                return legacy_angle_from_vector(
+                    contact.0 - shape.center.0,
+                    contact.1 - shape.center.1,
+                );
+            }
+            let mut best = f64::INFINITY;
+            let mut normal = (0.0, 0.0);
+            for (index, start) in shape.points.iter().enumerate() {
+                let end = shape.points[(index + 1) % shape.points.len()];
+                let ex = end.0 - start.0;
+                let ey = end.1 - start.1;
+                let length_sq = ex * ex + ey * ey;
+                if length_sq <= 0.0 {
+                    continue;
+                }
+                let t = (((contact.0 - start.0) * ex + (contact.1 - start.1) * ey) / length_sq)
+                    .clamp(0.0, 1.0);
+                let qx = start.0 + ex * t;
+                let qy = start.1 + ey * t;
+                let distance = (contact.0 - qx).powi(2) + (contact.1 - qy).powi(2);
+                if distance >= best {
+                    continue;
+                }
+                best = distance;
+                let mut nx = ey;
+                let mut ny = -ex;
+                if nx * (shape.center.0 - start.0) + ny * (shape.center.1 - start.1) > 0.0 {
+                    nx = -nx;
+                    ny = -ny;
+                }
+                normal = (nx, ny);
+            }
+            legacy_angle_from_vector(normal.0, normal.1)
+        }
+    }
+}
+
+fn tile_is_solid(map: &TileMap, tile: i32) -> bool {
+    tile >= 0 && (map.solid_all || map.solid.contains(&tile))
+}
+
+fn clear_tilemap_body_ids(draw: &mut Draw, name: Option<&str>) {
+    for map in draw.tilemaps.map.values_mut() {
+        if name.is_none_or(|target| map.name == target) {
+            map.body_ids.clear();
+        }
+    }
+}
+
+fn sync_tilemap_bodies(draw: &mut Draw, name: &str) {
+    let Some(map) = draw.tilemaps.get(name).cloned() else {
+        return;
+    };
+    for id in &map.body_ids {
+        draw.physics.remove_body(*id);
+    }
+    let mut body_ids = Vec::new();
+    let size = map.size as f64;
+    for (row, cells) in map.rows.iter().enumerate() {
+        for (column, tile) in cells.iter().enumerate() {
+            if !tile_is_solid(&map, *tile) {
+                continue;
+            }
+            let body = Body {
+                shape: ShapeKind::Box,
+                kind: BodyType::Static,
+                x: (column as f64 + 0.5) * size,
+                y: (row as f64 + 0.5) * size,
+                half_w: size * 0.5,
+                half_h: size * 0.5,
+                ..Body::default()
+            };
+            if let Some(id) = draw.physics.add_body(body) {
+                body_ids.push(id);
+            }
+        }
+    }
+    if let Some(map) = draw.tilemaps.get_mut(name) {
+        map.body_ids = body_ids;
+    }
+}
+
+fn contact_point(a: &LegacyShape, b: &LegacyShape) -> (f64, f64) {
+    let mut found = Vec::new();
+    for point in &b.points {
+        if a.contains(*point) {
+            found.push(*point);
+        }
+    }
+    for point in &a.points {
+        if b.contains(*point) {
+            found.push(*point);
+        }
+    }
+    if found.is_empty() {
+        return b.center;
+    }
+    let x = found.iter().map(|point| point.0).sum::<f64>() / found.len() as f64;
+    let y = found.iter().map(|point| point.1).sum::<f64>() / found.len() as f64;
+    (x, y)
+}
+
+fn draw_ttf(
+    draw: &mut Draw,
+    name: &str,
+    x: f64,
+    y: f64,
+    text: &str,
+    color: [f32; 4],
+    alpha: f64,
+) -> bool {
+    let Some(font) = draw.ttf_fonts.get(name) else {
+        return false;
+    };
+    let size = font.size as f64;
+    let mut samples = Vec::new();
+    let mut cursor_x = x;
+    for ch in text.chars() {
+        if ch == '\n' {
+            cursor_x = x;
+            continue;
+        }
+        let id = font.font.glyph_id(ch);
+        let glyph = id.with_scale_and_position(size as f32, point(cursor_x as f32, y as f32));
+        if let Some(outline) = font.font.outline_glyph(glyph) {
+            outline.draw(|gx, gy, coverage| {
+                samples.push((x as i32 + gx as i32, y as i32 + gy as i32, coverage));
+            });
+        }
+        cursor_x += font.font.as_scaled(size as f32).h_advance(id) as f64;
+    }
+    let scale = alpha.clamp(0.0, 1.0);
+    for (px, py, coverage) in samples {
+        let mut color = color;
+        color[3] *= coverage * scale as f32;
+        put_pixel(draw, px, py, color);
+    }
+    true
+}
+
+fn ttf_metrics(draw: &Draw, name: &str, text: &str) -> Option<(f64, f64)> {
+    let font = draw.ttf_fonts.get(name)?;
+    let size = font.size as f64;
+    let mut width = 0.0;
+    let mut lines = 1;
+    for ch in text.chars() {
+        if ch == '\n' {
+            lines += 1;
+            continue;
+        }
+        let id = font.font.glyph_id(ch);
+        width += font.font.as_scaled(size as f32).h_advance(id) as f64;
+    }
+    Some((width, size * lines as f64))
+}
+
+fn color_distance(a: &[f32; 4], b: &[f32; 4]) -> f32 {
+    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2) + (a[3] - b[3]).powi(2)
+}
+
+fn nearest_color(colors: &[[f32; 4]], color: &[f32; 4]) -> Option<usize> {
+    colors
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            color_distance(a, color)
+                .partial_cmp(&color_distance(b, color))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(index, _)| index)
+}
+
+fn register_image_sprite_data(
+    draw: &mut Draw,
+    name: &str,
+    image: &LoadedImage,
+    max_colors: usize,
+    use_alpha: bool,
+    palette: Option<&[[f32; 4]]>,
+) -> Option<(usize, usize, usize)> {
+    let limit = max_colors.clamp(1, 256);
+    let mut colors: Vec<[f32; 4]> = palette
+        .filter(|colors| !colors.is_empty())
+        .map(|colors| colors.to_vec())
+        .unwrap_or_default();
+    let mut rows = Vec::with_capacity(image.height);
+    for row in image.pixels.chunks(image.width) {
+        let mut cells = Vec::with_capacity(image.width);
+        for pixel in row {
+            let color = [
+                pixel[0] as f32 / 255.0,
+                pixel[1] as f32 / 255.0,
+                pixel[2] as f32 / 255.0,
+                if use_alpha {
+                    pixel[3] as f32 / 255.0
+                } else {
+                    1.0
+                },
+            ];
+            let index = if !colors.is_empty() {
+                nearest_color(&colors, &color)?
+            } else {
+                match colors.iter().position(|stored| {
+                    (stored[0] - color[0]).abs() < 0.002
+                        && (stored[1] - color[1]).abs() < 0.002
+                        && (stored[2] - color[2]).abs() < 0.002
+                        && (stored[3] - color[3]).abs() < 0.002
+                }) {
+                    Some(index) => index,
+                    None if colors.len() < limit => {
+                        colors.push(color);
+                        colors.len() - 1
+                    }
+                    None => nearest_color(&colors, &color)?,
+                }
+            };
+            cells.push(index as i32);
+        }
+        rows.push(cells);
+    }
+    let sprite_index = match draw.sprite_order.iter().position(|old| old == name) {
+        Some(index) => index,
+        None => {
+            if draw.sprite_order.len() >= 1024 {
+                return None;
+            }
+            draw.sprite_order.push(name.to_string());
+            draw.sprite_order.len() - 1
+        }
+    };
+    draw.sprites.insert(
+        name.to_string(),
+        Sprite {
+            width: image.width,
+            height: image.height,
+            rows,
+            colors: colors.clone(),
+        },
+    );
+    if draw.palette_slots.len() < colors.len() {
+        draw.palette_slots.resize(colors.len(), [0.0; 4]);
+        draw.palette_order.resize(colors.len(), String::new());
+    }
+    for (slot, color) in colors.iter().enumerate() {
+        draw.palette_slots[slot] = *color;
+        draw.palette_order[slot].clear();
+    }
+    Some((sprite_index, 0, colors.len()))
+}
+
+fn asset_name_from_path(path: &str) -> Option<String> {
+    let file = path.rsplit(['/', '\\']).next()?;
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    (!stem.is_empty() && stem.len() <= 63).then(|| stem.to_string())
+}
+
+fn path_kind(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".png")
+        || lower.ends_with(".ppm")
+        || lower.ends_with(".pbm")
+        || lower.ends_with(".bmp")
+    {
+        Some("sprite")
+    } else if lower.ends_with(".gif") {
+        Some("frames")
+    } else if lower.ends_with(".ttf") || lower.ends_with(".otf") {
+        Some("ttf")
+    } else if lower.ends_with(".mid") || lower.ends_with(".midi") {
+        Some("midi")
+    } else if lower.ends_with(".wav")
+        || lower.ends_with(".ogg")
+        || lower.ends_with(".mp3")
+        || lower.ends_with(".flac")
+        || lower.ends_with(".m4a")
+    {
+        Some("audio")
+    } else {
+        None
+    }
+}
+
+fn looks_like_path(value: &str) -> bool {
+    value.contains('/') || value.contains('\\') || path_kind(value).is_some()
+}
+
+fn import_values(table: Option<&Table>) -> mlua::Result<Vec<Value>> {
+    let Some(table) = table else {
+        return Ok(Vec::new());
+    };
+    table
+        .clone()
+        .sequence_values::<Value>()
+        .collect::<mlua::Result<Vec<Value>>>()
+}
+
+fn import_named(table: Option<&Table>, key: &str) -> Option<Value> {
+    let value = table?.get::<Value>(key).ok()?;
+    (!matches!(value, Value::Nil)).then_some(value)
+}
+
+fn import_bool(value: Option<&Value>, default: bool) -> bool {
+    let Some(value) = value else {
+        return default;
+    };
+    if let Some(flag) = value.as_boolean() {
+        flag
+    } else if let Some(number) = number_f64(value) {
+        number != 0.0
+    } else if let Some(text) = value.as_string().and_then(|text| text.to_str().ok()) {
+        matches!(text.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    } else {
+        default
+    }
+}
+
+fn import_int(value: Option<&Value>, default: i64) -> i64 {
+    value
+        .and_then(number_f64)
+        .map(|number| number as i64)
+        .unwrap_or(default)
+}
+
+fn import_palette(draw: &Draw, value: Option<&Value>) -> mlua::Result<Vec<[f32; 4]>> {
+    let Some(table) = value.and_then(Value::as_table) else {
+        return Ok(Vec::new());
+    };
+    let mut colors = Vec::new();
+    for entry in table.clone().sequence_values::<Value>() {
+        colors.push(color_value(draw, entry?)?);
+    }
+    Ok(colors)
+}
+
+fn import_kind(values: &[Value], table: Option<&Table>) -> Option<String> {
+    if let Some(kind) = import_named(table, "kind").and_then(|value| {
+        value
+            .as_string()
+            .and_then(|text| text.to_str().ok().map(|text| text.to_string()))
+    }) {
+        return Some(kind.to_ascii_lowercase());
+    }
+    values.iter().find_map(|value| {
+        value
+            .as_string()
+            .and_then(|text| text.to_str().ok())
+            .map(|text| text.to_ascii_lowercase())
+            .filter(|text| {
+                matches!(
+                    text.as_str(),
+                    "sprite" | "font" | "ttf" | "audio" | "midi" | "melody" | "tilemap" | "frames"
+                )
+            })
+    })
+}
+
+fn draw_bitmap_text(
+    draw: &mut Draw,
+    x: i32,
+    y: i32,
+    text: &str,
+    font_name: &str,
+    color: [f32; 4],
+) -> bool {
+    let Some(font) = draw.bitmap_fonts.get(font_name).cloned() else {
+        return false;
+    };
+    let Some(sprite) = draw.sprites.get(&font.sprite).cloned() else {
+        return false;
+    };
+    let columns = sprite.width / font.cell_width.max(1);
+    if columns == 0 {
+        return false;
+    }
+    let mut cursor_x = x;
+    let mut cursor_y = y;
+    for ch in text.chars() {
+        if ch == '\n' {
+            cursor_x = x;
+            cursor_y += font.cell_height as i32 * font.scale as i32;
+            continue;
+        }
+        let code = ch as u32;
+        if code < font.first as u32 {
+            continue;
+        }
+        let slot = (code - font.first as u32) as usize;
+        let cell_x = slot % columns;
+        let cell_y = slot / columns;
+        for py in 0..font.cell_height {
+            for px in 0..font.cell_width {
+                let source_x = cell_x * font.cell_width + px;
+                let source_y = cell_y * font.cell_height + py;
+                let Some(index) = sprite
+                    .rows
+                    .get(source_y)
+                    .and_then(|row| row.get(source_x))
+                    .copied()
+                else {
+                    continue;
+                };
+                if index < 0 {
+                    continue;
+                }
+                let Some(source) = sprite.colors.get(index as usize).copied() else {
+                    continue;
+                };
+                let mut mixed = color;
+                mixed[3] *= source[3];
+                for sy in 0..font.scale {
+                    for sx in 0..font.scale {
+                        put_pixel(
+                            draw,
+                            cursor_x + px as i32 * font.scale as i32 + sx as i32,
+                            cursor_y + py as i32 * font.scale as i32 + sy as i32,
+                            mixed,
+                        );
+                    }
+                }
+            }
+        }
+        cursor_x += font.cell_width as i32 * font.scale as i32;
+    }
+    true
+}
+
+fn note_frequency(note: &str) -> Option<f32> {
+    let text = note.trim();
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut semitone = match bytes[0].to_ascii_uppercase() {
+        b'C' => 0,
+        b'D' => 2,
+        b'E' => 4,
+        b'F' => 5,
+        b'G' => 7,
+        b'A' => 9,
+        b'B' => 11,
+        _ => return None,
+    };
+    let mut index = 1;
+    if index < bytes.len() {
+        match bytes[index] {
+            b'#' => {
+                semitone += 1;
+                index += 1;
+            }
+            b'b' => {
+                semitone -= 1;
+                index += 1;
+            }
+            _ => {}
+        }
+    }
+    let octave: i32 = text.get(index..)?.parse().ok()?;
+    let midi = (octave + 1) * 12 + semitone;
+    Some(440.0 * 2.0f32.powf((midi - 69) as f32 / 12.0))
+}
+
+fn parse_notes(value: Value) -> mlua::Result<Vec<Note>> {
+    let table = value
+        .as_table()
+        .ok_or_else(|| Error::RuntimeError("melody notes must be a table".into()))?;
+    let mut notes = Vec::new();
+    for item in table.clone().sequence_values::<Value>() {
+        let item = item?;
+        let (note, beats) = if let Some(entry) = item.as_table() {
+            let named = entry
+                .get::<Value>("note")
+                .ok()
+                .filter(|value| !matches!(value, Value::Nil));
+            let note = match named {
+                Some(value) => value,
+                None => entry.get::<Value>(1)?,
+            };
+            let duration = entry
+                .get::<Value>("duration")
+                .ok()
+                .filter(|value| !matches!(value, Value::Nil));
+            let beats = match duration {
+                Some(value) => number_value(&value),
+                None => entry
+                    .get::<Value>(2)
+                    .ok()
+                    .filter(|value| !matches!(value, Value::Nil))
+                    .and_then(|value| number_value(&value)),
+            }
+            .unwrap_or(1.0);
+            (note, beats)
+        } else {
+            (item.clone(), 1.0)
+        };
+        let frequency = note
+            .as_string()
+            .and_then(|string| string.to_str().ok())
+            .and_then(|string| note_frequency(string.as_ref()))
+            .unwrap_or(0.0);
+        notes.push(Note {
+            frequency,
+            beats: beats.max(0.01),
+        });
+    }
+    Ok(notes)
+}
+
+fn append_note(player: &Player, wave: &str, frequency: f32, duration: Duration, amplitude: f32) {
+    if frequency <= 0.0 {
+        player.append(SineWave::new(440.0).take_duration(duration).amplify(0.0));
+        return;
+    }
+    let gain = amplitude
+        * match wave {
+            "square" => 0.12,
+            "saw" | "sawtooth" => 0.16,
+            "triangle" => 0.22,
+            _ => 0.2,
+        };
+    match wave {
+        "square" => player.append(
+            SquareWave::new(frequency)
+                .take_duration(duration)
+                .amplify(gain),
+        ),
+        "saw" | "sawtooth" => player.append(
+            SawtoothWave::new(frequency)
+                .take_duration(duration)
+                .amplify(gain),
+        ),
+        "triangle" => player.append(
+            TriangleWave::new(frequency)
+                .take_duration(duration)
+                .amplify(gain),
+        ),
+        _ => player.append(
+            SineWave::new(frequency)
+                .take_duration(duration)
+                .amplify(gain),
+        ),
+    }
+}
+
+fn button_name(button: Button) -> Option<&'static str> {
+    match button {
+        Button::South => Some("a"),
+        Button::East => Some("b"),
+        Button::North => Some("x"),
+        Button::West => Some("y"),
+        Button::C => Some("c"),
+        Button::Z => Some("z"),
+        Button::LeftTrigger => Some("lb"),
+        Button::LeftTrigger2 => Some("lt"),
+        Button::RightTrigger => Some("rb"),
+        Button::RightTrigger2 => Some("rt"),
+        Button::Select => Some("back"),
+        Button::Start => Some("start"),
+        Button::Mode => Some("mode"),
+        Button::LeftThumb => Some("l3"),
+        Button::RightThumb => Some("r3"),
+        Button::DPadUp => Some("dpadup"),
+        Button::DPadDown => Some("dpaddown"),
+        Button::DPadLeft => Some("dpadleft"),
+        Button::DPadRight => Some("dpadright"),
+        _ => None,
+    }
+}
+
+fn axis_name(axis: Axis) -> Option<&'static str> {
+    match axis {
+        Axis::LeftStickX => Some("leftx"),
+        Axis::LeftStickY => Some("lefty"),
+        Axis::RightStickX => Some("rightx"),
+        Axis::RightStickY => Some("righty"),
+        Axis::DPadX => Some("dpadx"),
+        Axis::DPadY => Some("dpady"),
+        Axis::LeftZ => Some("triggerleft"),
+        Axis::RightZ => Some("triggerright"),
+        _ => None,
+    }
+}
+
+fn gamepad_button(name: &str) -> Option<Button> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "a" | "south" | "cross" => Some(Button::South),
+        "b" | "east" | "circle" => Some(Button::East),
+        "x" | "north" | "triangle" => Some(Button::North),
+        "y" | "west" | "square" => Some(Button::West),
+        "c" => Some(Button::C),
+        "z" => Some(Button::Z),
+        "lb" | "leftshoulder" | "lefttrigger" => Some(Button::LeftTrigger),
+        "l2" | "lefttrigger2" | "lt2" => Some(Button::LeftTrigger2),
+        "rb" | "rightshoulder" | "righttrigger" => Some(Button::RightTrigger),
+        "r2" | "righttrigger2" | "rt2" => Some(Button::RightTrigger2),
+        "back" | "select" => Some(Button::Select),
+        "start" => Some(Button::Start),
+        "mode" | "guide" => Some(Button::Mode),
+        "l3" | "leftthumb" | "leftstick" => Some(Button::LeftThumb),
+        "r3" | "rightthumb" | "rightstick" => Some(Button::RightThumb),
+        "dpadup" | "up" => Some(Button::DPadUp),
+        "dpaddown" | "down" => Some(Button::DPadDown),
+        "dpadleft" | "left" => Some(Button::DPadLeft),
+        "dpadright" | "right" => Some(Button::DPadRight),
+        _ => None,
+    }
+}
+
+fn gamepad_axis(name: &str) -> Option<Axis> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "leftx" | "lx" => Some(Axis::LeftStickX),
+        "lefty" | "ly" => Some(Axis::LeftStickY),
+        "rightx" | "rx" => Some(Axis::RightStickX),
+        "righty" | "ry" => Some(Axis::RightStickY),
+        "leftz" | "triggerleft" | "lt" => Some(Axis::LeftZ),
+        "rightz" | "triggerright" | "rt" => Some(Axis::RightZ),
+        "dpadx" => Some(Axis::DPadX),
+        "dpady" => Some(Axis::DPadY),
+        _ => None,
+    }
+}
+
+fn parse_gamepad_index(args: &[Value], position: usize) -> mlua::Result<Option<usize>> {
+    let Some(value) = args.get(position) else {
+        return Ok(None);
+    };
+    if matches!(value, Value::Nil) {
+        return Ok(None);
+    }
+    let index = value
+        .as_integer()
+        .ok_or_else(|| Error::RuntimeError("gamepad index must be 1..4".into()))?;
+    if !(1..=4).contains(&index) {
+        return runtime("gamepad index must be 1..4");
+    }
+    Ok(Some(index as usize - 1))
+}
+
+fn gamepad_slot_mut(state: &mut Draw, index: Option<usize>) -> Option<&mut GamepadSlotState> {
+    let index = index?;
+    if index >= 4 {
+        return None;
+    }
+    while state.gamepad_slots.len() <= index {
+        state.gamepad_slots.push(GamepadSlotState::default());
+    }
+    Some(&mut state.gamepad_slots[index])
+}
+
+fn gamepad_press(state: &mut Draw, index: Option<usize>, name: &str) {
+    if !state.gamepad_held.contains(name) {
+        state.gamepad_pressed.insert(name.to_string());
+    }
+    state.gamepad_held.insert(name.to_string());
+    if let Some(slot) = gamepad_slot_mut(state, index) {
+        if !slot.held.contains(name) {
+            slot.pressed.insert(name.to_string());
+        }
+        slot.held.insert(name.to_string());
+    }
+}
+
+fn gamepad_release(state: &mut Draw, index: Option<usize>, name: &str) {
+    state.gamepad_held.remove(name);
+    if let Some(slot) = gamepad_slot_mut(state, index) {
+        slot.held.remove(name);
+    }
+}
+
+fn gamepad_axis_update(state: &mut Draw, index: Option<usize>, axis: Axis, value: f32) {
+    let Some(name) = axis_name(axis) else {
+        return;
+    };
+    let value = normalize_gamepad_axis(axis, value);
+    if value.abs() >= 0.5 && state.gamepad_axes.get(name).copied().unwrap_or(0.0).abs() < 0.5 {
+        state.gamepad_pressed.insert(name.to_string());
+    }
+    state.gamepad_axes.insert(name.to_string(), value);
+    if let Some(slot) = gamepad_slot_mut(state, index) {
+        if value.abs() >= 0.5 && slot.axes.get(name).copied().unwrap_or(0.0).abs() < 0.5 {
+            slot.pressed.insert(name.to_string());
+        }
+        slot.axes.insert(name.to_string(), value);
+    }
+}
+
+fn gamepad_canonical_name(name: &str) -> String {
+    let key = name.trim().to_ascii_lowercase();
+    if let Some(button) = gamepad_button(&key) {
+        return button_name(button).unwrap_or(key.as_str()).to_string();
+    }
+    if let Some(axis) = gamepad_axis(&key) {
+        return axis_name(axis).unwrap_or(key.as_str()).to_string();
+    }
+    key
+}
+
+fn normalize_gamepad_axis(axis: Axis, value: f32) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    if matches!(axis, Axis::LeftZ | Axis::RightZ) {
+        return ((value + 1.0) / 2.0).clamp(0.0, 1.0);
+    }
+    const DEADZONE: f32 = 0.15;
+    if value.abs() < DEADZONE {
+        return 0.0;
+    }
+    (value - value.signum() * DEADZONE) / (1.0 - DEADZONE)
+}
+
+fn poll_gamepad(state: &mut Draw) {
+    if state.gamepad.is_none() {
+        state.gamepad = Gilrs::new().ok();
+    }
+    let Some(mut gilrs) = state.gamepad.take() else {
+        return;
+    };
+    let ids: Vec<GamepadId> = gilrs.gamepads().map(|(id, _)| id).collect();
+    while let Some(event) = gilrs.next_event() {
+        let slot = ids.iter().position(|id| *id == event.id);
+        match event.event {
+            EventType::ButtonPressed(button, _) => {
+                if let Some(name) = button_name(button) {
+                    gamepad_press(state, slot, name);
+                }
+            }
+            EventType::ButtonRepeated(button, _) => {
+                if let Some(name) = button_name(button) {
+                    gamepad_press(state, slot, name);
+                }
+            }
+            EventType::ButtonReleased(button, _) => {
+                if let Some(name) = button_name(button) {
+                    gamepad_release(state, slot, name);
+                }
+            }
+            EventType::ButtonChanged(button, value, _) => {
+                if let Some(name) = button_name(button) {
+                    if value >= 0.5 {
+                        gamepad_press(state, slot, name);
+                    } else {
+                        gamepad_release(state, slot, name);
+                    }
+                }
+            }
+            EventType::AxisChanged(axis, value, _) => {
+                gamepad_axis_update(state, slot, axis, value);
+            }
+            _ => {}
+        }
+    }
+    state.gamepad_count = gilrs.gamepads().count();
+    while state.gamepad_slots.len() < state.gamepad_count.min(4) {
+        state.gamepad_slots.push(GamepadSlotState::default());
+    }
+    state.gamepad = Some(gilrs);
+}
+
+fn gamepad_value(state: &mut Draw, name: &str, index: Option<usize>) -> f32 {
+    poll_gamepad(state);
+    let key = name.trim().to_ascii_lowercase();
+    if let Some(index) = index
+        && let Some(value) = state
+            .gamepad_slots
+            .get(index)
+            .and_then(|slot| slot.axes.get(&key))
+            .copied()
+    {
+        return value;
+    }
+    if index.is_none()
+        && let Some(value) = state.gamepad_axes.get(&key).copied()
+    {
+        return value;
+    }
+    let Some(gilrs) = state.gamepad.as_ref() else {
+        return 0.0;
+    };
+    let mut best: f32 = 0.0;
+    let mut consider = |value: f32| {
+        if value.abs() > best.abs() {
+            best = value;
+        }
+    };
+    if let Some(index) = index {
+        if let Some((_, gamepad)) = gilrs.gamepads().nth(index) {
+            if let Some(button) = gamepad_button(&key) {
+                consider(
+                    gamepad
+                        .button_data(button)
+                        .map(|data| data.value())
+                        .unwrap_or(0.0),
+                );
+            }
+            if let Some(axis) = gamepad_axis(&key) {
+                consider(normalize_gamepad_axis(axis, gamepad.value(axis)));
+            }
+        }
+    } else {
+        for (_, gamepad) in gilrs.gamepads() {
+            if let Some(button) = gamepad_button(&key) {
+                consider(
+                    gamepad
+                        .button_data(button)
+                        .map(|data| data.value())
+                        .unwrap_or(0.0),
+                );
+            }
+            if let Some(axis) = gamepad_axis(&key) {
+                consider(normalize_gamepad_axis(axis, gamepad.value(axis)));
+            }
+        }
+    }
+    best
+}
+
+fn start_rumble(
+    state: &mut Draw,
+    strong: f32,
+    weak: f32,
+    duration_ms: u32,
+    index: Option<usize>,
+) -> bool {
+    poll_gamepad(state);
+    let Some(mut gilrs) = state.gamepad.take() else {
+        return false;
+    };
+    let now = Instant::now();
+    state.rumbles.retain(|(_, until)| *until > now);
+    let mut ids: Vec<GamepadId> = gilrs
+        .gamepads()
+        .filter(|(_, gamepad)| gamepad.is_connected() && gamepad.is_ff_supported())
+        .map(|(id, _)| id)
+        .collect();
+    if let Some(index) = index {
+        let selected = gilrs.gamepads().nth(index).map(|(id, _)| id);
+        ids.retain(|id| Some(*id) == selected);
+    }
+    if ids.is_empty() {
+        state.gamepad = Some(gilrs);
+        return false;
+    }
+    let duration = Ticks::from_ms(duration_ms.max(50));
+    let strong = (strong.clamp(0.0, 1.0) * u16::MAX as f32) as u16;
+    let weak = (weak.clamp(0.0, 1.0) * u16::MAX as f32) as u16;
+    let effect = EffectBuilder::new()
+        .add_effect(BaseEffect {
+            kind: BaseEffectType::Strong { magnitude: strong },
+            scheduling: Replay {
+                after: Ticks::default(),
+                play_for: duration,
+                with_delay: Ticks::default(),
+            },
+            envelope: Default::default(),
+        })
+        .add_effect(BaseEffect {
+            kind: BaseEffectType::Weak { magnitude: weak },
+            scheduling: Replay {
+                after: Ticks::default(),
+                play_for: duration,
+                with_delay: Ticks::default(),
+            },
+            envelope: Default::default(),
+        })
+        .gamepads(&ids)
+        .finish(&mut gilrs);
+    state.gamepad = Some(gilrs);
+    let Ok(effect) = effect else {
+        return false;
+    };
+    let started = effect.play().is_ok();
+    state.rumbles.push((
+        effect,
+        now + Duration::from_millis(duration_ms.max(50) as u64),
+    ));
+    started
+}
+
+fn opaque_bytes(color: [f32; 4]) -> [u8; 4] {
+    [
+        (color[0].clamp(0.0, 1.0) * 255.0) as u8,
+        (color[1].clamp(0.0, 1.0) * 255.0) as u8,
+        (color[2].clamp(0.0, 1.0) * 255.0) as u8,
+        255,
+    ]
+}
+
+fn effective_alpha(state: &Draw, color: [f32; 4]) -> f32 {
+    (color[3].clamp(0.0, 1.0) * state.alpha as f32 / 255.0).clamp(0.0, 1.0)
+}
+
+fn fill_opaque_rect(
+    state: &mut Draw,
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+    bytes: [u8; 4],
+) {
+    if state.width == 0
+        || state.height == 0
+        || min_x > max_x
+        || min_y > max_y
+        || max_x < 0
+        || max_y < 0
+    {
+        return;
+    }
+    let x0 = min_x.max(0) as usize;
+    let y0 = min_y.max(0) as usize;
+    let x1 = (max_x as usize).min(state.width - 1);
+    let y1 = (max_y as usize).min(state.height - 1);
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+    for y in y0..=y1 {
+        let start = (y * state.width + x0) * 4;
+        let end = (y * state.width + x1 + 1) * 4;
+        for chunk in state.frame[start..end].as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&bytes);
+        }
+    }
+}
+
+fn disable_fast_mode(state: &mut Draw) {
+    if state.gpu_mode {
+        state.gpu_mode = false;
+        state.gpu_batch.clear();
+    }
+}
+
+fn put_pixel(state: &mut Draw, x: i32, y: i32, color: [f32; 4]) {
+    if x < 0 || y < 0 || x as usize >= state.width || y as usize >= state.height {
+        return;
+    }
+    let index = (y as usize * state.width + x as usize) * 4;
+    let alpha = effective_alpha(state, color);
+    if alpha >= 1.0 {
+        state.frame[index..index + 4].copy_from_slice(&opaque_bytes(color));
+        return;
+    }
+    for channel in 0..3 {
+        let value =
+            color[channel] * alpha + state.frame[index + channel] as f32 / 255.0 * (1.0 - alpha);
+        state.frame[index + channel] = (value.clamp(0.0, 1.0) * 255.0) as u8;
+    }
+    state.frame[index + 3] = 255;
+}
+
+fn fill_rect(state: &mut Draw, x: i32, y: i32, width: i32, height: i32, color: [f32; 4]) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    if effective_alpha(state, color) >= 1.0 {
+        fill_opaque_rect(
+            state,
+            x,
+            y,
+            x + width - 1,
+            y + height - 1,
+            opaque_bytes(color),
+        );
+        return;
+    }
+    for row in y..y + height {
+        for column in x..x + width {
+            put_pixel(state, column, row, color);
+        }
+    }
+}
+
+fn draw_line(state: &mut Draw, x0: i32, y0: i32, x1: i32, y1: i32, color: [f32; 4]) {
+    let mut x = x0;
+    let mut y = y0;
+    let dx = (x1 - x0).abs();
+    let dy = -(y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut error = dx + dy;
+    loop {
+        put_pixel(state, x, y, color);
+        if x == x1 && y == y1 {
+            break;
+        }
+        let doubled = 2 * error;
+        if doubled >= dy {
+            error += dy;
+            x += sx;
+        }
+        if doubled <= dx {
+            error += dx;
+            y += sy;
+        }
+    }
+}
+
+fn fill_circle(state: &mut Draw, cx: i32, cy: i32, radius: i32, color: [f32; 4]) {
+    let radius = radius.max(0);
+    for y in cy - radius..=cy + radius {
+        for x in cx - radius..=cx + radius {
+            let dx = x - cx;
+            let dy = y - cy;
+            if dx * dx + dy * dy <= radius * radius {
+                put_pixel(state, x, y, color);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_triangle(
+    state: &mut Draw,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    color: [f32; 4],
+) {
+    let min_x = x0.min(x1).min(x2);
+    let max_x = x0.max(x1).max(x2);
+    let min_y = y0.min(y1).min(y2);
+    let max_y = y0.max(y1).max(y2);
+    let sign = |ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64| {
+        (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    };
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
+            let a = sign(x0 as f64, y0 as f64, x1 as f64, y1 as f64, px, py);
+            let b = sign(x1 as f64, y1 as f64, x2 as f64, y2 as f64, px, py);
+            let c = sign(x2 as f64, y2 as f64, x0 as f64, y0 as f64, px, py);
+            if (a >= 0.0 && b >= 0.0 && c >= 0.0) || (a <= 0.0 && b <= 0.0 && c <= 0.0) {
+                put_pixel(state, x, y, color);
+            }
+        }
+    }
+}
+
+fn fill_rotated_rect(
+    state: &mut Draw,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    angle_deg: f64,
+    color: [f32; 4],
+) {
+    let angle = physics::deg_to_rad(angle_deg);
+    let c = angle.cos();
+    let s = angle.sin();
+    let half_w = width.abs() * 0.5;
+    let half_h = height.abs() * 0.5;
+    let reach_x = (half_w * c.abs() + half_h * s.abs()).ceil() as i32;
+    let reach_y = (half_w * s.abs() + half_h * c.abs()).ceil() as i32;
+    let cx = physics::round_half_away(x) as i32;
+    let cy = physics::round_half_away(y) as i32;
+    if angle_deg % 360.0 == 0.0 {
+        let min_x = (x - half_w).ceil() as i32;
+        let max_x = (x + half_w).floor() as i32;
+        let min_y = (y - half_h).ceil() as i32;
+        let max_y = (y + half_h).floor() as i32;
+        if effective_alpha(state, color) >= 1.0 {
+            fill_opaque_rect(state, min_x, min_y, max_x, max_y, opaque_bytes(color));
+        } else {
+            for py in min_y..=max_y {
+                for px in min_x..=max_x {
+                    put_pixel(state, px, py, color);
+                }
+            }
+        }
+        return;
+    }
+    for py in cy - reach_y..=cy + reach_y {
+        for px in cx - reach_x..=cx + reach_x {
+            let dx = px as f64 - x;
+            let dy = py as f64 - y;
+            let local_x = dx * c + dy * s;
+            let local_y = -dx * s + dy * c;
+            if local_x.abs() <= half_w && local_y.abs() <= half_h {
+                put_pixel(state, px, py, color);
+            }
+        }
+    }
+}
+
+fn draw_sprite_at(
+    state: &mut Draw,
+    x: f64,
+    y: f64,
+    name: &str,
+    scale: usize,
+    angle_deg: f64,
+) -> bool {
+    let Some(sprite) = state.sprites.get(name).cloned() else {
+        return false;
+    };
+    let scale = scale.max(1);
+    let width = sprite.width * scale;
+    let height = sprite.height * scale;
+    let angle = physics::deg_to_rad(angle_deg);
+    let c = angle.cos();
+    let s = angle.sin();
+    let pivot_x = sprite.width as f64 * 0.5;
+    let pivot_y = sprite.height as f64 * 0.5;
+    let reach_x = ((width as f64 * c.abs() + height as f64 * s.abs()) * 0.5).ceil() as i32;
+    let reach_y = ((width as f64 * s.abs() + height as f64 * c.abs()) * 0.5).ceil() as i32;
+    let cx = physics::round_half_away(x) as i32;
+    let cy = physics::round_half_away(y) as i32;
+    for py in cy - reach_y..=cy + reach_y {
+        for px in cx - reach_x..=cx + reach_x {
+            let dx = px as f64 - x;
+            let dy = py as f64 - y;
+            let local_x = dx * c + dy * s + pivot_x;
+            let local_y = -dx * s + dy * c + pivot_y;
+            if local_x < 0.0 || local_y < 0.0 {
+                continue;
+            }
+            let source_x = (local_x / scale as f64) as usize;
+            let source_y = (local_y / scale as f64) as usize;
+            let Some(row) = sprite.rows.get(source_y) else {
+                continue;
+            };
+            let Some(index) = row.get(source_x).copied() else {
+                continue;
+            };
+            if index < 0 {
+                continue;
+            }
+            if let Some(color) = sprite.colors.get(index as usize).copied() {
+                put_pixel(state, px, py, color);
+            }
+        }
+    }
+    true
+}
+
+fn draw_text(state: &mut Draw, x: i32, y: i32, text: &str, size: i32, color: [f32; 4]) {
+    const SIZES: [i32; 4] = [4, 8, 16, 24];
+    let scale = SIZES[size.clamp(0, 3) as usize];
+    let mut cursor_x = x;
+    let mut cursor_y = y;
+    for byte in text.bytes() {
+        if byte == b'\n' {
+            cursor_x = x;
+            cursor_y += scale + 1;
+            continue;
+        }
+        if !(0x20..0x7f).contains(&byte) {
+            continue;
+        }
+        let rows = font::glyph(byte);
+        for py in 0..scale {
+            let source_y = py * 8 / scale;
+            let row = rows[source_y as usize];
+            for px in 0..scale {
+                let source_x = px * 8 / scale;
+                if row & (1 << source_x) != 0 {
+                    fill_rect(state, cursor_x + px, cursor_y + py, 1, 1, color);
+                }
+            }
+        }
+        cursor_x += scale + 1;
+    }
+}
+
+fn parse_sprite_rows(value: Value) -> mlua::Result<Vec<Vec<i32>>> {
+    let table = value
+        .as_table()
+        .ok_or_else(|| Error::RuntimeError("sprite rows must be a table".into()))?;
+    let mut rows = Vec::new();
+    for row in table.clone().sequence_values::<Value>() {
+        let row = row?;
+        let mut values = Vec::new();
+        if let Some(text) = row.as_string().and_then(|text| text.to_str().ok()) {
+            for part in text.split(|ch: char| ch == ',' || ch.is_whitespace()) {
+                if part.is_empty() {
+                    continue;
+                }
+                let value: f64 = part
+                    .parse()
+                    .map_err(|_| Error::RuntimeError("sprite row contains a non-number".into()))?;
+                values.push(value as i32);
+            }
+        } else if let Some(row) = row.as_table() {
+            for value in row.clone().sequence_values::<Value>() {
+                let value = value?;
+                let number = number_value(&value).ok_or_else(|| {
+                    Error::RuntimeError("sprite row contains a non-number".into())
+                })?;
+                values.push(number as i32);
+            }
+        } else {
+            return runtime("sprite row must be a table or string");
+        }
+        rows.push(values);
+    }
+    if rows.is_empty() {
+        return runtime("sprite must have at least one row");
+    }
+    Ok(rows)
+}
+
+fn parse_sprite(draw: &Draw, rows: Value, palette: Option<Value>) -> mlua::Result<Sprite> {
+    let rows = parse_sprite_rows(rows)?;
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut colors = Vec::new();
+    if let Some(palette) = palette
+        && !matches!(palette, Value::Nil)
+    {
+        let table = palette
+            .as_table()
+            .ok_or_else(|| Error::RuntimeError("sprite palette must be a table".into()))?;
+        for value in table.clone().sequence_values::<Value>() {
+            colors.push(color_value(draw, value?)?);
+        }
+    }
+    if colors.is_empty() {
+        let max_index = rows
+            .iter()
+            .flat_map(|row| row.iter())
+            .filter(|index| **index >= 0)
+            .map(|index| *index as usize)
+            .max()
+            .unwrap_or(0);
+        colors.resize(max_index + 1, [0.0; 4]);
+        for (index, color) in colors.iter_mut().enumerate() {
+            *color = draw.palette_slots.get(index).copied().ok_or_else(|| {
+                Error::RuntimeError(format!("sprite uses undefined palette index {}", index))
+            })?;
+        }
+    }
+    Ok(Sprite {
+        width,
+        height: rows.len(),
+        rows,
+        colors,
+    })
+}
+
+fn parse_physics_body(draw: &Draw, value: Value) -> mlua::Result<Body> {
+    let table = value
+        .as_table()
+        .ok_or_else(|| Error::RuntimeError("draw.physicsbody: expected a table".into()))?;
+    let mut body = Body {
+        restitution: 0.0,
+        friction: 0.5,
+        ..Body::default()
+    };
+    body.x = field_number(table, "x", 0.0)?;
+    body.y = field_number(table, "y", 0.0)?;
+    body.angle = field_number(table, "angle", 0.0)?;
+    body.vx = field_number(table, "vx", 0.0)?;
+    body.vy = field_number(table, "vy", 0.0)?;
+    body.omega = field_number(table, "omega", 0.0)?;
+    body.restitution = field_number(table, "restitution", 0.0)?;
+    body.friction = field_number(table, "friction", 0.5)?;
+    body.linear_damping = field_number(table, "lineardamping", 0.0)?;
+    body.angular_damping = field_number(table, "angulardamping", 0.0)?;
+    let density = field_number(table, "density", 0.001)?;
+    let mass = field_number(table, "mass", -1.0)?;
+    let scale = field_number(table, "scale", 1.0)?;
+    body.sensor = field_bool(table, "sensor", false)?;
+    body.category = field_u32(table, "category", u32::MAX)?;
+    body.mask = field_u32(table, "mask", u32::MAX)?;
+    let body_type: Value = table.get("type")?;
+    let body_type_name = body_type
+        .as_string()
+        .and_then(|name| name.to_str().ok())
+        .map(|name| name.to_string());
+    body.kind = match body_type_name.as_deref() {
+        None | Some("dynamic") => BodyType::Dynamic,
+        Some("static") => BodyType::Static,
+        Some("kinematic") => BodyType::Kinematic,
+        Some(_) => return runtime("draw.physicsbody: invalid type"),
+    };
+    let color: Value = table.get("color")?;
+    if let Some(name) = color.as_string().and_then(|name| name.to_str().ok()) {
+        if !draw.palette.contains_key(name.as_ref()) {
+            return runtime(format!("unknown palette '{}'", name));
+        }
+        body.color = name.as_ref().to_string();
+        body.has_color = true;
+    }
+    if !(0.0..=1.0).contains(&body.restitution) {
+        return runtime("draw.physicsbody: restitution must be 0..1");
+    }
+    if !(0.0..=1000.0).contains(&body.friction) {
+        return runtime("draw.physicsbody: friction must be 0..1000");
+    }
+    if density <= 0.0
+        || scale < 1.0
+        || scale > 1_000_000.0
+        || body.linear_damping < 0.0
+        || body.angular_damping < 0.0
+        || mass < -1.0
+    {
+        return runtime("draw.physicsbody: invalid body parameters");
+    }
+    body.sprite_scale = scale;
+
+    let circle: Value = table.get("circle")?;
+    let box_shape: Value = table.get("box")?;
+    let sprite: Value = table.get("sprite")?;
+    let triangle: Value = table.get("triangle")?;
+    if !matches!(circle, Value::Nil) {
+        let circle = circle.as_table().ok_or_else(|| {
+            Error::RuntimeError("draw.physicsbody: circle must be a table".into())
+        })?;
+        body.radius = field_number(circle, "radius", -1.0)?;
+        if body.radius <= 0.0 {
+            return runtime("draw.physicsbody: radius must be positive");
+        }
+        body.shape = ShapeKind::Circle;
+    } else if !matches!(box_shape, Value::Nil) {
+        let box_shape = box_shape
+            .as_table()
+            .ok_or_else(|| Error::RuntimeError("draw.physicsbody: box must be a table".into()))?;
+        let width = field_number(box_shape, "width", -1.0)?;
+        let height = field_number(box_shape, "height", -1.0)?;
+        if width <= 0.0 || height <= 0.0 {
+            return runtime("draw.physicsbody: box size must be positive");
+        }
+        body.half_w = width * 0.5;
+        body.half_h = height * 0.5;
+        body.shape = ShapeKind::Box;
+    } else if !matches!(sprite, Value::Nil) {
+        let name = sprite
+            .as_string()
+            .and_then(|name| name.to_str().ok())
+            .ok_or_else(|| Error::RuntimeError("draw.physicsbody: sprite must be a name".into()))?;
+        let some_sprite = draw.sprites.get(name.as_ref()).ok_or_else(|| {
+            Error::RuntimeError(format!(
+                "draw.physicsbody: sprite '{}' is not defined",
+                name
+            ))
+        })?;
+        body.half_w = some_sprite.width as f64 * scale * 0.5;
+        body.half_h = some_sprite.height as f64 * scale * 0.5;
+        body.sprite = name.as_ref().to_string();
+        body.has_sprite = true;
+        body.shape = ShapeKind::Box;
+    } else if !matches!(triangle, Value::Nil) {
+        let triangle = triangle.as_table().ok_or_else(|| {
+            Error::RuntimeError("draw.physicsbody: triangle must be a table".into())
+        })?;
+        let first: Value = triangle.raw_get(1)?;
+        if number_f64(&first).is_some() {
+            let mut values = [0.0f64; 6];
+            for (index, value) in values.iter_mut().enumerate() {
+                let item: Value = triangle.raw_get(index + 1)?;
+                *value = number_f64(&item).ok_or_else(|| {
+                    Error::RuntimeError("draw.physicsbody: triangle needs 6 numbers".into())
+                })?;
+            }
+            for index in 0..3 {
+                body.verts[index] = Vec2::new(values[index * 2], values[index * 2 + 1]);
+            }
+        } else {
+            let names = ["x1", "y1", "x2", "y2", "x3", "y3"];
+            let mut values = [0.0f64; 6];
+            for (index, name) in names.iter().enumerate() {
+                values[index] = field_number(triangle, name, 0.0)?;
+            }
+            for index in 0..3 {
+                body.verts[index] = Vec2::new(values[index * 2], values[index * 2 + 1]);
+            }
+        }
+        if physics::shape_area(&body) <= 1e-9 {
+            return runtime("draw.physicsbody: triangle is degenerate");
+        }
+        body.shape = ShapeKind::Triangle;
+    } else {
+        return runtime("draw.physicsbody: expected circle, box, sprite, or triangle");
+    }
+
+    body.angle = physics::deg_to_rad(body.angle);
+    body.omega = physics::deg_to_rad(body.omega);
+    body.mass = if mass < 0.0 {
+        physics::shape_area(&body) * density
+    } else {
+        mass
+    };
+    if !body.mass.is_finite() || body.mass <= 0.0 {
+        body.mass = 0.001;
+    }
+    if body.kind == BodyType::Dynamic {
+        body.inv_mass = 1.0 / body.mass;
+        body.inertia = match body.shape {
+            ShapeKind::Circle => 0.5 * body.mass * body.radius * body.radius,
+            ShapeKind::Box => {
+                body.mass
+                    * ((body.half_w * 2.0) * (body.half_w * 2.0)
+                        + (body.half_h * 2.0) * (body.half_h * 2.0))
+                    / 12.0
+            }
+            ShapeKind::Triangle => {
+                let max_d2 = body
+                    .verts
+                    .iter()
+                    .map(|vertex| vertex.x * vertex.x + vertex.y * vertex.y)
+                    .fold(0.0f64, f64::max);
+                body.mass * max_d2.max(1.0)
+            }
+        };
+        if body.inertia > 0.0 {
+            body.inv_inertia = 1.0 / body.inertia;
+        }
+    }
+    Ok(body)
+}
+
+fn parse_physics_joint(
+    kind: &str,
+    a: usize,
+    b: usize,
+    world: &World,
+    options: Option<Value>,
+) -> mlua::Result<Joint> {
+    let kind = match kind {
+        "distance" => 0,
+        "spring" => 1,
+        "pin" => 2,
+        _ => return runtime("draw.physicsjoint: unknown joint type"),
+    };
+    let body_a = world
+        .body(a)
+        .ok_or_else(|| Error::RuntimeError(format!("draw.physics: body {} is not defined", a)))?;
+    let body_b = world
+        .body(b)
+        .ok_or_else(|| Error::RuntimeError(format!("draw.physics: body {} is not defined", b)))?;
+    let dist = ((body_b.x - body_a.x).powi(2) + (body_b.y - body_a.y).powi(2)).sqrt();
+    let mut joint = Joint {
+        kind,
+        a,
+        b,
+        rest: dist,
+        stiffness: if kind == 1 { 100.0 } else { 1.0 },
+        damping: if kind == 1 { 2.0 } else { 0.0 },
+        ..Joint::default()
+    };
+    if let Some(options) = options
+        && !matches!(options, Value::Nil)
+    {
+        let table = options.as_table().ok_or_else(|| {
+            Error::RuntimeError("draw.physicsjoint: options must be a table".into())
+        })?;
+        joint.rest = field_number(table, "length", field_number(table, "rest", dist)?)?;
+        joint.stiffness = field_number(table, "stiffness", joint.stiffness)?;
+        joint.damping = field_number(table, "damping", joint.damping)?;
+        joint.local_a.x = field_number(table, "ax", 0.0)?;
+        joint.local_a.y = field_number(table, "ay", 0.0)?;
+        joint.local_b.x = field_number(table, "bx", 0.0)?;
+        joint.local_b.y = field_number(table, "by", 0.0)?;
+    }
+    if !joint.rest.is_finite()
+        || joint.rest < 0.0
+        || !joint.stiffness.is_finite()
+        || joint.stiffness < 0.0
+        || !joint.damping.is_finite()
+        || joint.damping < 0.0
+    {
+        return runtime("draw.physicsjoint: invalid joint parameters");
+    }
+    if kind != 1 && joint.stiffness > 1.0 {
+        return runtime("draw.physicsjoint: stiffness must be 0..1");
+    }
+    if kind == 1 && joint.stiffness > 10_000.0 {
+        return runtime("draw.physicsjoint: stiffness is too large");
+    }
+    Ok(joint)
+}
+
+fn parse_u32_value(value: &Value, label: &str) -> mlua::Result<u32> {
+    let number = number_f64(value)
+        .ok_or_else(|| Error::RuntimeError(format!("{} must be an integer", label)))?;
+    if !number.is_finite() || number < 0.0 || number > u32::MAX as f64 {
+        return runtime(format!("{} must be 0..4294967295", label));
+    }
+    Ok(number as u32)
+}
+
+fn physics_id(value: Value) -> mlua::Result<usize> {
+    let id = value
+        .as_integer()
+        .ok_or_else(|| Error::RuntimeError("physics body id must be an integer".into()))?;
+    if id <= 0 {
+        return runtime("physics body id must be positive");
+    }
+    Ok(id as usize)
+}
+
+fn register_soft(lua: &Lua, state: &mut Draw) -> mlua::Result<()> {
+    let spec: Table = lua.load(SOFT_SPEC).eval()?;
+    let compiled = compile_shader(lua, "soft".to_string(), spec)?;
+    state.shaders.insert("soft".to_string(), compiled);
+    state.ids.insert(0, "soft".to_string());
+    Ok(())
+}
+
+pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
+    let state = std::rc::Rc::new(std::cell::RefCell::new(Draw::default()));
+    register_soft(lua, &mut state.borrow_mut())?;
+    let table = lua.create_table()?;
+
+    {
+        let state = state.clone();
+        table.set(
+            "shader",
+            lua.create_function(move |lua, (name, spec): (String, Table)| {
+                let mut compiled = compile_shader(lua, name.clone(), spec)?;
+                let mut draw = state.borrow_mut();
+                if let Some(old) = draw.shaders.get(&name) {
+                    let preserved: Vec<(usize, usize)> = compiled
+                        .uniforms()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, uniform)| {
+                            old.uniforms()
+                                .iter()
+                                .position(|old| old.name == uniform.name)
+                                .map(|old_slot| (slot, old_slot))
+                        })
+                        .collect();
+                    for (slot, old_slot) in preserved {
+                        compiled.values_mut()[slot] = old.values()[old_slot];
+                    }
+                }
+                let id = draw.next_id;
+                draw.next_id += 1;
+                draw.shaders.insert(name.clone(), compiled);
+                draw.ids.insert(id, name);
+                Ok(id)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "shadersource",
+            lua.create_function(move |lua, value: Value| {
+                let draw = state.borrow();
+                let name = resolve_name(lua, &draw, value)?;
+                let shader = draw
+                    .shaders
+                    .get(&name)
+                    .ok_or_else(|| Error::RuntimeError(format!("unknown shader '{}'", name)))?;
+                Ok(shader.glsl().to_string())
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "shaderparam",
+            lua.create_function(
+                move |lua, (value, uniform, args): (Value, String, Variadic<Value>)| {
+                    let name = {
+                        let draw = state.borrow();
+                        resolve_name(lua, &draw, value)?
+                    };
+                    let args: Vec<Value> = args.into_iter().collect();
+                    if args.is_empty() || args.len() > 4 {
+                        return runtime("shaderparam expects 1 to 4 value components");
+                    }
+                    let mut draw = state.borrow_mut();
+                    let shader = draw
+                        .shaders
+                        .get_mut(&name)
+                        .ok_or_else(|| Error::RuntimeError(format!("unknown shader '{}'", name)))?;
+                    let Some(slot) = shader.uniforms().iter().position(|u| u.name == uniform)
+                    else {
+                        return Ok(false);
+                    };
+                    let mut values = shader.values()[slot];
+                    for (index, arg) in args.iter().enumerate() {
+                        values[index] = number_value(arg).ok_or_else(|| {
+                            Error::RuntimeError("shaderparam component must be a number".into())
+                        })?;
+                    }
+                    Ok(shader.set_uniform(&uniform, values))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "shaderparams",
+            lua.create_function(move |lua, (value, params): (Value, Table)| {
+                let name = {
+                    let draw = state.borrow();
+                    resolve_name(lua, &draw, value)?
+                };
+                let mut draw = state.borrow_mut();
+                let shader = draw
+                    .shaders
+                    .get_mut(&name)
+                    .ok_or_else(|| Error::RuntimeError(format!("unknown shader '{}'", name)))?;
+                let mut count = 0;
+                for entry in params.pairs::<String, Value>() {
+                    let (uniform, value) = entry?;
+                    let slot = shader
+                        .uniforms()
+                        .iter()
+                        .position(|u| u.name == uniform)
+                        .ok_or_else(|| {
+                            Error::RuntimeError(format!("unknown uniform '{}'", uniform))
+                        })?;
+                    let values = value_vec4(value, shader.values()[slot])?;
+                    shader.values_mut()[slot] = values;
+                    count += 1;
+                }
+                Ok(count)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "shaderremove",
+            lua.create_function(move |lua, value: Value| {
+                let name = {
+                    let draw = state.borrow();
+                    resolve_name(lua, &draw, value)?
+                };
+                let mut draw = state.borrow_mut();
+                let removed = draw.shaders.remove(&name).is_some();
+                draw.ids.retain(|_, stored| stored != &name);
+                draw.postfx.retain(|stored| stored != &name);
+                if draw.active.as_deref() == Some(name.as_str()) {
+                    draw.active = None;
+                }
+                Ok(removed)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "shadercount",
+            lua.create_function(move |_, ()| Ok(state.borrow().shaders.len()))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "setshader",
+            lua.create_function(move |lua, value: Value| {
+                if matches!(&value, Value::Nil) {
+                    state.borrow_mut().active = None;
+                    return Ok(true);
+                }
+                let name = {
+                    let draw = state.borrow();
+                    resolve_name(lua, &draw, value)?
+                };
+                if !state.borrow().shaders.contains_key(&name) {
+                    return Ok(false);
+                }
+                state.borrow_mut().active = Some(name);
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "postfx",
+            lua.create_function(move |lua, value: Value| {
+                let mut draw = state.borrow_mut();
+                let names = match value {
+                    Value::Nil => Vec::new(),
+                    Value::String(_) | Value::Integer(_) => {
+                        let name = resolve_name(lua, &draw, value)?;
+                        if !draw.shaders.contains_key(&name) {
+                            return runtime(format!("unknown shader '{}'", name));
+                        }
+                        vec![name]
+                    }
+                    Value::Table(table) => {
+                        let mut names = Vec::new();
+                        for item in table.sequence_values::<Value>() {
+                            let name = resolve_name(lua, &draw, item?)?;
+                            if !draw.shaders.contains_key(&name) {
+                                return runtime(format!("unknown shader '{}'", name));
+                            }
+                            names.push(name);
+                        }
+                        names
+                    }
+                    _ => return runtime("draw.postfx expects shader, list, or nil"),
+                };
+                draw.postfx = names;
+                Ok(draw.postfx.len() as i64)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "postfxcount",
+            lua.create_function(move |_, ()| Ok(state.borrow().postfx.len() as i64))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "palette",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if !(4..=5).contains(&args.len()) {
+                    return runtime("draw.palette expects name_or_index, r, g, b, [a]");
+                }
+                let component = |value: &Value, label: &str| -> mlua::Result<f32> {
+                    let number = number_f64(value).ok_or_else(|| {
+                        Error::RuntimeError(format!("{} must be a number", label))
+                    })?;
+                    if !number.is_finite() {
+                        return runtime(format!("{} must be finite", label));
+                    }
+                    Ok((number.clamp(0.0, 255.0) / 255.0) as f32)
+                };
+                let color = [
+                    component(&args[1], "red")?,
+                    component(&args[2], "green")?,
+                    component(&args[3], "blue")?,
+                    match args.get(4) {
+                        Some(alpha) => component(alpha, "alpha")?,
+                        None => 1.0,
+                    },
+                ];
+                let mut draw = state.borrow_mut();
+                let index = if let Some(name) = args[0]
+                    .as_string()
+                    .and_then(|name| name.to_str().ok())
+                    .map(|name| name.to_string())
+                {
+                    if name.is_empty() || name.len() > 63 {
+                        return runtime("palette name must be 1..63 characters");
+                    }
+                    let index = match draw.palette_order.iter().position(|old| old == &name) {
+                        Some(index) => index,
+                        None => {
+                            if draw.palette_order.len() >= 1024 {
+                                return runtime("palette is full");
+                            }
+                            draw.palette_order.push(name.clone());
+                            draw.palette_slots.push([0.0; 4]);
+                            draw.palette_order.len() - 1
+                        }
+                    };
+                    draw.palette.insert(name, color);
+                    index
+                } else if let Some(index) = args[0].as_integer() {
+                    if !(0..1024).contains(&index) {
+                        return runtime("palette index must be 0..1023");
+                    }
+                    let index = index as usize;
+                    if draw.palette_slots.len() <= index {
+                        draw.palette_slots.resize(index + 1, [0.0; 4]);
+                        draw.palette_order.resize(index + 1, String::new());
+                    }
+                    if let Some(name) = draw.palette_order.get(index).cloned()
+                        && !name.is_empty()
+                    {
+                        draw.palette.remove(&name);
+                        draw.palette_order[index].clear();
+                    }
+                    index
+                } else {
+                    return runtime("draw.palette expects a name or index");
+                };
+                draw.palette_slots[index] = color;
+                Ok(index)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "import",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.is_empty() || args.len() > 3 {
+                    return runtime("draw.import expects name_or_path, [opts]");
+                }
+                let source = String::from_lua(args[0].clone(), lua)?;
+                if source.is_empty() || source.len() > 63 {
+                    return runtime("draw.import name_or_path must be 1..63 characters");
+                }
+                let path = args
+                    .get(1)
+                    .and_then(|value| value.as_string())
+                    .and_then(|text| text.to_str().ok())
+                    .map(|text| text.to_string());
+                let opts_value = if path.is_some() {
+                    args.get(2).cloned()
+                } else {
+                    args.get(1).cloned()
+                };
+                let palette_value = if path.is_some() {
+                    None
+                } else {
+                    args.get(2).cloned()
+                };
+                let opts_table = opts_value.as_ref().and_then(Value::as_table);
+                let values = import_values(opts_table)?;
+                let named = |key: &str, index: usize| {
+                    import_named(opts_table, key).or_else(|| values.get(index).cloned())
+                };
+                let mut kind = import_kind(&values, opts_table)
+                    .or_else(|| path.as_deref().and_then(path_kind).map(str::to_string))
+                    .or_else(|| {
+                        path_kind(&source)
+                            .filter(|kind| *kind != "frames")
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "sprite".to_string());
+                if kind == "sprite"
+                    && values.len() >= 4
+                    && values[..3].iter().all(|value| number_f64(value).is_some())
+                    && number_f64(&values[3]).is_some()
+                {
+                    kind = "font".to_string();
+                }
+                if kind == "sprite"
+                    && ((matches!(values.first(), Some(Value::Table(_)))
+                        && matches!(values.get(1), Some(Value::Table(_)))
+                        && values.get(2).and_then(|value| value.as_integer()).is_some())
+                        || (import_named(opts_table, "rows").is_some()
+                            && import_named(opts_table, "tiles").is_some()))
+                {
+                    kind = "tilemap".to_string();
+                }
+                if kind == "sprite" && import_named(opts_table, "notes").is_some() {
+                    kind = "melody".to_string();
+                }
+                if kind == "frames" {
+                    return runtime("draw.import: use draw.frames for GIF files");
+                }
+                let name = if path.is_some() {
+                    source.clone()
+                } else if looks_like_path(&source) {
+                    asset_name_from_path(&source).ok_or_else(|| {
+                        Error::RuntimeError("draw.import: invalid asset name from path".into())
+                    })?
+                } else {
+                    source.clone()
+                };
+                if name.is_empty() || name.len() > 63 {
+                    return runtime("draw.import name must be 1..63 characters");
+                }
+                let file_path = path.as_deref().unwrap_or(&source);
+                match kind.as_str() {
+                    "sprite" if path.is_some() || path_kind(&source).is_some() => {
+                        let image = load_image(file_path).ok_or_else(|| {
+                            Error::RuntimeError(format!("draw.import: cannot load '{}'", file_path))
+                        })?;
+                        let max_colors = named("maxcolors", 0)
+                            .and_then(|value| number_f64(&value))
+                            .unwrap_or(256.0) as usize;
+                        let alpha = import_bool(named("alpha", 1).as_ref(), true);
+                        let palette_value = named("palette", 2).or(palette_value.clone());
+                        let palette_colors = {
+                            let draw = state.borrow();
+                            import_palette(&draw, palette_value.as_ref())?
+                        };
+                        let mut draw = state.borrow_mut();
+                        let Some((index, _, _)) = register_image_sprite_data(
+                            &mut draw,
+                            &name,
+                            &image,
+                            max_colors,
+                            alpha,
+                            Some(&palette_colors),
+                        ) else {
+                            return runtime("draw.import: too many sprites");
+                        };
+                        Ok(MultiValue::from_vec(vec![Value::Integer(index as i64)]))
+                    }
+                    "sprite" => {
+                        let rows_value = import_named(opts_table, "rows")
+                            .or_else(|| opts_value.clone())
+                            .unwrap_or(Value::Nil);
+                        let palette_value = import_named(opts_table, "palette").or(palette_value);
+                        let parsed = {
+                            let draw = state.borrow();
+                            parse_sprite(&draw, rows_value, palette_value)?
+                        };
+                        let mut draw = state.borrow_mut();
+                        let index = match draw.sprite_order.iter().position(|old| old == &name) {
+                            Some(index) => index,
+                            None => {
+                                if draw.sprite_order.len() >= 1024 {
+                                    return runtime("draw.import: too many sprites");
+                                }
+                                draw.sprite_order.push(name.clone());
+                                draw.sprite_order.len() - 1
+                            }
+                        };
+                        draw.sprites.insert(name, parsed);
+                        Ok(MultiValue::from_vec(vec![Value::Integer(index as i64)]))
+                    }
+                    "font" => {
+                        let image = load_image(file_path).ok_or_else(|| {
+                            Error::RuntimeError(format!("draw.import: cannot load '{}'", file_path))
+                        })?;
+                        let palette_value = named("palette", 4);
+                        let palette_colors = {
+                            let draw = state.borrow();
+                            import_palette(&draw, palette_value.as_ref())?
+                        };
+                        let cell_width = import_int(named("cellw", 0).as_ref(), 8).max(1) as usize;
+                        let cell_height = import_int(named("cellh", 1).as_ref(), 8).max(1) as usize;
+                        let first = import_int(named("first", 2).as_ref(), 32).clamp(0, 255) as u8;
+                        let scale = import_int(named("scale", 3).as_ref(), 1).max(1) as usize;
+                        let mut draw = state.borrow_mut();
+                        let Some((index, _, _)) = register_image_sprite_data(
+                            &mut draw,
+                            &name,
+                            &image,
+                            256,
+                            true,
+                            Some(&palette_colors),
+                        ) else {
+                            return runtime("draw.import: too many sprites");
+                        };
+                        if !draw.bitmap_fonts.contains_key(&name) {
+                            draw.bitmap_order.push(name.clone());
+                        }
+                        draw.bitmap_fonts.insert(
+                            name.clone(),
+                            BitmapFont {
+                                sprite: name,
+                                cell_width,
+                                cell_height,
+                                first,
+                                scale,
+                            },
+                        );
+                        Ok(MultiValue::from_vec(vec![Value::Integer(index as i64)]))
+                    }
+                    "ttf" => {
+                        let size = named("ptsize", 0)
+                            .and_then(|value| number_f64(&value))
+                            .or_else(|| named("size", 0).and_then(|value| number_f64(&value)))
+                            .unwrap_or(24.0);
+                        if !size.is_finite() || size <= 0.0 {
+                            return runtime("draw.import: font size must be positive");
+                        }
+                        let bytes = std::fs::read(file_path).map_err(|_| {
+                            Error::RuntimeError(format!("draw.import: cannot open '{}'", file_path))
+                        })?;
+                        let font = FontVec::try_from_vec(bytes).map_err(|_| {
+                            Error::RuntimeError(format!(
+                                "draw.import: invalid font '{}'",
+                                file_path
+                            ))
+                        })?;
+                        let style = named("style", 1)
+                            .and_then(|value| {
+                                value.as_string().and_then(|text| {
+                                    text.to_str().ok().map(|text| text.to_string())
+                                })
+                            })
+                            .unwrap_or_else(|| "normal".to_string());
+                        let outline = named("outline", 2)
+                            .and_then(|value| number_f64(&value))
+                            .unwrap_or(0.0);
+                        let mut draw = state.borrow_mut();
+                        let index = draw.next_id;
+                        draw.next_id += 1;
+                        draw.ids.insert(index, name.clone());
+                        if !draw.ttf_fonts.contains_key(&name) {
+                            draw.ttf_order.push(name.clone());
+                        }
+                        draw.ttf_fonts.insert(
+                            name,
+                            TtfFont {
+                                font,
+                                size: size as f32,
+                                style,
+                                outline: outline as f32,
+                            },
+                        );
+                        Ok(MultiValue::from_vec(vec![Value::Integer(index as i64)]))
+                    }
+                    "audio" => {
+                        let mode = named("mode", 0)
+                            .and_then(|value| {
+                                value.as_string().and_then(|text| {
+                                    text.to_str().ok().map(|text| text.to_string())
+                                })
+                            })
+                            .map(|text| text.to_ascii_lowercase())
+                            .unwrap_or_else(|| "sound".to_string());
+                        let mut draw = state.borrow_mut();
+                        let loaded = match mode.as_str() {
+                            "sample" => draw.audio_extra.sample(&name, file_path),
+                            "music" => draw.audio_extra.music(&name, file_path),
+                            _ => draw.audio_extra.sound(&name, file_path),
+                        };
+                        if !loaded {
+                            return runtime(format!("draw.import: cannot open '{}'", file_path));
+                        }
+                        let id = draw.next_id;
+                        draw.next_id += 1;
+                        draw.ids.insert(id, name);
+                        Ok(MultiValue::from_vec(vec![Value::Integer(id as i64)]))
+                    }
+                    "midi" => {
+                        let Some((notes, speed)) = parse_midi(file_path) else {
+                            return runtime(format!("draw.import: cannot open '{}'", file_path));
+                        };
+                        let mut draw = state.borrow_mut();
+                        let index = draw.melodies.len();
+                        draw.melodies.insert(name.clone(), notes);
+                        draw.midi_speeds.insert(name, speed);
+                        Ok(MultiValue::from_vec(vec![
+                            Value::Integer(index as i64),
+                            Value::Number(speed),
+                        ]))
+                    }
+                    "melody" => {
+                        let notes = if path.is_some() || path_kind(&source).is_some() {
+                            let Some((notes, speed)) = parse_midi(file_path) else {
+                                return runtime(format!(
+                                    "draw.import: cannot open '{}'",
+                                    file_path
+                                ));
+                            };
+                            state.borrow_mut().midi_speeds.insert(name.clone(), speed);
+                            notes
+                        } else {
+                            parse_notes(named("notes", 0).unwrap_or(Value::Nil))?
+                        };
+                        let count = notes.len();
+                        state.borrow_mut().melodies.insert(name, notes);
+                        Ok(MultiValue::from_vec(vec![Value::Integer(count as i64)]))
+                    }
+                    "tilemap" => {
+                        let rows_value = named("rows", 0).ok_or_else(|| {
+                            Error::RuntimeError("draw.import: tilemap rows are required".into())
+                        })?;
+                        let rows = tile_rows(&rows_value)?;
+                        let tiles_value = named("tiles", 1).ok_or_else(|| {
+                            Error::RuntimeError("draw.import: tilemap tiles are required".into())
+                        })?;
+                        let tiles_table = tiles_value.as_table().ok_or_else(|| {
+                            Error::RuntimeError("tilemap tiles must be a table".into())
+                        })?;
+                        let mut tiles = Vec::new();
+                        for tile in tiles_table.clone().sequence_values::<Value>() {
+                            tiles.push(String::from_lua(tile?, lua)?);
+                        }
+                        let size = import_int(named("size", 2).as_ref(), 0);
+                        if !(1..=4096).contains(&size) {
+                            return runtime("draw.import: tilemap size must be 1..4096");
+                        }
+                        let mut solid_all = false;
+                        let mut solid = Vec::new();
+                        if let Some(value) = named("solid", 3) {
+                            if let Some(flag) = value.as_boolean() {
+                                solid_all = flag;
+                            } else if let Some(table) = value.as_table() {
+                                for entry in table.clone().sequence_values::<Value>() {
+                                    solid.push(entry?.as_integer().ok_or_else(|| {
+                                        Error::RuntimeError(
+                                            "solid entries must be tile indices".into(),
+                                        )
+                                    })? as i32);
+                                }
+                            } else {
+                                return runtime(
+                                    "draw.import: tilemap solid must be a boolean or table",
+                                );
+                            }
+                        }
+                        let mut draw = state.borrow_mut();
+                        let index = draw
+                            .tilemaps
+                            .register(name.clone(), rows, tiles, size as i32);
+                        if let Some(map) = draw.tilemaps.get_mut(&name) {
+                            map.solid_all = solid_all;
+                            map.solid = solid;
+                        }
+                        sync_tilemap_bodies(&mut draw, &name);
+                        Ok(MultiValue::from_vec(vec![Value::Integer(
+                            index.saturating_sub(1) as i64,
+                        )]))
+                    }
+                    _ => runtime(format!("draw.import: unknown asset kind '{}'", kind)),
+                }
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "draw",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if !(3..=8).contains(&args.len()) {
+                    return runtime(
+                        "draw.draw expects x, y, name, [scale], [angle], [flip], [tint], [pivot]",
+                    );
+                }
+                let x = number_f64(&args[0])
+                    .ok_or_else(|| Error::RuntimeError("x must be a number".into()))?;
+                let y = number_f64(&args[1])
+                    .ok_or_else(|| Error::RuntimeError("y must be a number".into()))?;
+                let name = args[2]
+                    .as_string()
+                    .and_then(|name| name.to_str().ok())
+                    .map(|name| name.to_string())
+                    .ok_or_else(|| Error::RuntimeError("sprite name must be a string".into()))?;
+                let scale = args
+                    .get(3)
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(1);
+                if !(1..=1_000_000).contains(&scale) {
+                    return runtime("draw.draw: scale must be 1..1000000");
+                }
+                let angle = args
+                    .get(4)
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(0)
+                    .rem_euclid(360) as f64;
+                let tint = {
+                    let draw = state.borrow();
+                    match args.get(6) {
+                        Some(value) if !matches!(value, Value::Nil) => {
+                            Some(color_value(&draw, value.clone())?)
+                        }
+                        _ => None,
+                    }
+                };
+                let pivot = args.get(7).and_then(|value| value.as_table());
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                let sprite = draw
+                    .sprites
+                    .get(&name)
+                    .cloned()
+                    .ok_or_else(|| Error::RuntimeError(format!("unknown sprite '{}'", name)))?;
+                let flip = args.get(5).and_then(|value| value.as_table());
+                let flip_x = flip
+                    .and_then(|table| table.raw_get::<Value>(1).ok())
+                    .and_then(|value| value.as_boolean())
+                    .unwrap_or(false);
+                let flip_y = flip
+                    .and_then(|table| table.raw_get::<Value>(2).ok())
+                    .and_then(|value| value.as_boolean())
+                    .unwrap_or(false);
+                let pivot_x = pivot
+                    .and_then(|table| table.raw_get::<Value>(1).ok())
+                    .and_then(|value| number_f64(&value))
+                    .unwrap_or(sprite.width as f64 * 0.5);
+                let pivot_y = pivot
+                    .and_then(|table| table.raw_get::<Value>(2).ok())
+                    .and_then(|value| number_f64(&value))
+                    .unwrap_or(sprite.height as f64 * 0.5);
+                if !pivot_x.is_finite() || !pivot_y.is_finite() {
+                    return runtime("draw.draw: pivot must be finite");
+                }
+                let flipped_pivot_x = if flip_x {
+                    sprite.width as f64 - pivot_x
+                } else {
+                    pivot_x
+                };
+                let flipped_pivot_y = if flip_y {
+                    sprite.height as f64 - pivot_y
+                } else {
+                    pivot_y
+                };
+                let start_x = x - flipped_pivot_x * scale as f64;
+                let start_y = y - flipped_pivot_y * scale as f64;
+                let angle_rad = physics::deg_to_rad(angle);
+                let c = angle_rad.cos();
+                let s = angle_rad.sin();
+                let scaled_w = sprite.width as f64 * scale as f64;
+                let scaled_h = sprite.height as f64 * scale as f64;
+                let reach_x = ((scaled_w * c.abs() + scaled_h * s.abs()) * 0.5).ceil() as i32;
+                let reach_y = ((scaled_w * s.abs() + scaled_h * c.abs()) * 0.5).ceil() as i32;
+                let center_x = physics::round_half_away(start_x + scaled_w * 0.5) as i32;
+                let center_y = physics::round_half_away(start_y + scaled_h * 0.5) as i32;
+                for py in center_y - reach_y..=center_y + reach_y {
+                    for px in center_x - reach_x..=center_x + reach_x {
+                        let dx = px as f64 - start_x - scaled_w * 0.5;
+                        let dy = py as f64 - start_y - scaled_h * 0.5;
+                        let local_x = dx * c + dy * s + scaled_w * 0.5;
+                        let local_y = -dx * s + dy * c + scaled_h * 0.5;
+                        if local_x < 0.0 || local_y < 0.0 {
+                            continue;
+                        }
+                        let source_x = (local_x / scale as f64) as usize;
+                        let source_y = (local_y / scale as f64) as usize;
+                        let Some(index) = sprite
+                            .rows
+                            .get(source_y)
+                            .and_then(|row| row.get(source_x))
+                            .copied()
+                        else {
+                            continue;
+                        };
+                        if index < 0 {
+                            continue;
+                        }
+                        let source_x = if flip_x {
+                            sprite.width - 1 - source_x
+                        } else {
+                            source_x
+                        };
+                        let source_y = if flip_y {
+                            sprite.height - 1 - source_y
+                        } else {
+                            source_y
+                        };
+                        let index = sprite
+                            .rows
+                            .get(source_y)
+                            .and_then(|row| row.get(source_x))
+                            .copied()
+                            .unwrap_or(-1);
+                        if index < 0 {
+                            continue;
+                        }
+                        let Some(color) = sprite.colors.get(index as usize).copied() else {
+                            continue;
+                        };
+                        let color = match tint {
+                            Some(tint) => [
+                                color[0] * tint[0],
+                                color[1] * tint[1],
+                                color[2] * tint[2],
+                                color[3] * tint[3],
+                            ],
+                            None => color,
+                        };
+                        put_pixel(&mut draw, px, py, color);
+                    }
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "circle",
+            lua.create_function(
+                move |_, (x, y, radius, color, fill): (i64, i64, i64, Value, Option<i64>)| {
+                    let color = {
+                        let draw = state.borrow();
+                        color_value(&draw, color)?
+                    };
+                    let mut draw = state.borrow_mut();
+                    disable_fast_mode(&mut draw);
+                    if radius < 0 {
+                        return runtime("draw.circle: radius must be non-negative");
+                    }
+                    let fill = fill.unwrap_or(radius);
+                    if fill < 0 {
+                        return runtime("draw.circle: fill must be non-negative");
+                    }
+                    let fill = fill as i32;
+                    let x = x as i32;
+                    let y = y as i32;
+                    let radius = radius as i32;
+                    if fill >= radius {
+                        fill_circle(&mut draw, x, y, radius, color);
+                    } else {
+                        let inner = if fill == 0 {
+                            (radius - 1).max(0)
+                        } else {
+                            (radius - fill).max(0)
+                        };
+                        for py in y - radius..=y + radius {
+                            for px in x - radius..=x + radius {
+                                let dx = px - x;
+                                let dy = py - y;
+                                let distance = dx * dx + dy * dy;
+                                if distance <= radius * radius && distance > inner * inner {
+                                    put_pixel(&mut draw, px, py, color);
+                                }
+                            }
+                        }
+                    }
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "triangle",
+            lua.create_function(
+                move |_,
+                      (x0, y0, x1, y1, x2, y2, color, fill): (
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    Value,
+                    Option<i64>,
+                )| {
+                    let color = {
+                        let draw = state.borrow();
+                        color_value(&draw, color)?
+                    };
+                    let fill = fill.unwrap_or(1);
+                    if fill < 0 {
+                        return runtime("draw.triangle: fill must be non-negative");
+                    }
+                    let x0 = x0 as i32;
+                    let y0 = y0 as i32;
+                    let x1 = x1 as i32;
+                    let y1 = y1 as i32;
+                    let x2 = x2 as i32;
+                    let y2 = y2 as i32;
+                    let mut draw = state.borrow_mut();
+                    disable_fast_mode(&mut draw);
+                    if fill == 0 {
+                        draw_line(&mut draw, x0, y0, x1, y1, color);
+                        draw_line(&mut draw, x1, y1, x2, y2, color);
+                        draw_line(&mut draw, x2, y2, x0, y0, color);
+                    } else {
+                        fill_triangle(&mut draw, x0, y0, x1, y1, x2, y2, color);
+                    }
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "open",
+            lua.create_function(move |_, (width, height): (i64, i64)| {
+                let mut draw = state.borrow_mut();
+                restore_canvas(&mut draw);
+                let title = draw.title.clone();
+                draw.width = width.max(1) as usize;
+                draw.height = height.max(1) as usize;
+                draw.frame = vec![0; draw.width * draw.height * 4];
+                draw.physics.clear();
+                clear_tilemap_body_ids(&mut draw, None);
+                let runtime = Runtime::new(width.max(1) as u32, height.max(1) as u32, &title)
+                    .map_err(Error::RuntimeError)?;
+                let vsync = draw.vsync;
+                draw.gpu_batch.clear();
+                draw.runtime = Some(runtime);
+                if let Some(runtime) = draw.runtime.as_mut() {
+                    runtime.set_vsync(vsync);
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "mode",
+            lua.create_function(move |lua, value: Value| {
+                let mut draw = state.borrow_mut();
+                match value {
+                    Value::Nil => {
+                        let name = if draw.gpu_mode { "fast" } else { "compatible" };
+                        Ok(Value::String(lua.create_string(name)?))
+                    }
+                    Value::String(name) => {
+                        let name = name.to_str()?;
+                        match &name[..] {
+                            "fast" => {
+                                draw.gpu_mode = true;
+                                draw.gpu_batch.clear();
+                                Ok(Value::Boolean(true))
+                            }
+                            "compatible" => {
+                                disable_fast_mode(&mut draw);
+                                Ok(Value::Boolean(true))
+                            }
+                            _ => runtime("draw.mode expects fast or compatible"),
+                        }
+                    }
+                    _ => runtime("draw.mode expects [name]"),
+                }
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "vsync",
+            lua.create_function(move |_, enabled: Option<bool>| {
+                let mut draw = state.borrow_mut();
+                if let Some(enabled) = enabled {
+                    draw.vsync = enabled;
+                    if let Some(runtime) = draw.runtime.as_mut() {
+                        runtime.set_vsync(enabled);
+                    }
+                }
+                Ok(draw.vsync)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "title",
+            lua.create_function(move |_, title: String| {
+                let mut draw = state.borrow_mut();
+                draw.title = title.clone();
+                if let Some(runtime) = &draw.runtime {
+                    runtime.set_title(&title);
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "clear",
+            lua.create_function(move |_, value: Value| {
+                let color = {
+                    let draw = state.borrow();
+                    color_value(&draw, value)?
+                };
+                let mut draw = state.borrow_mut();
+                for index in (0..draw.frame.len()).step_by(4) {
+                    draw.frame[index] = (color[0].clamp(0.0, 1.0) * 255.0) as u8;
+                    draw.frame[index + 1] = (color[1].clamp(0.0, 1.0) * 255.0) as u8;
+                    draw.frame[index + 2] = (color[2].clamp(0.0, 1.0) * 255.0) as u8;
+                    draw.frame[index + 3] = 255;
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "square",
+            lua.create_function(
+                move |_,
+                      (x, y, width, height, color, mode): (
+                    i64,
+                    i64,
+                    i64,
+                    i64,
+                    Value,
+                    Option<i64>,
+                )| {
+                    let color = {
+                        let draw = state.borrow();
+                        color_value(&draw, color)?
+                    };
+                    let mut draw = state.borrow_mut();
+                    if mode == Some(0) {
+                        fill_rect(&mut draw, x as i32, y as i32, width as i32, 1, color);
+                        fill_rect(
+                            &mut draw,
+                            x as i32,
+                            y as i32 + height as i32 - 1,
+                            width as i32,
+                            1,
+                            color,
+                        );
+                        fill_rect(&mut draw, x as i32, y as i32, 1, height as i32, color);
+                        fill_rect(
+                            &mut draw,
+                            x as i32 + width as i32 - 1,
+                            y as i32,
+                            1,
+                            height as i32,
+                            color,
+                        );
+                    } else {
+                        fill_rect(
+                            &mut draw,
+                            x as i32,
+                            y as i32,
+                            width as i32,
+                            height as i32,
+                            color,
+                        );
+                    }
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "line",
+            lua.create_function(
+                move |_, (x0, y0, x1, y1, color): (i64, i64, i64, i64, Value)| {
+                    let color = {
+                        let draw = state.borrow();
+                        color_value(&draw, color)?
+                    };
+                    let mut draw = state.borrow_mut();
+                    draw_line(&mut draw, x0 as i32, y0 as i32, x1 as i32, y1 as i32, color);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "text",
+            lua.create_function(
+                move |_, (x, y, text, size, color): (i64, i64, String, i64, Value)| {
+                    let color = {
+                        let draw = state.borrow();
+                        color_value(&draw, color)?
+                    };
+                    let mut draw = state.borrow_mut();
+                    draw_text(&mut draw, x as i32, y as i32, &text, size as i32, color);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "key",
+            lua.create_function(move |_, name: String| {
+                Ok(state.borrow().held.contains(&key_alias(&name)))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "keypress",
+            lua.create_function(move |_, name: String| {
+                Ok(state.borrow_mut().pressed.remove(&key_alias(&name)))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "delta",
+            lua.create_function(move |_, ()| Ok(state.borrow().last.elapsed().as_secs_f64()))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "present",
+            lua.create_function(move |_, ()| {
+                let mut draw = state.borrow_mut();
+                restore_canvas(&mut draw);
+                poll_gamepad(&mut draw);
+                let now = Instant::now();
+                let delta = now.duration_since(draw.last).as_secs_f32();
+                draw.last = now;
+                draw.rumbles.retain(|(_, until)| *until > now);
+                draw.players.retain(|player| !player.empty());
+                let Some(mut runtime) = draw.runtime.take() else {
+                    let terminal_ok = match draw.terminal.as_mut() {
+                        Some(terminal) => terminal.present(),
+                        None => true,
+                    };
+                    return Ok(terminal_ok);
+                };
+                let draw_ref: &mut Draw = &mut draw;
+                let alive = runtime.pump(
+                    &mut draw_ref.held,
+                    &mut draw_ref.pressed,
+                    &mut draw_ref.mouse,
+                );
+                if !alive {
+                    draw.closed = true;
+                    draw.runtime = Some(runtime);
+                    if let Some(mut terminal) = draw.terminal.take() {
+                        terminal.stop();
+                    }
+                    return Ok(false);
+                }
+                let mut passes = Vec::new();
+                if draw.postfx.is_empty() {
+                    if let Some(name) = draw.active.as_ref()
+                        && let Some(shader) = draw.shaders.get(name)
+                    {
+                        passes.push(PostPass {
+                            name: name.as_str(),
+                            source: shader.glsl(),
+                            textures: shader.textures().len(),
+                            values: shader.values(),
+                        });
+                    }
+                } else {
+                    for name in &draw.postfx {
+                        if let Some(shader) = draw.shaders.get(name) {
+                            passes.push(PostPass {
+                                name: name.as_str(),
+                                source: shader.glsl(),
+                                textures: shader.textures().len(),
+                                values: shader.values(),
+                            });
+                        }
+                    }
+                }
+                let elapsed = draw.started.elapsed().as_secs_f32();
+                let use_batch = draw.gpu_mode && draw.gpu_batch.len() <= BATCH_CAPACITY;
+                let batch = if use_batch {
+                    Some((draw.gpu_batch.as_slice(), draw.gpu_clear))
+                } else {
+                    None
+                };
+                let result = runtime.render(&draw.frame, &passes, elapsed, delta, batch);
+                draw.gpu_batch.clear();
+                draw.runtime = Some(runtime);
+                result.map_err(Error::RuntimeError)?;
+                if let Some(terminal) = draw.terminal.as_mut()
+                    && !terminal.present()
+                {
+                    return Ok(false);
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "close",
+            lua.create_function(move |_, ()| {
+                let mut draw = state.borrow_mut();
+                restore_canvas(&mut draw);
+                draw.closed = true;
+                if let Some(mut terminal) = draw.terminal.take() {
+                    terminal.stop();
+                }
+                draw.players.clear();
+                draw.rumbles.clear();
+                draw.physics.clear();
+                clear_tilemap_body_ids(&mut draw, None);
+                if let Some(runtime) = draw.runtime.as_mut() {
+                    runtime.close();
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "term",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.is_empty() || args.iter().all(Value::is_nil) {
+                    let mut draw = state.borrow_mut();
+                    if let Some(mut terminal) = draw.terminal.take() {
+                        return Ok(terminal.stop());
+                    }
+                    return Ok(true);
+                }
+                if args.len() < 2 {
+                    return runtime("draw.term expects width, height or no arguments");
+                }
+                let width =
+                    (number_f64(&args[0]).unwrap_or(1.0).abs().round() as usize).clamp(1, 1000);
+                let height =
+                    (number_f64(&args[1]).unwrap_or(1.0).abs().round() as usize).clamp(1, 1000);
+                let mut draw = state.borrow_mut();
+                if let Some(terminal) = draw.terminal.as_mut() {
+                    terminal.resize(width, height, [255, 255, 255]);
+                } else {
+                    draw.terminal = Some(Terminal::new(width, height, [255, 255, 255]));
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "termclear",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let color = {
+                    let draw = state.borrow();
+                    match args.first() {
+                        Some(value) if !value.is_nil() => {
+                            rgb_from_color(color_value(&draw, value.clone())?)
+                        }
+                        _ => [255, 255, 255],
+                    }
+                };
+                let mut draw = state.borrow_mut();
+                let Some(terminal) = draw.terminal.as_mut() else {
+                    return Ok(false);
+                };
+                terminal.clear(color);
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "write",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 3 {
+                    return runtime("draw.write expects x, y, text[, color]");
+                }
+                let x = number_f64(&args[0]).unwrap_or(0.0) as i64;
+                let y = number_f64(&args[1]).unwrap_or(0.0) as i64;
+                let text = String::from_lua(args[2].clone(), lua)?;
+                let spec = {
+                    let draw = state.borrow();
+                    match args.get(3) {
+                        Some(value) if !value.is_nil() => {
+                            terminal_color_spec(&draw, value.clone(), GradientMode::Horizontal)?
+                        }
+                        _ => TerminalColorSpec::Solid([255, 255, 255]),
+                    }
+                };
+                let mut positions = Vec::new();
+                let mut cx = x;
+                let mut cy = y;
+                for ch in text.chars() {
+                    if ch == '\n' {
+                        cx = 0;
+                        cy += 1;
+                        continue;
+                    }
+                    if ch.is_control() {
+                        continue;
+                    }
+                    positions.push((cx, cy, ch));
+                    cx += 1;
+                }
+                if positions.is_empty() {
+                    return Ok(true);
+                }
+                let min_x = positions.iter().map(|(x, _, _)| *x).min().unwrap_or(0);
+                let max_x = positions.iter().map(|(x, _, _)| *x).max().unwrap_or(0);
+                let min_y = positions.iter().map(|(_, y, _)| *y).min().unwrap_or(0);
+                let max_y = positions.iter().map(|(_, y, _)| *y).max().unwrap_or(0);
+                let box_width = (max_x - min_x + 1).max(1) as usize;
+                let box_height = (max_y - min_y + 1).max(1) as usize;
+                let mut draw = state.borrow_mut();
+                let Some(terminal) = draw.terminal.as_mut() else {
+                    return Ok(false);
+                };
+                let mut written = false;
+                for (px, py, ch) in positions {
+                    let color = match &spec {
+                        TerminalColorSpec::Solid(color) => *color,
+                        TerminalColorSpec::Gradient { from, to, mode } => {
+                            let lx = (px - min_x).max(0) as usize;
+                            let ly = (py - min_y).max(0) as usize;
+                            mix_rgb(*from, *to, gradient_t(*mode, lx, ly, box_width, box_height))
+                        }
+                    };
+                    let mut buffer = [0u8; 4];
+                    let symbol = ch.encode_utf8(&mut buffer);
+                    if terminal.set(px, py, symbol, color) {
+                        written = true;
+                    }
+                }
+                Ok(written)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "read",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 2 {
+                    return runtime("draw.read expects x, y");
+                }
+                let x = number_f64(&args[0]).unwrap_or(0.0) as i64;
+                let y = number_f64(&args[1]).unwrap_or(0.0) as i64;
+                let draw = state.borrow();
+                let Some(terminal) = draw.terminal.as_ref() else {
+                    return Ok(MultiValue::from_vec(vec![Value::Nil]));
+                };
+                let Some((text, color)) = terminal.get(x, y) else {
+                    return Ok(MultiValue::from_vec(vec![Value::Nil]));
+                };
+                Ok(MultiValue::from_vec(vec![
+                    Value::String(lua.create_string(text)?),
+                    Value::Integer(color[0] as i64),
+                    Value::Integer(color[1] as i64),
+                    Value::Integer(color[2] as i64),
+                ]))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "termgradient",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 6 {
+                    return runtime(
+                        "draw.termgradient expects x, y, width, height, color1, color2",
+                    );
+                }
+                let x = number_f64(&args[0]).unwrap_or(0.0) as i64;
+                let y = number_f64(&args[1]).unwrap_or(0.0) as i64;
+                let width = (number_f64(&args[2]).unwrap_or(1.0).abs().round() as i64).max(1);
+                let height = (number_f64(&args[3]).unwrap_or(1.0).abs().round() as i64).max(1);
+                let (from, to) = {
+                    let draw = state.borrow();
+                    (
+                        rgb_from_color(color_value(&draw, args[4].clone())?),
+                        rgb_from_color(color_value(&draw, args[5].clone())?),
+                    )
+                };
+                let mode = match args.get(6).and_then(|value| value.as_string()) {
+                    Some(text) => {
+                        let text = text.to_str()?.to_ascii_lowercase();
+                        GradientMode::from_name(&text).ok_or_else(|| {
+                            Error::RuntimeError(format!("unknown gradient mode '{}'", text))
+                        })?
+                    }
+                    None => GradientMode::Vertical,
+                };
+                let symbol = args
+                    .get(7)
+                    .and_then(|value| value.as_string())
+                    .and_then(|text| text.to_str().ok())
+                    .and_then(|text| text.chars().find(|ch| !ch.is_control()))
+                    .unwrap_or('█');
+                let mut draw = state.borrow_mut();
+                let Some(terminal) = draw.terminal.as_mut() else {
+                    return Ok(false);
+                };
+                let mut written = false;
+                for iy in 0..height {
+                    for ix in 0..width {
+                        let t = gradient_t(
+                            mode,
+                            ix as usize,
+                            iy as usize,
+                            width as usize,
+                            height as usize,
+                        );
+                        let color = mix_rgb(from, to, t);
+                        let mut buffer = [0u8; 4];
+                        let text = symbol.encode_utf8(&mut buffer);
+                        if terminal.set(x + ix, y + iy, text, color) {
+                            written = true;
+                        }
+                    }
+                }
+                Ok(written)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "play",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let name = String::from_lua(args.first().cloned().unwrap_or(Value::Nil), lua)?;
+                let volume = args
+                    .get(1)
+                    .and_then(number_value)
+                    .unwrap_or(100.0)
+                    .clamp(0.0, 100.0)
+                    / 100.0;
+                let speed = args
+                    .get(2)
+                    .and_then(number_value)
+                    .unwrap_or(2.0)
+                    .abs()
+                    .max(0.01);
+                let wave = args
+                    .get(3)
+                    .and_then(|value| value.as_string())
+                    .and_then(|string| string.to_str().ok())
+                    .map(|string| string.as_ref().to_ascii_lowercase())
+                    .unwrap_or_else(|| "sine".to_string());
+                let notes = {
+                    let draw = state.borrow();
+                    draw.melodies
+                        .get(&name)
+                        .cloned()
+                        .ok_or_else(|| Error::RuntimeError(format!("unknown melody '{}'", name)))?
+                };
+                let mut draw = state.borrow_mut();
+                if draw.audio.is_none() {
+                    let Ok(mut sink) = DeviceSinkBuilder::open_default_sink() else {
+                        return Ok(false);
+                    };
+                    sink.log_on_drop(false);
+                    draw.audio = Some(sink);
+                }
+                let player = Player::connect_new(draw.audio.as_ref().unwrap().mixer());
+                for note in notes {
+                    let duration = Duration::from_secs_f32(note.beats / speed);
+                    append_note(&player, &wave, note.frequency, duration, volume);
+                }
+                draw.players.retain(|player| !player.empty());
+                draw.players.push(player);
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "stop",
+            lua.create_function(move |_, ()| {
+                state.borrow_mut().players.clear();
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "gamepadcount",
+            lua.create_function(move |_, ()| {
+                let mut draw = state.borrow_mut();
+                poll_gamepad(&mut draw);
+                Ok(draw.gamepad_count)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "gamepadbutton",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let name = String::from_lua(args.first().cloned().unwrap_or(Value::Nil), lua)?;
+                let index = parse_gamepad_index(&args, 1)?;
+                let key = name.trim().to_ascii_lowercase();
+                if gamepad_button(&key).is_none() && gamepad_axis(&key).is_none() {
+                    return Ok(false);
+                }
+                let mut draw = state.borrow_mut();
+                Ok(gamepad_value(&mut draw, &key, index).abs() >= 0.5)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "gamepadpress",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let name = String::from_lua(args.first().cloned().unwrap_or(Value::Nil), lua)?;
+                let index = parse_gamepad_index(&args, 1)?;
+                let key = gamepad_canonical_name(&name);
+                let mut draw = state.borrow_mut();
+                poll_gamepad(&mut draw);
+                let pressed = if let Some(index) = index {
+                    draw.gamepad_slots
+                        .get_mut(index)
+                        .is_some_and(|slot| slot.pressed.remove(&key))
+                } else {
+                    draw.gamepad_pressed.remove(&key)
+                };
+                Ok(pressed)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "gamepadstick",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let name = String::from_lua(args.first().cloned().unwrap_or(Value::Nil), lua)?;
+                let index = parse_gamepad_index(&args, 1)?;
+                let mut draw = state.borrow_mut();
+                Ok(gamepad_value(&mut draw, &name, index) as f64)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "gamepadrumble",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let strong = args
+                    .first()
+                    .and_then(number_value)
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0);
+                let weak = args
+                    .get(1)
+                    .and_then(number_value)
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0);
+                let duration = args
+                    .get(2)
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(200)
+                    .clamp(0, 60_000) as u32;
+                let index = parse_gamepad_index(&args, 3)?;
+                let mut draw = state.borrow_mut();
+                Ok(start_rumble(&mut draw, strong, weak, duration, index))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsworld",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let mut draw = state.borrow_mut();
+                if !args.is_empty() {
+                    let x = number_f64(args.first().unwrap_or(&Value::Nil)).ok_or_else(|| {
+                        Error::RuntimeError("physicsworld: gx must be a number".into())
+                    })?;
+                    let y = number_f64(args.get(1).unwrap_or(&Value::Nil)).ok_or_else(|| {
+                        Error::RuntimeError("physicsworld: gy must be a number".into())
+                    })?;
+                    let x = finite_number(x, "physicsworld: gx must be finite")?;
+                    let y = finite_number(y, "physicsworld: gy must be finite")?;
+                    if x.abs() > 1e6 || y.abs() > 1e6 {
+                        return runtime("physicsworld: gravity must be within +/-1e6");
+                    }
+                    draw.physics.gravity = Vec2::new(x, y);
+                }
+                Ok((draw.physics.gravity.x, draw.physics.gravity.y))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsclear",
+            lua.create_function(move |_, ()| {
+                let mut draw = state.borrow_mut();
+                draw.physics.clear();
+                clear_tilemap_body_ids(&mut draw, None);
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsbody",
+            lua.create_function(move |_, shape: Value| {
+                let body = {
+                    let draw = state.borrow();
+                    parse_physics_body(&draw, shape)?
+                };
+                let id = state.borrow_mut().physics.add_body(body);
+                id.map(|id| id as i64)
+                    .ok_or_else(|| Error::RuntimeError("physics body limit reached".into()))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsstep",
+            lua.create_function(move |_, dt: Option<Value>| {
+                let dt = match dt {
+                    Some(value) if !matches!(value, Value::Nil) => {
+                        let dt = number_f64(&value).ok_or_else(|| {
+                            Error::RuntimeError("physicsstep: dt must be a number".into())
+                        })?;
+                        let dt = finite_number(dt, "physicsstep: dt must be finite")?;
+                        if dt < 0.0 {
+                            state.borrow().last.elapsed().as_secs_f64()
+                        } else {
+                            dt
+                        }
+                    }
+                    _ => state.borrow().last.elapsed().as_secs_f64(),
+                };
+                if dt <= 0.0 {
+                    return Ok(state.borrow().physics.contacts.len() as i64);
+                }
+                let contacts = {
+                    let mut draw = state.borrow_mut();
+                    draw.physics.step(dt);
+                    draw.physics
+                        .contacts
+                        .iter()
+                        .map(|contact| {
+                            (
+                                contact.a as i64,
+                                contact.b as i64,
+                                contact.px,
+                                contact.py,
+                                contact.nx,
+                                contact.ny,
+                                contact.sensor,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let count = contacts.len() as i64;
+                let callback = state.borrow().physics_callback.clone();
+                if let Some(function) = callback {
+                    for contact in contacts {
+                        function.call::<()>(contact)?;
+                    }
+                }
+                Ok(count)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsdraw",
+            lua.create_function(move |_, color: Option<Value>| {
+                let default_color = {
+                    let draw = state.borrow();
+                    match color {
+                        Some(value) if !matches!(value, Value::Nil) => {
+                            Some(color_value(&draw, value)?)
+                        }
+                        _ => None,
+                    }
+                };
+                let bodies = state.borrow().physics.bodies.clone();
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                for body in bodies.iter().filter(|body| body.used) {
+                    let color = if body.has_color {
+                        match draw.palette.get(&body.color).copied() {
+                            Some(color) => color,
+                            None => default_color.unwrap_or([1.0, 1.0, 1.0, 1.0]),
+                        }
+                    } else {
+                        default_color.unwrap_or([1.0, 1.0, 1.0, 1.0])
+                    };
+                    let x = body.x;
+                    let y = body.y;
+                    let angle = physics::rad_to_deg(body.angle);
+                    if body.has_sprite
+                        && draw_sprite_at(
+                            &mut draw,
+                            x,
+                            y,
+                            &body.sprite,
+                            body.sprite_scale.max(1.0) as usize,
+                            angle,
+                        )
+                    {
+                        continue;
+                    }
+                    match body.shape {
+                        ShapeKind::Circle => {
+                            fill_circle(
+                                &mut draw,
+                                physics::round_half_away(x) as i32,
+                                physics::round_half_away(y) as i32,
+                                physics::round_half_away(body.radius) as i32,
+                                color,
+                            );
+                        }
+                        ShapeKind::Box => {
+                            fill_rotated_rect(
+                                &mut draw,
+                                x,
+                                y,
+                                body.half_w * 2.0,
+                                body.half_h * 2.0,
+                                angle,
+                                color,
+                            );
+                        }
+                        ShapeKind::Triangle => {
+                            let (vertices, count) = physics::body_vertices(body);
+                            if count >= 3 {
+                                fill_triangle(
+                                    &mut draw,
+                                    physics::round_half_away(vertices[0].x) as i32,
+                                    physics::round_half_away(vertices[0].y) as i32,
+                                    physics::round_half_away(vertices[1].x) as i32,
+                                    physics::round_half_away(vertices[1].y) as i32,
+                                    physics::round_half_away(vertices[2].x) as i32,
+                                    physics::round_half_away(vertices[2].y) as i32,
+                                    color,
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsposition",
+            lua.create_function(move |_, id: Value| {
+                let id = physics_id(id)?;
+                let draw = state.borrow();
+                let body = draw.physics.body(id).ok_or_else(|| {
+                    Error::RuntimeError(format!("draw.physics: body {} is not defined", id))
+                })?;
+                Ok((body.x, body.y, physics::rad_to_deg(body.angle)))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsvelocity",
+            lua.create_function(move |_, id: Value| {
+                let id = physics_id(id)?;
+                let draw = state.borrow();
+                let body = draw.physics.body(id).ok_or_else(|| {
+                    Error::RuntimeError(format!("draw.physics: body {} is not defined", id))
+                })?;
+                Ok((body.vx, body.vy, physics::rad_to_deg(body.omega)))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicssetposition",
+            lua.create_function(
+                move |_, (id, x, y, angle): (Value, Value, Value, Option<Value>)| {
+                    let id = physics_id(id)?;
+                    let x = finite_number(
+                        number_f64(&x).ok_or_else(|| {
+                            Error::RuntimeError("physicssetposition: x must be a number".into())
+                        })?,
+                        "physicssetposition: x must be finite",
+                    )?;
+                    let y = finite_number(
+                        number_f64(&y).ok_or_else(|| {
+                            Error::RuntimeError("physicssetposition: y must be a number".into())
+                        })?,
+                        "physicssetposition: y must be finite",
+                    )?;
+                    let mut draw = state.borrow_mut();
+                    let current_angle = {
+                        let body = draw.physics.body(id).ok_or_else(|| {
+                            Error::RuntimeError(format!("draw.physics: body {} is not defined", id))
+                        })?;
+                        physics::rad_to_deg(body.angle)
+                    };
+                    let angle = match angle {
+                        Some(value) if !matches!(value, Value::Nil) => finite_number(
+                            number_f64(&value).ok_or_else(|| {
+                                Error::RuntimeError(
+                                    "physicssetposition: angle must be a number".into(),
+                                )
+                            })?,
+                            "physicssetposition: angle must be finite",
+                        )?,
+                        _ => current_angle,
+                    };
+                    let body = draw.physics.body_mut(id).ok_or_else(|| {
+                        Error::RuntimeError(format!("draw.physics: body {} is not defined", id))
+                    })?;
+                    body.x = x;
+                    body.y = y;
+                    body.angle = physics::deg_to_rad(angle);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicssetvelocity",
+            lua.create_function(
+                move |_, (id, vx, vy, omega): (Value, Value, Value, Option<Value>)| {
+                    let id = physics_id(id)?;
+                    let vx = finite_number(
+                        number_f64(&vx).ok_or_else(|| {
+                            Error::RuntimeError("physicssetvelocity: vx must be a number".into())
+                        })?,
+                        "physicssetvelocity: vx must be finite",
+                    )?;
+                    let vy = finite_number(
+                        number_f64(&vy).ok_or_else(|| {
+                            Error::RuntimeError("physicssetvelocity: vy must be a number".into())
+                        })?,
+                        "physicssetvelocity: vy must be finite",
+                    )?;
+                    let mut draw = state.borrow_mut();
+                    let current_omega = {
+                        let body = draw.physics.body(id).ok_or_else(|| {
+                            Error::RuntimeError(format!("draw.physics: body {} is not defined", id))
+                        })?;
+                        physics::rad_to_deg(body.omega)
+                    };
+                    let omega = match omega {
+                        Some(value) if !matches!(value, Value::Nil) => finite_number(
+                            number_f64(&value).ok_or_else(|| {
+                                Error::RuntimeError(
+                                    "physicssetvelocity: omega must be a number".into(),
+                                )
+                            })?,
+                            "physicssetvelocity: omega must be finite",
+                        )?,
+                        _ => current_omega,
+                    };
+                    let body = draw.physics.body_mut(id).ok_or_else(|| {
+                        Error::RuntimeError(format!("draw.physics: body {} is not defined", id))
+                    })?;
+                    body.vx = vx;
+                    body.vy = vy;
+                    body.omega = physics::deg_to_rad(omega);
+                    Ok(true)
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsapplyforce",
+            lua.create_function(move |_, (id, fx, fy): (Value, Value, Value)| {
+                let id = physics_id(id)?;
+                let fx = finite_number(
+                    number_f64(&fx).ok_or_else(|| {
+                        Error::RuntimeError("physicsapplyforce: fx must be a number".into())
+                    })?,
+                    "physicsapplyforce: fx must be finite",
+                )?;
+                let fy = finite_number(
+                    number_f64(&fy).ok_or_else(|| {
+                        Error::RuntimeError("physicsapplyforce: fy must be a number".into())
+                    })?,
+                    "physicsapplyforce: fy must be finite",
+                )?;
+                let mut draw = state.borrow_mut();
+                let body = draw.physics.body_mut(id).ok_or_else(|| {
+                    Error::RuntimeError(format!("draw.physics: body {} is not defined", id))
+                })?;
+                body.fx += fx;
+                body.fy += fy;
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsapplyimpulse",
+            lua.create_function(move |_, (id, ix, iy): (Value, Value, Value)| {
+                let id = physics_id(id)?;
+                let ix = finite_number(
+                    number_f64(&ix).ok_or_else(|| {
+                        Error::RuntimeError("physicsapplyimpulse: ix must be a number".into())
+                    })?,
+                    "physicsapplyimpulse: ix must be finite",
+                )?;
+                let iy = finite_number(
+                    number_f64(&iy).ok_or_else(|| {
+                        Error::RuntimeError("physicsapplyimpulse: iy must be a number".into())
+                    })?,
+                    "physicsapplyimpulse: iy must be finite",
+                )?;
+                let mut draw = state.borrow_mut();
+                let body = draw.physics.body_mut(id).ok_or_else(|| {
+                    Error::RuntimeError(format!("draw.physics: body {} is not defined", id))
+                })?;
+                body.vx += ix * body.inv_mass;
+                body.vy += iy * body.inv_mass;
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsfilter",
+            lua.create_function(
+                move |_, (id, category, mask): (Value, Option<Value>, Option<Value>)| {
+                    let id = physics_id(id)?;
+                    let category = match category {
+                        Some(value) if !matches!(value, Value::Nil) => {
+                            Some(parse_u32_value(&value, "physicsfilter: category")?)
+                        }
+                        _ => None,
+                    };
+                    let mask = match mask {
+                        Some(value) if !matches!(value, Value::Nil) => {
+                            Some(parse_u32_value(&value, "physicsfilter: mask")?)
+                        }
+                        _ => None,
+                    };
+                    let mut draw = state.borrow_mut();
+                    let body = draw.physics.body_mut(id).ok_or_else(|| {
+                        Error::RuntimeError(format!("draw.physics: body {} is not defined", id))
+                    })?;
+                    if let Some(category) = category {
+                        body.category = category;
+                    }
+                    if let Some(mask) = mask {
+                        body.mask = mask;
+                    }
+                    Ok((body.category, body.mask))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsremove",
+            lua.create_function(move |_, id: Value| {
+                let id = physics_id(id)?;
+                Ok(state.borrow_mut().physics.remove_body(id))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicscontacts",
+            lua.create_function(move |lua, ()| {
+                let contacts = state
+                    .borrow()
+                    .physics
+                    .contacts
+                    .iter()
+                    .map(|contact| {
+                        lua.create_table_from([
+                            ("a", Value::Integer(contact.a as i64)),
+                            ("b", Value::Integer(contact.b as i64)),
+                            ("x", Value::Number(contact.px)),
+                            ("y", Value::Number(contact.py)),
+                            ("nx", Value::Number(contact.nx)),
+                            ("ny", Value::Number(contact.ny)),
+                            ("sensor", Value::Boolean(contact.sensor)),
+                        ])
+                    })
+                    .collect::<mlua::Result<Vec<_>>>()?;
+                let table = lua.create_table()?;
+                for contact in contacts {
+                    table.raw_push(contact)?;
+                }
+                Ok(table)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicscallback",
+            lua.create_function(move |_, function: Option<Function>| {
+                let enabled = function.is_some();
+                state.borrow_mut().physics_callback = function;
+                Ok(enabled)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsjoint",
+            lua.create_function(
+                move |_, (kind, a, b, options): (String, Value, Value, Option<Value>)| {
+                    let a = physics_id(a)?;
+                    let b = physics_id(b)?;
+                    let joint = {
+                        let draw = state.borrow();
+                        parse_physics_joint(&kind, a, b, &draw.physics, options)?
+                    };
+                    let id = state.borrow_mut().physics.add_joint(joint);
+                    id.map(|id| id as i64)
+                        .ok_or_else(|| Error::RuntimeError("physics joint limit reached".into()))
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsjointremove",
+            lua.create_function(move |_, id: Value| {
+                let id = physics_id(id)?;
+                Ok(state.borrow_mut().physics.remove_joint(id))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsraycast",
+            lua.create_function(
+                move |_,
+                      (x1, y1, x2, y2, category, mask): (
+                    Value,
+                    Value,
+                    Value,
+                    Value,
+                    Option<Value>,
+                    Option<Value>,
+                )| {
+                    let read = |value: &Value, label: &str| -> mlua::Result<f64> {
+                        finite_number(
+                            number_f64(value).ok_or_else(|| {
+                                Error::RuntimeError(format!(
+                                    "physicsraycast: {} must be a number",
+                                    label
+                                ))
+                            })?,
+                            &format!("physicsraycast: {} must be finite", label),
+                        )
+                    };
+                    let origin = Vec2::new(read(&x1, "x1")?, read(&y1, "y1")?);
+                    let end = Vec2::new(read(&x2, "x2")?, read(&y2, "y2")?);
+                    let category = match category {
+                        Some(value) if !matches!(value, Value::Nil) => {
+                            parse_u32_value(&value, "physicsraycast: category")?
+                        }
+                        _ => u32::MAX,
+                    };
+                    let mask = match mask {
+                        Some(value) if !matches!(value, Value::Nil) => {
+                            parse_u32_value(&value, "physicsraycast: mask")?
+                        }
+                        _ => u32::MAX,
+                    };
+                    let draw = state.borrow();
+                    Ok(match draw.physics.raycast(origin, end, category, mask) {
+                        Some(hit) => MultiValue::from_vec(vec![
+                            Value::Integer(hit.id as i64),
+                            Value::Number(hit.x),
+                            Value::Number(hit.y),
+                            Value::Number(hit.nx),
+                            Value::Number(hit.ny),
+                            Value::Number(hit.t),
+                        ]),
+                        None => MultiValue::from_vec(vec![Value::Nil]),
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsbodycount",
+            lua.create_function(move |_, ()| Ok(state.borrow().physics.body_count()))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "physicsjointcount",
+            lua.create_function(move |_, ()| Ok(state.borrow().physics.joint_count()))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "clear",
+            lua.create_function(move |_, value: Value| {
+                let color = {
+                    let draw = state.borrow();
+                    color_value(&draw, value)?
+                };
+                let mut draw = state.borrow_mut();
+                let alpha = draw.alpha as f32 / 255.0;
+                if draw.gpu_mode {
+                    draw.gpu_clear = [
+                        color[0].clamp(0.0, 1.0),
+                        color[1].clamp(0.0, 1.0),
+                        color[2].clamp(0.0, 1.0),
+                        color[3].clamp(0.0, 1.0) * alpha,
+                    ];
+                }
+                for index in (0..draw.frame.len()).step_by(4) {
+                    draw.frame[index] = (color[0].clamp(0.0, 1.0) * 255.0) as u8;
+                    draw.frame[index + 1] = (color[1].clamp(0.0, 1.0) * 255.0) as u8;
+                    draw.frame[index + 2] = (color[2].clamp(0.0, 1.0) * 255.0) as u8;
+                    draw.frame[index + 3] = (alpha * 255.0) as u8;
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "pixel",
+            lua.create_function(move |_, (x, y, value): (i64, i64, Value)| {
+                let color = {
+                    let draw = state.borrow();
+                    color_value(&draw, value)?
+                };
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                put_pixel(&mut draw, x as i32, y as i32, color);
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "getpixel",
+            lua.create_function(move |_, (x, y): (i64, i64)| {
+                let draw = state.borrow();
+                if x < 0 || y < 0 || x as usize >= draw.width || y as usize >= draw.height {
+                    return Ok(MultiValue::from_vec(vec![Value::Nil]));
+                }
+                let index = (y as usize * draw.width + x as usize) * 4;
+                Ok(MultiValue::from_vec(vec![
+                    Value::Number(draw.frame[index] as f64),
+                    Value::Number(draw.frame[index + 1] as f64),
+                    Value::Number(draw.frame[index + 2] as f64),
+                    Value::Number(draw.frame[index + 3] as f64),
+                ]))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "width",
+            lua.create_function(move |_, ()| Ok(state.borrow().width as i64))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "height",
+            lua.create_function(move |_, ()| Ok(state.borrow().height as i64))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "title",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let mut draw = state.borrow_mut();
+                let previous = draw.title.clone();
+                if let Some(value) = args.first()
+                    && !matches!(value, Value::Nil)
+                {
+                    let title = String::from_lua(value.clone(), lua)?;
+                    draw.title = title.clone();
+                    if let Some(runtime) = draw.runtime.as_mut() {
+                        runtime.set_title(&title);
+                    }
+                }
+                Ok(previous)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "alpha",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let mut draw = state.borrow_mut();
+                let previous = draw.alpha;
+                if let Some(value) = args.first()
+                    && let Some(number) = number_f64(value)
+                {
+                    draw.alpha = (mixer_volume(number).round() as u8).clamp(0, 255);
+                }
+                Ok(previous as i64)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "mouse",
+            lua.create_function(move |_, ()| {
+                let draw = state.borrow();
+                Ok(MultiValue::from_vec(vec![
+                    Value::Integer(draw.mouse.dx as i64),
+                    Value::Integer(draw.mouse.dy as i64),
+                ]))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "mouseposition",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let draw = state.borrow();
+                let axis = args
+                    .first()
+                    .and_then(|value| value.as_string())
+                    .and_then(|text| text.to_str().ok())
+                    .map(|text| text.to_ascii_lowercase());
+                match axis.as_deref() {
+                    None => Ok(MultiValue::from_vec(vec![
+                        Value::Integer(draw.mouse.x as i64),
+                        Value::Integer(draw.mouse.y as i64),
+                    ])),
+                    Some("x") => Ok(MultiValue::from_vec(vec![Value::Integer(
+                        draw.mouse.x as i64,
+                    )])),
+                    Some("y") => Ok(MultiValue::from_vec(vec![Value::Integer(
+                        draw.mouse.y as i64,
+                    )])),
+                    _ => runtime("draw.mouseposition expects [axis] with 'x' or 'y'"),
+                }
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "mousebutton",
+            lua.create_function(move |lua, ()| {
+                let draw = state.borrow();
+                match &draw.mouse.button {
+                    Some(button) => Ok(Value::String(lua.create_string(button)?)),
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "lastkey",
+            lua.create_function(move |lua, ()| {
+                let draw = state.borrow();
+                match &draw.mouse.last_key {
+                    Some(key) => Ok(Value::String(lua.create_string(key)?)),
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "mousepress",
+            lua.create_function(move |_, button: String| {
+                Ok(state
+                    .borrow_mut()
+                    .mouse
+                    .pressed
+                    .remove(&button.to_ascii_lowercase()))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "wheel",
+            lua.create_function(move |_, ()| {
+                let draw = state.borrow();
+                Ok(MultiValue::from_vec(vec![
+                    Value::Integer(draw.mouse.wheel_x as i64),
+                    Value::Integer(draw.mouse.wheel_y as i64),
+                ]))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "gamepadname",
+            lua.create_function(move |lua, index: Option<i64>| {
+                let index = index.unwrap_or(1);
+                if !(1..=4).contains(&index) {
+                    return runtime("gamepad index must be 1..4");
+                }
+                let mut draw = state.borrow_mut();
+                poll_gamepad(&mut draw);
+                let index = index as usize - 1;
+                let Some(gilrs) = &draw.gamepad else {
+                    return Ok(Value::Nil);
+                };
+                let Some((_, pad)) = gilrs.gamepads().nth(index) else {
+                    return Ok(Value::Nil);
+                };
+                Ok(Value::String(lua.create_string(pad.name())?))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "square",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 5 {
+                    return runtime("draw.square expects x, y, width, height, color");
+                }
+                let x = number_f64(&args[0])
+                    .ok_or_else(|| Error::RuntimeError("x must be a number".into()))?;
+                let y = number_f64(&args[1])
+                    .ok_or_else(|| Error::RuntimeError("y must be a number".into()))?;
+                let width = number_f64(&args[2])
+                    .ok_or_else(|| Error::RuntimeError("width must be a number".into()))?;
+                let height = number_f64(&args[3])
+                    .ok_or_else(|| Error::RuntimeError("height must be a number".into()))?;
+                let color = {
+                    let draw = state.borrow();
+                    color_value(&draw, args[4].clone())?
+                };
+                let fill = args
+                    .get(5)
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(0);
+                let angle = args.get(6).and_then(number_f64).unwrap_or(0.0);
+                let mut draw = state.borrow_mut();
+                if fill != 0 {
+                    disable_fast_mode(&mut draw);
+                }
+                if fill == 0 {
+                    if draw.gpu_mode {
+                        if angle % 360.0 == 0.0 && draw.gpu_batch.len() < BATCH_CAPACITY {
+                            let alpha = effective_alpha(&draw, color);
+                            draw.gpu_batch.push(RectInstance {
+                                rect: [
+                                    x.min(x + width) as f32,
+                                    y.min(y + height) as f32,
+                                    (width.abs() + 1.0) as f32,
+                                    (height.abs() + 1.0) as f32,
+                                ],
+                                color: [color[0], color[1], color[2], alpha],
+                            });
+                        } else {
+                            disable_fast_mode(&mut draw);
+                        }
+                    }
+                    fill_rotated_rect(
+                        &mut draw,
+                        x + width * 0.5,
+                        y + height * 0.5,
+                        width,
+                        height,
+                        angle,
+                        color,
+                    );
+                } else {
+                    let center = (x + width * 0.5, y + height * 0.5);
+                    let corners = [
+                        (x, y),
+                        (x + width, y),
+                        (x + width, y + height),
+                        (x, y + height),
+                    ];
+                    let points = rotate_points(&corners, center, angle);
+                    let edges: Vec<[(f64, f64); 2]> = points
+                        .windows(2)
+                        .map(|pair| [pair[0], pair[1]])
+                        .chain(std::iter::once([points[3], points[0]]))
+                        .collect();
+                    if fill < 0 {
+                        for pair in &edges {
+                            draw_line(
+                                &mut draw,
+                                pair[0].0 as i32,
+                                pair[0].1 as i32,
+                                pair[1].0 as i32,
+                                pair[1].1 as i32,
+                                color,
+                            );
+                        }
+                    } else {
+                        let thickness = fill as i32;
+                        for pair in &edges {
+                            draw_line(
+                                &mut draw,
+                                pair[0].0 as i32,
+                                pair[0].1 as i32,
+                                pair[1].0 as i32,
+                                pair[1].1 as i32,
+                                color,
+                            );
+                            for offset in 1..thickness {
+                                draw_line(
+                                    &mut draw,
+                                    pair[0].0 as i32 + offset,
+                                    pair[0].1 as i32,
+                                    pair[1].0 as i32 + offset,
+                                    pair[1].1 as i32,
+                                    color,
+                                );
+                                draw_line(
+                                    &mut draw,
+                                    pair[0].0 as i32,
+                                    pair[0].1 as i32 + offset,
+                                    pair[1].0 as i32,
+                                    pair[1].1 as i32 + offset,
+                                    color,
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "line",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 5 {
+                    return runtime("draw.line expects x1, y1, x2, y2, color");
+                }
+                let x0 = number_f64(&args[0]).unwrap_or(0.0) as i32;
+                let y0 = number_f64(&args[1]).unwrap_or(0.0) as i32;
+                let x1 = number_f64(&args[2]).unwrap_or(0.0) as i32;
+                let y1 = number_f64(&args[3]).unwrap_or(0.0) as i32;
+                let color = {
+                    let draw = state.borrow();
+                    color_value(&draw, args[4].clone())?
+                };
+                let width = args
+                    .get(5)
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(1)
+                    .max(1);
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                for offset in 0..width {
+                    let offset = offset as i32;
+                    draw_line(&mut draw, x0, y0 + offset, x1, y1 + offset, color);
+                    if offset > 0 {
+                        draw_line(&mut draw, x0 + offset, y0, x1 + offset, y1, color);
+                    }
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "gradient",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 6 {
+                    return runtime("draw.gradient expects x, y, width, height, color1, color2");
+                }
+                let x = number_f64(&args[0]).unwrap_or(0.0) as i32;
+                let y = number_f64(&args[1]).unwrap_or(0.0) as i32;
+                let width = number_f64(&args[2]).unwrap_or(0.0).abs().max(1.0) as i32;
+                let height = number_f64(&args[3]).unwrap_or(0.0).abs().max(1.0) as i32;
+                let colors = {
+                    let draw = state.borrow();
+                    [
+                        color_value(&draw, args[4].clone())?,
+                        color_value(&draw, args[5].clone())?,
+                    ]
+                };
+                let mode = args
+                    .get(6)
+                    .and_then(|value| value.as_string())
+                    .and_then(|text| text.to_str().ok())
+                    .map(|text| text.to_owned())
+                    .unwrap_or_else(|| "vertical".to_string())
+                    .to_ascii_lowercase();
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                let center_x = x as f64 + width as f64 * 0.5;
+                let center_y = y as f64 + height as f64 * 0.5;
+                let max_radius = (center_x.powi(2) + center_y.powi(2)).sqrt().max(1.0);
+                for py in y..y + height {
+                    for px in x..x + width {
+                        let t = match mode.as_str() {
+                            "horizontal" | "1" => (px - x) as f64 / (width - 1).max(1) as f64,
+                            "diagonal" | "2" => {
+                                ((px - x) as f64 / (width - 1).max(1) as f64
+                                    + (py - y) as f64 / (height - 1).max(1) as f64)
+                                    * 0.5
+                            }
+                            "radial" | "3" => {
+                                let dx = px as f64 - center_x;
+                                let dy = py as f64 - center_y;
+                                (dx * dx + dy * dy).sqrt() / max_radius
+                            }
+                            _ => (py - y) as f64 / (height - 1).max(1) as f64,
+                        };
+                        let t = t.clamp(0.0, 1.0) as f32;
+                        let color = [
+                            colors[0][0] * (1.0 - t) + colors[1][0] * t,
+                            colors[0][1] * (1.0 - t) + colors[1][1] * t,
+                            colors[0][2] * (1.0 - t) + colors[1][2] * t,
+                            colors[0][3] * (1.0 - t) + colors[1][3] * t,
+                        ];
+                        put_pixel(&mut draw, px, py, color);
+                    }
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "text",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 3 {
+                    return runtime("draw.text expects x, y, text");
+                }
+                let x = number_f64(&args[0]).unwrap_or(0.0) as i32;
+                let y = number_f64(&args[1]).unwrap_or(0.0) as i32;
+                let text = String::from_lua(args[2].clone(), lua)?;
+                let color = {
+                    let draw = state.borrow();
+                    match args.get(4) {
+                        Some(value) => color_value(&draw, value.clone())?,
+                        None => [1.0, 1.0, 1.0, 1.0],
+                    }
+                };
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                let font = args
+                    .get(3)
+                    .and_then(|value| value.as_string())
+                    .and_then(|text| text.to_str().ok())
+                    .map(|text| text.to_owned());
+                if let Some(font) = font {
+                    return Ok(draw_bitmap_text(&mut draw, x, y, &text, &font, color));
+                }
+                let size = args
+                    .get(3)
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(1) as i32;
+                draw_text(&mut draw, x, y, &text, size, color);
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "animation",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 2 {
+                    return runtime("draw.animation expects name, frames, [fps]");
+                }
+                let name = String::from_lua(args[0].clone(), lua)?;
+                let frames = {
+                    let table = args[1].as_table().ok_or_else(|| {
+                        Error::RuntimeError("animation frames must be a table".into())
+                    })?;
+                    let mut values = Vec::new();
+                    for frame in table.clone().sequence_values::<Value>() {
+                        values.push(String::from_lua(frame?, lua)?);
+                    }
+                    values
+                };
+                let fps = args.get(2).and_then(number_f64).unwrap_or(10.0);
+                Ok(state.borrow_mut().animations.register(name, frames, fps))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "frames",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 2 || args.len() > 3 {
+                    return runtime("draw.frames expects name, path, [opts]");
+                }
+                let name = String::from_lua(args[0].clone(), lua)?;
+                let path = String::from_lua(args[1].clone(), lua)?;
+                if name.is_empty() || name.len() > 63 {
+                    return runtime("draw.frames name must be 1..63 characters");
+                }
+                let opts_table = args.get(2).and_then(Value::as_table);
+                let values = import_values(opts_table)?;
+                let named = |key: &str, index: usize| {
+                    import_named(opts_table, key).or_else(|| values.get(index).cloned())
+                };
+                let bytes = std::fs::read(&path).map_err(|_| {
+                    Error::RuntimeError(format!("draw.frames: cannot open '{}'", path))
+                })?;
+                let decoded = image_gif::decode(&bytes).ok_or_else(|| {
+                    Error::RuntimeError(format!("draw.frames: invalid GIF '{}'", path))
+                })?;
+                let max_colors = named("maxcolors", 1)
+                    .and_then(|value| number_f64(&value))
+                    .unwrap_or(256.0) as usize;
+                let alpha = import_bool(named("alpha", 2).as_ref(), true);
+                let palette_colors = {
+                    let draw = state.borrow();
+                    import_palette(&draw, named("palette", 3).as_ref())?
+                };
+                let derived_fps = {
+                    let total: f64 = decoded.iter().map(|frame| frame.delay_ms as f64).sum();
+                    if total > 0.0 {
+                        1000.0 / (total / decoded.len() as f64)
+                    } else {
+                        10.0
+                    }
+                };
+                let fps = named("fps", 0)
+                    .and_then(|value| number_f64(&value))
+                    .filter(|fps| *fps > 0.0)
+                    .unwrap_or(derived_fps);
+                if !fps.is_finite() || fps <= 0.0 {
+                    return runtime("draw.frames: fps must be positive");
+                }
+                let mut frame_names = Vec::with_capacity(decoded.len());
+                {
+                    let mut draw = state.borrow_mut();
+                    for (index, frame) in decoded.iter().enumerate() {
+                        let frame_name = format!("{}_{}", name, index);
+                        let Some(_) = register_image_sprite_data(
+                            &mut draw,
+                            &frame_name,
+                            &frame.image,
+                            max_colors,
+                            alpha,
+                            Some(&palette_colors),
+                        ) else {
+                            return runtime("draw.frames: too many sprites");
+                        };
+                        frame_names.push(frame_name);
+                    }
+                }
+                let count = state
+                    .borrow_mut()
+                    .animations
+                    .register(name, frame_names, fps);
+                Ok(MultiValue::from_vec(vec![
+                    Value::Integer(count as i64),
+                    Value::Integer(decoded.len() as i64),
+                    Value::Number(fps),
+                ]))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "shader",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 2 {
+                    return runtime("draw.shader expects name, fragment_source, [vertex_source]");
+                }
+                let name = String::from_lua(args[0].clone(), lua)?;
+                let mut compiled = if let Some(spec) = args[1].as_table() {
+                    compile_shader(lua, name.clone(), spec.clone())?
+                } else {
+                    let source = String::from_lua(args[1].clone(), lua)?;
+                    ShaderSpec::raw(name.clone(), source)
+                };
+                let mut draw = state.borrow_mut();
+                let existing_id = draw
+                    .ids
+                    .iter()
+                    .find(|(_, stored)| *stored == &name)
+                    .map(|(id, _)| *id);
+                if let Some(old) = draw.shaders.get(&name) {
+                    let preserved: Vec<(usize, usize)> = compiled
+                        .uniforms()
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, uniform)| {
+                            old.uniforms()
+                                .iter()
+                                .position(|old| old.name == uniform.name)
+                                .map(|old_slot| (slot, old_slot))
+                        })
+                        .collect();
+                    for (slot, old_slot) in preserved {
+                        compiled.values_mut()[slot] = old.values()[old_slot];
+                    }
+                    draw.shaders.insert(name.clone(), compiled);
+                    return Ok(existing_id.unwrap_or(draw.ids.len()) as i64);
+                }
+                let id = draw.next_id;
+                draw.next_id += 1;
+                draw.shaders.insert(name.clone(), compiled);
+                draw.ids.insert(id, name);
+                Ok(id as i64)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "canvas",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 2 {
+                    return runtime("draw.canvas expects width, height, [color]");
+                }
+                let width = number_f64(&args[0]).unwrap_or(0.0);
+                let height = number_f64(&args[1]).unwrap_or(0.0);
+                if !(1.0..=4096.0).contains(&width) || !(1.0..=4096.0).contains(&height) {
+                    return runtime("draw.canvas: size must be 1..4096");
+                }
+                if width * height > 16_777_216.0 {
+                    return runtime("draw.canvas: area is too large");
+                }
+                let color = {
+                    let draw = state.borrow();
+                    match args.get(2) {
+                        Some(value) if !matches!(value, Value::Nil) => {
+                            color_value(&draw, value.clone())?
+                        }
+                        _ => [0.0, 0.0, 0.0, 0.0],
+                    }
+                };
+                Ok(state
+                    .borrow_mut()
+                    .canvases
+                    .create(width as usize, height as usize, color) as i64)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "setcanvas",
+            lua.create_function(move |_, id: Option<i64>| {
+                let id = id.unwrap_or(0).max(0) as usize;
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                Ok(select_canvas(&mut draw, id)? as i64)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "canvasclear",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let color = {
+                    let draw = state.borrow();
+                    match args.first() {
+                        Some(value) if !matches!(value, Value::Nil) => {
+                            color_value(&draw, value.clone())?
+                        }
+                        _ => [0.0, 0.0, 0.0, 0.0],
+                    }
+                };
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                let alpha = draw.alpha as f32 / 255.0;
+                for pixel in draw.frame.as_chunks_mut::<4>().0 {
+                    pixel[0] = (color[0] * 255.0) as u8;
+                    pixel[1] = (color[1] * 255.0) as u8;
+                    pixel[2] = (color[2] * 255.0) as u8;
+                    pixel[3] = (color[3] * alpha * 255.0) as u8;
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "canvassize",
+            lua.create_function(move |_, id: i64| {
+                let draw = state.borrow();
+                let Some((width, height)) = draw.canvases.size(id.max(0) as usize) else {
+                    return Ok(MultiValue::from_vec(vec![Value::Nil]));
+                };
+                Ok(MultiValue::from_vec(vec![
+                    Value::Integer(width as i64),
+                    Value::Integer(height as i64),
+                ]))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "canvasremove",
+            lua.create_function(move |_, id: i64| {
+                let id = id.max(0) as usize;
+                let mut draw = state.borrow_mut();
+                if draw.canvases.active_id() == id {
+                    restore_canvas(&mut draw);
+                }
+                Ok(draw.canvases.remove(id))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "canvascount",
+            lua.create_function(move |_, ()| Ok(state.borrow().canvases.count() as i64))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "canvasdraw",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 3 {
+                    return runtime("draw.canvasdraw expects id, x, y");
+                }
+                let id = args[0].as_integer().unwrap_or(0).max(0) as usize;
+                let x = number_f64(&args[1]).unwrap_or(0.0);
+                let y = number_f64(&args[2]).unwrap_or(0.0);
+                let scale = args
+                    .get(3)
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(1)
+                    .max(1) as f64;
+                let angle = args.get(4).and_then(number_f64).unwrap_or(0.0);
+                let flip = args.get(5).and_then(|value| value.as_table());
+                let flip_x = flip
+                    .and_then(|table| table.raw_get::<Value>(1).ok())
+                    .and_then(|value| value.as_boolean())
+                    .unwrap_or(false);
+                let flip_y = flip
+                    .and_then(|table| table.raw_get::<Value>(2).ok())
+                    .and_then(|value| value.as_boolean())
+                    .unwrap_or(false);
+                let tint = {
+                    let draw = state.borrow();
+                    match args.get(6) {
+                        Some(value) if !matches!(value, Value::Nil) => {
+                            Some(color_value(&draw, value.clone())?)
+                        }
+                        _ => None,
+                    }
+                };
+                let pivot_table = args.get(7).and_then(|value| value.as_table());
+                let alpha = alpha_value(args.get(8).and_then(number_f64).unwrap_or(1.0));
+                let canvas = {
+                    let draw = state.borrow();
+                    if draw.canvases.active_id() == id {
+                        return runtime("draw.canvasdraw: cannot draw canvas into itself");
+                    }
+                    draw.canvases.get(id).cloned()
+                };
+                let Some(canvas) = canvas else {
+                    return runtime("draw.canvasdraw: canvas is not defined");
+                };
+                let mut pivot_x = pivot_table
+                    .and_then(|table| table.raw_get::<Value>(1).ok())
+                    .and_then(|value| number_f64(&value))
+                    .unwrap_or(0.0);
+                let mut pivot_y = pivot_table
+                    .and_then(|table| table.raw_get::<Value>(2).ok())
+                    .and_then(|value| number_f64(&value))
+                    .unwrap_or(0.0);
+                if flip_x {
+                    pivot_x = canvas.width as f64 - pivot_x;
+                }
+                if flip_y {
+                    pivot_y = canvas.height as f64 - pivot_y;
+                }
+                let radians = angle.to_radians();
+                let c = radians.cos();
+                let s = radians.sin();
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                for sy in 0..canvas.height {
+                    for sx in 0..canvas.width {
+                        let index = (sy * canvas.width + sx) * 4;
+                        let mut color = [
+                            canvas.pixels[index] as f32 / 255.0,
+                            canvas.pixels[index + 1] as f32 / 255.0,
+                            canvas.pixels[index + 2] as f32 / 255.0,
+                            canvas.pixels[index + 3] as f32 / 255.0,
+                        ];
+                        if let Some(tint) = tint {
+                            color[0] *= tint[0];
+                            color[1] *= tint[1];
+                            color[2] *= tint[2];
+                            color[3] *= tint[3];
+                        }
+                        color[3] *= alpha as f32;
+                        let local_x = (sx as f64 + 0.5 - pivot_x) * scale;
+                        let local_y = (sy as f64 + 0.5 - pivot_y) * scale;
+                        let px = x + local_x * c - local_y * s;
+                        let py = y + local_x * s + local_y * c;
+                        put_pixel(&mut draw, px as i32, py as i32, color);
+                    }
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "particle",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 6 {
+                    return runtime("draw.particle expects x, y, vx, vy, life, color");
+                }
+                let color = {
+                    let draw = state.borrow();
+                    color_value(&draw, args[5].clone())?
+                };
+                let mut draw = state.borrow_mut();
+                let id = draw.particles.spawn(
+                    number_f64(&args[0]).unwrap_or(0.0),
+                    number_f64(&args[1]).unwrap_or(0.0),
+                    number_f64(&args[2]).unwrap_or(0.0),
+                    number_f64(&args[3]).unwrap_or(0.0),
+                    number_f64(&args[4]).unwrap_or(1.0).max(0.0),
+                    color,
+                    args.get(6).and_then(number_f64).unwrap_or(1.0).max(0.0),
+                    args.get(7).and_then(number_f64).unwrap_or(0.0),
+                    args.get(8).and_then(number_f64).unwrap_or(0.0),
+                );
+                Ok((id + 1) as i64)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "emit",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 6 {
+                    return runtime("draw.emit expects x, y, count, speed, life, color");
+                }
+                let color = {
+                    let draw = state.borrow();
+                    color_value(&draw, args[5].clone())?
+                };
+                let x = number_f64(&args[0]).unwrap_or(0.0);
+                let y = number_f64(&args[1]).unwrap_or(0.0);
+                let count = args[2].as_integer().unwrap_or(0).max(0) as usize;
+                let speed = number_f64(&args[3]).unwrap_or(0.0);
+                let life = number_f64(&args[4]).unwrap_or(1.0).max(0.0);
+                let size = args.get(6).and_then(number_f64).unwrap_or(1.0).max(0.0);
+                let angle = args.get(7).and_then(number_f64).unwrap_or(0.0);
+                let spread = args.get(8).and_then(number_f64).unwrap_or(360.0);
+                let gravity = args.get(9).and_then(number_f64).unwrap_or(0.0);
+                let drag = args.get(10).and_then(number_f64).unwrap_or(0.0);
+                let mut draw = state.borrow_mut();
+                let mut created = 0;
+                for index in 0..count {
+                    let offset = if count <= 1 {
+                        0.0
+                    } else {
+                        index as f64 / count as f64 - 0.5
+                    };
+                    let direction = (angle + offset * spread).to_radians();
+                    let id = draw.particles.spawn(
+                        x,
+                        y,
+                        direction.cos() * speed,
+                        direction.sin() * speed,
+                        life,
+                        color,
+                        size,
+                        gravity,
+                        drag,
+                    );
+                    if id != usize::MAX {
+                        created += 1;
+                    }
+                }
+                Ok(created as i64)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "particleupdate",
+            lua.create_function(move |_, dt: Option<f64>| {
+                let dt = dt.unwrap_or_else(|| state.borrow().last.elapsed().as_secs_f64());
+                Ok(state.borrow_mut().particles.update(dt.max(0.0)) as i64)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "particledraw",
+            lua.create_function(move |_, ()| {
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                let particles: Vec<_> = draw
+                    .particles
+                    .iter()
+                    .map(|particle| {
+                        (
+                            particle.x,
+                            particle.y,
+                            particle.size,
+                            particle.life / particle.max_life.max(f64::MIN_POSITIVE),
+                            particle.color,
+                        )
+                    })
+                    .collect();
+                for (x, y, size, remaining, mut color) in particles {
+                    color[3] *= remaining as f32;
+                    let half = (size * 0.5).ceil() as i32;
+                    let cx = x.round() as i32;
+                    let cy = y.round() as i32;
+                    for py in cy - half..=cy + half {
+                        for px in cx - half..=cx + half {
+                            put_pixel(&mut draw, px, py, color);
+                        }
+                    }
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "particleclear",
+            lua.create_function(move |_, ()| {
+                state.borrow_mut().particles.clear();
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "particlecount",
+            lua.create_function(move |_, ()| Ok(state.borrow().particles.count() as i64))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "tween",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 3 {
+                    return runtime("draw.tween expects from, to, duration");
+                }
+                let from = number_f64(&args[0]).unwrap_or(0.0);
+                let to = number_f64(&args[1]).unwrap_or(0.0);
+                let duration = number_f64(&args[2]).unwrap_or(0.0);
+                let easing = args
+                    .get(3)
+                    .and_then(|value| value.as_string())
+                    .and_then(|text| text.to_str().ok())
+                    .map(|text| text.to_owned())
+                    .unwrap_or_else(|| "linear".to_string());
+                let delay = args.get(4).and_then(number_f64).unwrap_or(0.0);
+                let id = state
+                    .borrow_mut()
+                    .tweens
+                    .create(from, to, duration, easing, delay);
+                Ok((id + 1) as i64)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "tweenvalue",
+            lua.create_function(move |_, id: i64| {
+                let Some((value, done)) = state.borrow().tweens.value(id.max(1) as usize - 1)
+                else {
+                    return Ok(MultiValue::from_vec(vec![Value::Nil]));
+                };
+                Ok(MultiValue::from_vec(vec![
+                    Value::Number(value),
+                    Value::Boolean(done),
+                ]))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "tweenupdate",
+            lua.create_function(move |_, dt: Option<f64>| {
+                let dt = dt.unwrap_or_else(|| state.borrow().last.elapsed().as_secs_f64());
+                Ok(state.borrow_mut().tweens.update(dt.max(0.0)) as i64)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "tweenremove",
+            lua.create_function(move |_, id: i64| {
+                let id = id.max(1) as usize - 1;
+                Ok(state.borrow_mut().tweens.remove(id))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "tweenclear",
+            lua.create_function(move |_, ()| {
+                state.borrow_mut().tweens.clear();
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "tweencount",
+            lua.create_function(move |_, ()| Ok(state.borrow().tweens.count() as i64))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "playsample",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let name = String::from_lua(args.first().cloned().unwrap_or(Value::Nil), lua)?;
+                let volume = args.get(1).and_then(number_f64).unwrap_or(255.0);
+                let loops = args
+                    .get(2)
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(1);
+                if !(0..=1_000_000).contains(&loops) {
+                    return runtime("draw.playsample: loops must be non-negative");
+                }
+                let loops = if loops == 0 { -1 } else { loops };
+                let has_x = args
+                    .get(3)
+                    .is_some_and(|value| !matches!(value, Value::Nil));
+                let has_y = args
+                    .get(4)
+                    .is_some_and(|value| !matches!(value, Value::Nil));
+                let has_pan = args
+                    .get(5)
+                    .is_some_and(|value| !matches!(value, Value::Nil));
+                let (listener_x, listener_y, spread) = {
+                    let draw = state.borrow();
+                    let position = draw.audio_extra.listener_position();
+                    (position[0], position[1], draw.listener_spread)
+                };
+                let x = args.get(3).and_then(number_f64).unwrap_or(listener_x);
+                let y = args.get(4).and_then(number_f64).unwrap_or(listener_y);
+                let mut effective_volume = mixer_volume(volume);
+                let mut pan = if has_pan {
+                    args.get(5).and_then(number_f64).unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                if has_x || has_y {
+                    let distance = ((x - listener_x).powi(2) + (y - listener_y).powi(2)).sqrt();
+                    effective_volume *= (1.0 - distance / spread).max(0.0);
+                    if !has_pan && spread > 0.0 {
+                        pan = ((x - listener_x) / spread).clamp(-1.0, 1.0);
+                    }
+                }
+                let position = if has_x || has_y {
+                    Some([x, y, 0.0])
+                } else {
+                    None
+                };
+                let mut draw = state.borrow_mut();
+                let channel = draw.audio_extra.playsample_ex(
+                    &name,
+                    extra_volume(effective_volume),
+                    extra_pan(pan),
+                    position,
+                    loops as i32,
+                );
+                Ok(channel.map(|id| id - 1).unwrap_or(0))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "playmusic",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let name = String::from_lua(args.first().cloned().unwrap_or(Value::Nil), lua)?;
+                let loops = args
+                    .get(1)
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(1);
+                if !(0..=1_000_000).contains(&loops) {
+                    return runtime("draw.playmusic: loops must be non-negative");
+                }
+                let loops = if loops == 0 { -1 } else { loops };
+                let volume = args.get(2).and_then(number_f64).unwrap_or(255.0);
+                let mut draw = state.borrow_mut();
+                draw.audio_extra.musicvolume(extra_volume(volume));
+                Ok(draw
+                    .audio_extra
+                    .playmusic_ex(&name, extra_volume(volume), 0.0, loops as i32))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "stopmusic",
+            lua.create_function(move |_, ()| {
+                state.borrow_mut().audio_extra.stopmusic();
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "musicpause",
+            lua.create_function(move |_, pause: Option<bool>| {
+                let mut draw = state.borrow_mut();
+                let target = pause.unwrap_or_else(|| !draw.audio_extra.musicpaused());
+                draw.audio_extra.musicpause(target);
+                Ok(draw.audio_extra.musicpaused())
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "musicplaying",
+            lua.create_function(move |_, ()| Ok(state.borrow().audio_extra.musicplaying()))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "musicvolume",
+            lua.create_function(move |_, volume: Option<f64>| {
+                let mut draw = state.borrow_mut();
+                if let Some(volume) = volume {
+                    draw.audio_extra.musicvolume(extra_volume(volume));
+                }
+                Ok(legacy_volume(draw.audio_extra.music_volume()))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "mastervolume",
+            lua.create_function(move |_, volume: Option<f64>| {
+                let mut draw = state.borrow_mut();
+                if let Some(volume) = volume {
+                    draw.audio_extra.mastervolume(extra_volume(volume));
+                    let gain = master_gain(draw.audio_extra.master_volume());
+                    for player in &draw.players {
+                        player.set_volume(gain);
+                    }
+                }
+                Ok(legacy_volume(draw.audio_extra.master_volume()))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "channelvolume",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let channel = args
+                    .first()
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(-1);
+                if channel < 0 {
+                    return runtime("draw.channelvolume: invalid channel");
+                }
+                let mut draw = state.borrow_mut();
+                if let Some(volume) = args.get(1).and_then(number_f64) {
+                    draw.audio_extra
+                        .channelvolume(channel + 1, extra_volume(volume));
+                }
+                match draw.audio_extra.channel_volume(channel + 1) {
+                    Some(volume) => Ok(legacy_volume(volume)),
+                    None => Ok(0.0),
+                }
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "channelpan",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let channel = args
+                    .first()
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(-1);
+                if channel < 0 {
+                    return runtime("draw.channelpan: invalid channel");
+                }
+                let mut draw = state.borrow_mut();
+                match args.get(1).and_then(number_f64) {
+                    None => match draw.audio_extra.channel_pan(channel + 1) {
+                        Some(pan) => Ok(Value::Number(legacy_pan(pan))),
+                        None => Ok(Value::Nil),
+                    },
+                    Some(pan) => {
+                        draw.audio_extra.channelpan(channel + 1, extra_pan(pan));
+                        Ok(Value::Boolean(true))
+                    }
+                }
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "stopchannel",
+            lua.create_function(move |_, channel: i64| {
+                if channel < 0 {
+                    return runtime("draw.stopchannel: invalid channel");
+                }
+                state.borrow_mut().audio_extra.stopchannel(channel + 1);
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "listener",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let mut draw = state.borrow_mut();
+                if !args.is_empty() && !matches!(args.first(), Some(Value::Nil)) {
+                    let x = args.first().and_then(number_f64).unwrap_or(0.0);
+                    let y = args.get(1).and_then(number_f64).unwrap_or(0.0);
+                    let spread = args
+                        .get(2)
+                        .and_then(number_f64)
+                        .unwrap_or(draw.listener_spread);
+                    if !x.is_finite() || !y.is_finite() || !spread.is_finite() || spread <= 0.0 {
+                        return runtime("draw.listener: invalid position or spread");
+                    }
+                    draw.listener_spread = spread;
+                    draw.audio_extra.listener(x, y, 0.0);
+                }
+                let position = draw.audio_extra.listener_position();
+                Ok(MultiValue::from_vec(vec![
+                    Value::Number(position[0]),
+                    Value::Number(position[1]),
+                    Value::Number(draw.listener_spread),
+                ]))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "mixerremove",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let name = String::from_lua(args.first().cloned().unwrap_or(Value::Nil), lua)?;
+                let mut draw = state.borrow_mut();
+                Ok(draw.audio_extra.mixerremove(&name))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "mixercount",
+            lua.create_function(move |_, ()| Ok(state.borrow().audio_extra.mixercount() as i64))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "play",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let name = String::from_lua(args.first().cloned().unwrap_or(Value::Nil), lua)?;
+                let volume = args.get(1).and_then(number_f64).unwrap_or(100.0);
+                let override_speed = args.get(2).and_then(number_f64);
+                let wave = args
+                    .get(3)
+                    .and_then(|value| value.as_string())
+                    .and_then(|text| text.to_str().ok())
+                    .map(|text| text.to_owned())
+                    .unwrap_or_else(|| "sine".to_string());
+                let kind = state.borrow().audio_extra.assets().kind(&name);
+                if kind.is_some() {
+                    let mut draw = state.borrow_mut();
+                    return Ok(draw
+                        .audio_extra
+                        .play(&name, extra_volume(volume), 0.0)
+                        .is_some());
+                }
+                let (notes, speed) = {
+                    let draw = state.borrow();
+                    let notes =
+                        draw.melodies.get(&name).cloned().ok_or_else(|| {
+                            Error::RuntimeError(format!("unknown melody '{}'", name))
+                        })?;
+                    let speed = override_speed
+                        .unwrap_or_else(|| draw.midi_speeds.get(&name).copied().unwrap_or(2.0));
+                    (notes, speed.abs().max(0.01))
+                };
+                let mut draw = state.borrow_mut();
+                if draw.audio.is_none() {
+                    let Ok(mut sink) = DeviceSinkBuilder::open_default_sink() else {
+                        return Ok(false);
+                    };
+                    sink.log_on_drop(false);
+                    draw.audio = Some(sink);
+                }
+                let player = Player::connect_new(draw.audio.as_ref().unwrap().mixer());
+                player.set_volume(master_gain(draw.audio_extra.master_volume()));
+                let level = (volume / 255.0).clamp(0.0, 1.0) as f32;
+                for note in notes {
+                    let duration = Duration::from_secs_f32(note.beats / speed as f32);
+                    append_note(&player, &wave, note.frequency, duration, level);
+                }
+                draw.players.retain(|player| !player.empty());
+                draw.players.push(player);
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "stop",
+            lua.create_function(move |_, ()| {
+                let mut draw = state.borrow_mut();
+                draw.players.clear();
+                draw.audio_extra.stopall();
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "ttftext",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() < 4 {
+                    return runtime("draw.ttftext expects x, y, font, text");
+                }
+                let x = number_f64(&args[0]).unwrap_or(0.0);
+                let y = number_f64(&args[1]).unwrap_or(0.0);
+                let font = {
+                    let draw = state.borrow();
+                    resolve_name(lua, &draw, args[2].clone())?
+                };
+                let text = String::from_lua(args[3].clone(), lua)?;
+                let color = {
+                    let draw = state.borrow();
+                    match args.get(4) {
+                        Some(value) => color_value(&draw, value.clone())?,
+                        None => [1.0, 1.0, 1.0, 1.0],
+                    }
+                };
+                let alpha = args
+                    .get(5)
+                    .and_then(number_f64)
+                    .map(alpha_value)
+                    .unwrap_or(1.0);
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                Ok(draw_ttf(&mut draw, &font, x, y, &text, color, alpha))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "ttfsize",
+            lua.create_function(move |lua, (font, text): (Value, String)| {
+                let name = {
+                    let draw = state.borrow();
+                    resolve_name(lua, &draw, font)?
+                };
+                let Some((width, height)) = ttf_metrics(&state.borrow(), &name, &text) else {
+                    return Ok(MultiValue::from_vec(vec![Value::Nil]));
+                };
+                Ok(MultiValue::from_vec(vec![
+                    Value::Number(width),
+                    Value::Number(height),
+                ]))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "ttfremove",
+            lua.create_function(move |lua, value: Value| {
+                let name = {
+                    let draw = state.borrow();
+                    resolve_name(lua, &draw, value)?
+                };
+                let mut draw = state.borrow_mut();
+                let removed = draw.ttf_fonts.remove(&name).is_some();
+                draw.ttf_order.retain(|item| item != &name);
+                draw.ids.retain(|_, stored| stored != &name);
+                Ok(removed)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "ttfcount",
+            lua.create_function(move |_, ()| Ok(state.borrow().ttf_fonts.len() as i64))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "drawtilemap",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let name = args
+                    .first()
+                    .and_then(|value| value.as_string())
+                    .and_then(|text| text.to_str().ok())
+                    .ok_or_else(|| Error::RuntimeError("draw.drawtilemap expects a name".into()))?
+                    .to_string();
+                let map = {
+                    let draw = state.borrow();
+                    draw.tilemaps.get(&name).cloned()
+                };
+                let Some(map) = map else {
+                    return runtime(format!("draw.drawtilemap: '{}' is not defined", name));
+                };
+                let camera = state.borrow().camera;
+                let cam_x = args.get(1).and_then(number_f64).unwrap_or(camera.0);
+                let cam_y = args.get(2).and_then(number_f64).unwrap_or(camera.1);
+                let size = map.size.max(1) as f64;
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                let (width, height) = (draw.width as f64, draw.height as f64);
+                let first_col = (cam_x / size).floor().max(0.0) as usize;
+                let first_row = (cam_y / size).floor().max(0.0) as usize;
+                let last_col = (((cam_x + width - 1.0) / size).floor().max(0.0) as usize).min(
+                    map.rows
+                        .iter()
+                        .map(Vec::len)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_sub(1),
+                );
+                let last_row = (((cam_y + height - 1.0) / size).floor().max(0.0) as usize)
+                    .min(map.rows.len().saturating_sub(1));
+                for row in first_row..=last_row {
+                    for col in first_col..=last_col {
+                        let Some(tile) = map.rows.get(row).and_then(|row| row.get(col)).copied()
+                        else {
+                            continue;
+                        };
+                        if tile < 0 {
+                            continue;
+                        }
+                        let Some(sprite_name) = map.tiles.get(tile as usize) else {
+                            continue;
+                        };
+                        let Some(sprite) = draw.sprites.get(sprite_name).cloned() else {
+                            continue;
+                        };
+                        let left = col as f64 * size - cam_x;
+                        let top = row as f64 * size - cam_y;
+                        for py in (top.floor() as i32)..((top + size).ceil() as i32) {
+                            for px in (left.floor() as i32)..((left + size).ceil() as i32) {
+                                let source_x =
+                                    ((px as f64 - left) * sprite.width as f64 / size) as usize;
+                                let source_y =
+                                    ((py as f64 - top) * sprite.height as f64 / size) as usize;
+                                let Some(index) = sprite
+                                    .rows
+                                    .get(source_y)
+                                    .and_then(|row| row.get(source_x))
+                                    .copied()
+                                else {
+                                    continue;
+                                };
+                                if let Some(color) = sprite.colors.get(index as usize).copied() {
+                                    put_pixel(&mut draw, px, py, color);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "camera",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let mut draw = state.borrow_mut();
+                if let Some(x) = args.first().and_then(number_f64) {
+                    draw.camera.0 = x;
+                }
+                if let Some(y) = args.get(1).and_then(number_f64) {
+                    draw.camera.1 = y;
+                }
+                Ok(MultiValue::from_vec(vec![
+                    Value::Number(draw.camera.0),
+                    Value::Number(draw.camera.1),
+                ]))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "screentoworld",
+            lua.create_function(move |_, (x, y): (f64, f64)| {
+                let camera = state.borrow().camera;
+                Ok(MultiValue::from_vec(vec![
+                    Value::Number(x + camera.0),
+                    Value::Number(y + camera.1),
+                ]))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "tilemapremove",
+            lua.create_function(move |_, name: String| {
+                let mut draw = state.borrow_mut();
+                if let Some(map) = draw.tilemaps.get(&name).cloned() {
+                    for id in map.body_ids {
+                        draw.physics.remove_body(id);
+                    }
+                }
+                Ok(draw.tilemaps.remove(&name))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "tilemapcount",
+            lua.create_function(move |_, ()| Ok(state.borrow().tilemaps.count() as i64))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "collision",
+            lua.create_function(move |lua, (a, b): (Value, Value)| {
+                let (a, b) = {
+                    let draw = state.borrow();
+                    (
+                        parse_legacy_shape(lua, &draw, a)?,
+                        parse_legacy_shape(lua, &draw, b)?,
+                    )
+                };
+                Ok(shapes_overlap(&a, &b))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "contactangle",
+            lua.create_function(move |lua, (a, b, old_b): (Value, Value, Value)| {
+                let (a, b, old) = {
+                    let draw = state.borrow();
+                    (
+                        parse_legacy_shape(lua, &draw, a)?,
+                        parse_legacy_shape(lua, &draw, b)?,
+                        parse_legacy_shape(lua, &draw, old_b)?,
+                    )
+                };
+                if !legacy_shapes_same_kind(&b, &old) {
+                    return runtime("draw.contactangle: b and old_b must describe the same shape");
+                }
+                let current = if shapes_overlap(&a, &old) {
+                    old
+                } else {
+                    let mut lo = 0.0;
+                    let mut hi = 1.0;
+                    let mut found = false;
+                    for step in 0..=16 {
+                        let t = step as f64 / 16.0;
+                        let Some(candidate) = interpolate_legacy_shape(&old, &b, t) else {
+                            return runtime(
+                                "draw.contactangle: b and old_b must describe the same shape",
+                            );
+                        };
+                        if !shapes_overlap(&a, &candidate) {
+                            continue;
+                        }
+                        lo = if step > 0 {
+                            (step - 1) as f64 / 16.0
+                        } else {
+                            0.0
+                        };
+                        hi = t;
+                        found = true;
+                        break;
+                    }
+                    if !found {
+                        return Ok(MultiValue::from_vec(vec![Value::Nil]));
+                    }
+                    for _ in 0..16 {
+                        let t = (lo + hi) * 0.5;
+                        let Some(candidate) = interpolate_legacy_shape(&old, &b, t) else {
+                            return runtime(
+                                "draw.contactangle: b and old_b must describe the same shape",
+                            );
+                        };
+                        if shapes_overlap(&a, &candidate) {
+                            hi = t;
+                        } else {
+                            lo = t;
+                        }
+                    }
+                    let Some(current) = interpolate_legacy_shape(&old, &b, hi) else {
+                        return runtime(
+                            "draw.contactangle: b and old_b must describe the same shape",
+                        );
+                    };
+                    current
+                };
+                if !shapes_overlap(&a, &current) {
+                    return Ok(MultiValue::from_vec(vec![Value::Nil]));
+                }
+                let point = contact_point(&a, &current);
+                let Some(angle) = legacy_surface_angle(&a, point, current.center) else {
+                    return Ok(MultiValue::from_vec(vec![Value::Nil]));
+                };
+                Ok(MultiValue::from_vec(vec![
+                    Value::Number(angle),
+                    Value::Number(point.0.round()),
+                    Value::Number(point.1.round()),
+                ]))
+            })?,
+        )?;
+    }
+
+    {
+        table.set(
+            "help",
+            lua.create_function(move |lua, name: Option<String>| {
+                let text = match name {
+                    None => HELP
+                        .iter()
+                        .map(|(name, _)| (*name).to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    Some(name) => match HELP.iter().find(|(entry, _)| *entry == name) {
+                        Some((_, signature)) => (*signature).to_string(),
+                        None => return Ok(Value::Nil),
+                    },
+                };
+                let print: Function = lua.globals().get("print")?;
+                print.call::<()>(text.clone())?;
+                Ok(Value::String(lua.create_string(text)?))
+            })?,
+        )?;
+    }
+
+    Ok(table)
+}
+
+#[mlua::lua_module]
+fn draw(lua: &Lua) -> mlua::Result<Table> {
+    create_module(lua)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Draw, color_value, create_module, note_frequency, parse_notes};
+    use mlua::{Lua, Value};
+
+    #[test]
+    fn lua_dsl_compiles_to_glsl450() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            local id = draw.shader("crt", {
+                uniforms = { barrel = 0.03, scan = 0.18, flash = 0.0 },
+                frag = function(s, u)
+                    local p = s.uv * 2 - 1
+                    local c = s.tex(s.uv + p * s.dot(p, p) * u.barrel)
+                    local line = 1 - u.scan * s.sin(s.uv.y * s.resolution.y * 3.14159)
+                    return s.vec4(c.rgb * line + u.flash, c.a)
+                end
+            })
+            assert(id == 1)
+            assert(draw.shadercount() == 2)
+            local src = draw.shadersource("crt")
+            assert(src:find("#version 450", 1, true))
+            assert(src:find("texture(sampler2D(u_frame, u_sampler_nearest)", 1, true))
+            assert(src:find("out_color =", 1, true))
+            assert(src:find("p_2", 1, true))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn shader_globals_simplify_fragment_syntax() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.shader("global", {
+                uniforms = { flash = 0.25 },
+                frag = function()
+                    local c = tex()
+                    local line = 1 - sat(uv.y) * 0.2
+                    local tint = v3(c.rgb * line + flash)
+                    return tint
+                end
+            })
+            local src = draw.shadersource("global")
+            assert(src:find("texture(sampler2D(u_frame, u_sampler_nearest)", 1, true))
+            assert(src:find("in_uv", 1, true))
+            assert(src:find("clamp(", 1, true))
+            assert(src:find("out_color =", 1, true))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn shader_textures_and_postfx_chain() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.shader("mix", {
+                textures = { original = "source" },
+                uniforms = { strength = 0.5 },
+                frag = function(s, u)
+                    local a = s.tex(s.uv)
+                    local b = s.tex("original", s.uv)
+                    local c = s.texlinear("original", s.uv)
+                    return s.vec4(a.rgb * b.rgb * c.rgb * u.strength, a.a)
+                end
+            })
+            local src = draw.shadersource("mix")
+            assert(src:find("binding = 5", 1, true))
+            assert(src:find("u_tex0", 1, true))
+            assert(src:find("u_sampler_linear", 1, true))
+            assert(src:find("texture(sampler2D(u_tex0", 1, true))
+            assert(draw.postfx("mix") == 1)
+            assert(draw.postfxcount() == 1)
+            assert(draw.postfx({ "soft", "mix" }) == 2)
+            assert(draw.postfxcount() == 2)
+            assert(draw.postfx(nil) == 0)
+            assert(draw.postfxcount() == 0)
+            assert(not pcall(draw.postfx, "missing"))
+            assert(not pcall(function()
+                draw.shader("bad", {
+                    textures = { frame = "frame" },
+                    frag = function(s) return s.tex("frame", s.uv) end
+                })
+            end))
+            assert(not pcall(function()
+                draw.shader("bad", {
+                    textures = { original = "source" },
+                    frag = function(s) return s.tex("missing", s.uv) end
+                })
+            end))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn shaderparam_updates_uniform() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.shader("flash", {
+                uniforms = { flash = 0.0 },
+                frag = function(s, u)
+                    local c = s.tex(s.uv)
+                    return s.vec4(c.rgb + u.flash, c.a)
+                end
+            })
+            assert(draw.shaderparam("flash", "flash", 0.5))
+            assert(not draw.shaderparam("flash", "missing", 1.0))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn comparison_functions_generate_glsl() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.shader("cmp", {
+                frag = function(s, u)
+                    local side = s.select(s.gt(s.uv.x, 0.5), 1, 0)
+                    return s.vec4(side, 0, 0, 1)
+                end
+            })
+            local src = draw.shadersource("cmp")
+            assert(src:find(" > ", 1, true))
+            assert(not src:find("bool t0 = true", 1, true))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn note_frequency_parses_music_notation() {
+        assert!((note_frequency("A4").unwrap() - 440.0).abs() < 0.001);
+        assert!((note_frequency("C4").unwrap() - 261.63).abs() < 0.01);
+        assert!((note_frequency("G#5").unwrap() - 830.61).abs() < 0.01);
+        assert!(note_frequency("rest").is_none());
+    }
+
+    #[test]
+    fn melody_notes_parse_pairs_and_named_fields() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let value: Value = lua
+            .load("return {{ 'A4', 2 }, { note = 'C5', duration = 0.5 }, 'E4'}")
+            .eval()?;
+        let notes = parse_notes(value)?;
+        assert_eq!(notes.len(), 3);
+        assert!((notes[0].frequency - 440.0).abs() < 0.001);
+        assert!((notes[0].beats - 2.0).abs() < 0.001);
+        assert!((notes[1].frequency - 523.25).abs() < 0.01);
+        assert!((notes[1].beats - 0.5).abs() < 0.001);
+        assert!((notes[2].frequency - 329.63).abs() < 0.01);
+        assert!((notes[2].beats - 1.0).abs() < 0.001);
+        Ok(())
+    }
+
+    #[test]
+    fn audio_and_gamepad_api_is_available() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            assert(type(draw.import) == "function")
+            assert(type(draw.play) == "function")
+            assert(type(draw.stop) == "function")
+            local count = draw.import("scale", {notes = {"C4", {"E4", 0.5}, {"G4", 0.5}}})
+            assert(count == 3)
+            assert(draw.stop())
+            assert(type(draw.gamepadcount()) == "number")
+            assert(type(draw.gamepadbutton("a")) == "boolean")
+            assert(type(draw.gamepadpress("a")) == "boolean")
+            assert(type(draw.gamepadstick("leftx")) == "number")
+            assert(type(draw.gamepadrumble(0.5, 0.5, 50)) == "boolean")
+            assert(type(draw.gamepadbutton("a", 1)) == "boolean")
+            assert(type(draw.gamepadstick("lefttrigger", 1)) == "number")
+            assert(not pcall(draw.gamepadbutton, "a", 5))
+            assert(not pcall(draw.gamepadname, 0))
+            assert(type(draw.key("esc")) == "boolean")
+            assert(type(draw.keypress("control")) == "boolean")
+            assert(not pcall(draw.playmusic, "missing", -2))
+            assert(not pcall(draw.playsample, "missing", 255, -2))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn physics_api_uses_legacy_draw_syntax() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.palette("floor", 80, 80, 90)
+            draw.palette("red", 255, 60, 40)
+            local gx, gy = draw.physicsworld()
+            assert(gx == 0 and gy == 0)
+            gx, gy = draw.physicsworld(0, 600)
+            assert(gx == 0 and gy == 600)
+
+            local floor = draw.physicsbody({
+                box = { width = 200, height = 10 },
+                x = 100, y = 100, type = "static", color = "floor"
+            })
+            local ball = draw.physicsbody({
+                circle = { radius = 5 },
+                x = 100, y = 91, restitution = 0.4, friction = 0.6, color = "red"
+            })
+            assert(floor == 1 and ball == 2)
+            assert(draw.physicsbodycount() == 2)
+
+            local category, mask = draw.physicsfilter(ball)
+            assert(category == 0xffffffff and mask == 0xffffffff)
+            category, mask = draw.physicsfilter(ball, 2, 4)
+            assert(category == 2 and mask == 4)
+            draw.physicsfilter(ball, 0xffffffff, 0xffffffff)
+
+            local joint = draw.physicsjoint("spring", ball, floor, {
+                rest = 20, stiffness = 10, damping = 1
+            })
+            assert(joint == 1)
+            assert(draw.physicsjointcount() == 1)
+
+            local hits = 0
+            assert(draw.physicscallback(function(a, b, x, y, nx, ny, sensor)
+                assert(type(a) == "number" and type(b) == "number")
+                assert(type(x) == "number" and type(y) == "number")
+                assert(type(nx) == "number" and type(ny) == "number")
+                assert(type(sensor) == "boolean")
+                hits = hits + 1
+            end))
+
+            local contacts = draw.physicsstep(1 / 60)
+            assert(type(contacts) == "number")
+            assert(hits > 0)
+            assert(#draw.physicscontacts() > 0)
+
+            local x, y, angle = draw.physicsposition(ball)
+            assert(x > 90 and x < 110 and y > 70 and y < 120)
+            assert(type(angle) == "number")
+            local vx, vy, omega = draw.physicsvelocity(ball)
+            assert(type(vx) == "number" and type(vy) == "number")
+            assert(type(omega) == "number")
+            draw.physicssetposition(ball, 100, 50)
+            draw.physicssetvelocity(ball, 0, 10)
+            draw.physicsapplyforce(ball, 0, 100)
+            draw.physicsapplyimpulse(ball, 0, -20)
+            assert(draw.physicsdraw())
+
+            local id, hx, hy, nx, ny, t = draw.physicsraycast(100, 0, 100, 120)
+            assert(type(id) == "number")
+            assert(type(hx) == "number" and type(hy) == "number")
+            assert(type(nx) == "number" and type(ny) == "number")
+            assert(type(t) == "number")
+
+            assert(draw.physicsjointremove(joint))
+            assert(draw.physicsjointcount() == 0)
+            assert(draw.physicsremove(ball))
+            assert(draw.physicsbodycount() == 1)
+            assert(not draw.physicscallback(nil))
+            assert(draw.physicsclear())
+            assert(draw.physicsbodycount() == 0)
+
+            draw.palette("green", 80, 255, 120)
+            local sprite = draw.import("box", { "1,1", "1,1" }, { "green" })
+            assert(sprite == 0)
+            assert(draw.draw(10, 10, "box", 2))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn solid_tilemaps_and_contactangle_match_legacy_semantics() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            assert(draw.physicsbodycount() == 0)
+            draw.import("map", {rows = {{0, 1}, {1, 0}}, tiles = {}, size = 16, solid = {1}})
+            assert(draw.physicsbodycount() == 2)
+            assert(draw.tilemapremove("map"))
+            assert(draw.physicsbodycount() == 0)
+
+            local floor = { square = { x = 0, y = 100, width = 100, height = 10 } }
+            local old = { square = { x = 40, y = 80, width = 10, height = 10 } }
+            local current = { square = { x = 40, y = 95, width = 10, height = 10 } }
+            local angle, x, y = draw.contactangle(floor, current, old)
+            assert(angle == 270)
+            assert(type(x) == "number" and type(y) == "number")
+            assert(draw.contactangle(floor, current, old) ~= nil)
+            assert(not pcall(draw.contactangle, floor, current, { point = { x = 1, y = 2 } }))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_api_surface_is_complete() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let draw = create_module(&lua)?;
+        assert_eq!(super::HELP.len(), 116);
+        for (name, _) in super::HELP {
+            assert!(!draw.get::<Value>(*name)?.is_nil(), "missing draw.{}", name);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_particles_tweens_tilemaps_and_legacy_helpers() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.palette("red", 255, 0, 0)
+            draw.palette("blue", 0, 0, 255)
+            draw.palette("white", 255, 255, 255)
+            assert(type(draw.help) == "function")
+            assert(draw.help("pixel"):find("draw.pixel", 1, true))
+
+            local canvas = draw.canvas(4, 4, "red")
+            assert(canvas == 1)
+            assert(draw.canvassize(canvas) == 4)
+            assert(draw.canvascount() == 1)
+            draw.setcanvas(canvas)
+            draw.clear("blue")
+            draw.present()
+            assert(draw.canvasremove(canvas))
+
+            local particle = draw.particle(0, 0, 1, 1, 1, "white")
+            assert(particle == 1)
+            draw.emit(0, 0, 1, 1, 1, "white")
+            draw.particleupdate(1 / 60)
+            assert(draw.particlecount() == 2)
+
+            local tween = draw.tween(0, 10, 1, "linear")
+            assert(tween == 1)
+            assert(draw.tweenupdate(1 / 60) ~= nil)
+            assert(draw.tweencount() == 1)
+            draw.tweenclear()
+
+            draw.palette("gray", 100, 100, 100)
+            local index = draw.import("level", {rows = {{0}}, tiles = {"gray"}, size = 4, solid = true})
+            assert(index == 0)
+            assert(draw.tilemapcount() == 1)
+            local x, y = draw.camera(10, 20)
+            assert(x == 10 and y == 20)
+            local wx, wy = draw.screentoworld(5, 6)
+            assert(wx == 15 and wy == 26)
+            assert(draw.tilemapremove("level"))
+
+            local rect = {square = {x = 0, y = 0, width = 10, height = 10}}
+            local circle = {circle = {x = 14, y = 5, radius = 5}}
+            assert(draw.collision(rect, circle))
+            local angle = draw.contactangle(rect, circle, circle)
+            assert(type(angle) == "number")
+
+            assert(type(draw.mastervolume(128)) == "number")
+            assert(type(draw.musicvolume(128)) == "number")
+            assert(type(draw.listener(0, 0, 100)) == "number")
+            assert(type(draw.mixercount()) == "number")
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn import_and_frames_load_png_and_gif() -> mlua::Result<()> {
+        let png_path =
+            std::env::temp_dir().join(format!("draw_test_{}_hero.png", std::process::id()));
+        let gif_path =
+            std::env::temp_dir().join(format!("draw_test_{}_hero.gif", std::process::id()));
+        std::fs::write(
+            &png_path,
+            [
+                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
+                1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248,
+                207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68,
+                174, 66, 96, 130,
+            ],
+        )
+        .expect("write png");
+        std::fs::write(
+            &gif_path,
+            [
+                71, 73, 70, 56, 57, 97, 2, 0, 1, 0, 129, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 33, 255, 11, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0, 33, 249,
+                4, 8, 10, 0, 0, 0, 44, 0, 0, 0, 0, 2, 0, 1, 0, 0, 8, 5, 0, 1, 0, 8, 8, 0, 33, 249,
+                4, 8, 10, 0, 0, 0, 44, 0, 0, 0, 0, 2, 0, 1, 0, 129, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 8, 5, 0, 1, 0, 8, 8, 0, 59,
+            ],
+        )
+        .expect("write gif");
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.globals()
+            .set("png_path", png_path.to_string_lossy().to_string())?;
+        lua.globals()
+            .set("gif_path", gif_path.to_string_lossy().to_string())?;
+        lua.load(
+            r##"
+            assert(type(draw.import) == "function")
+            assert(type(draw.frames) == "function")
+            assert(draw.sprite == nil)
+            assert(draw.spriteimage == nil)
+            assert(draw.tilemap == nil)
+            local index = draw.import(png_path, {256, 1, {}})
+            assert(index == 0)
+            draw.palette("green", 0, 255, 0)
+            local named = draw.import("box", {"2,2"}, {"green"})
+            assert(named == 1)
+            assert(draw.draw(0, 0, "box", 2))
+            local anim, count, fps = draw.frames("walk", gif_path, {})
+            assert(anim == 1)
+            assert(count == 2)
+            assert(fps == 10)
+            assert(draw.draw(0, 0, "walk_0"))
+            "##,
+        )
+        .exec()?;
+        let _ = std::fs::remove_file(png_path);
+        let _ = std::fs::remove_file(gif_path);
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_api_writes_reads_gradients_and_palette() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.palette("red", 255, 0, 0)
+            draw.palette("blue", 0, 0, 255)
+            assert(draw.term(6, 3))
+            assert(draw.write(0, 0, "ab", "red"))
+            local text, r, g, b = draw.read(0, 0)
+            assert(text == "a" and r == 255 and g == 0 and b == 0)
+            assert(draw.termgradient(0, 1, 6, 1, "red", "blue", "horizontal", "#"))
+            local _, r1 = draw.read(0, 1)
+            local _, r2 = draw.read(5, 1)
+            assert(r1 == 255 and r2 == 0)
+            assert(draw.write(1, 2, "xyz", { from = "red", to = "blue", mode = "horizontal" }))
+            local _, r3 = draw.read(1, 2)
+            local _, r4 = draw.read(3, 2)
+            assert(r3 == 255 and r4 == 0)
+            assert(draw.write(0, 0, "a\nb", "red"))
+            assert(draw.read(0, 0) == "a" and draw.read(0, 1) == "b")
+            assert(not draw.write(99, 99, "x"))
+            assert(draw.read(-1, 0) == nil)
+            assert(draw.termclear("blue"))
+            local blank, r5, g5, b5 = draw.read(0, 0)
+            assert(blank == " " and r5 == 0 and g5 == 0 and b5 == 255)
+            assert(draw.term())
+            assert(draw.read(0, 0) == nil)
+            assert(not draw.write(0, 0, "x"))
+            assert(not draw.termclear())
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn rgb_color_is_opaque() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let color = lua.load("return {255, 128, 64}").eval()?;
+        let draw = Draw::default();
+        let values = color_value(&draw, color)?;
+        assert_eq!(values[3], 1.0);
+        Ok(())
+    }
+}
