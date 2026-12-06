@@ -5,6 +5,57 @@ use crate::shader::types::{Arena, BinaryOp, Builtin, Expr, Func, Node, Ty, Unary
 pub const MAX_UNIFORMS: usize = 32;
 pub const MAX_TEXTURES: usize = 8;
 
+const SDF_HELPERS: &str = r#"
+float sd_circle(vec2 p, vec2 c, float r) {
+    return length(p - c) - r;
+}
+
+float sd_box(vec2 p, vec2 c, vec2 half_size) {
+    vec2 d = abs(p - c) - half_size;
+    return length(max(d, vec2(0.0))) + min(max(d.x, d.y), 0.0);
+}
+
+float sd_round_box(vec2 p, vec2 c, vec2 half_size, float r) {
+    return sd_box(p, c, half_size) - r;
+}
+
+float sd_segment(vec2 p, vec2 a, vec2 b) {
+    vec2 pa = p - a;
+    vec2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+float sd_capsule(vec2 p, vec2 a, vec2 b, float r) {
+    return sd_segment(p, a, b) - r;
+}
+
+float sd_ring(vec2 p, vec2 c, float r, float thickness) {
+    return abs(length(p - c) - r) - max(thickness, 0.0) * 0.5;
+}
+
+float sd_smin(float a, float b, float k) {
+    float smoothness = max(k, 0.0);
+    float h = max(smoothness - abs(a - b), 0.0) / max(smoothness, 1e-6);
+    return min(a, b) - h * h * smoothness * 0.25;
+}
+
+float sd_smax(float a, float b, float k) {
+    return -sd_smin(-a, -b, k);
+}
+
+float sd_fill(float d, float softness) {
+    float e = max(softness, 1e-6);
+    return 1.0 - smoothstep(-e, e, d);
+}
+
+float sd_outline(float d, float width, float softness) {
+    float e = max(softness, 1e-6);
+    float half_width = max(width, 0.0) * 0.5;
+    return 1.0 - smoothstep(half_width - e, half_width + e, abs(d));
+}
+"#;
+
 pub fn generate(
     arena: &Arena,
     root: Expr,
@@ -63,6 +114,7 @@ pub fn generate(
         ));
     }
 
+    lines.push(SDF_HELPERS.to_string());
     lines.push("void main() {".to_string());
 
     let mut cache = HashMap::new();

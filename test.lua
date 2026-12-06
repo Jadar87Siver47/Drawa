@@ -2,7 +2,7 @@ local W, H = 640, 360
 local d = require("draw")
 
 d.open(W, H, 60)
-d.title("draw terminal + physics test")
+d.title("draw terminal + physics + sdf test")
 
 local bg = d.palette("bg", 8, 10, 18)
 local fg = d.palette("fg", 230, 240, 255)
@@ -13,7 +13,36 @@ local gold = d.palette("gold", 255, 210, 90)
 local accent = d.palette("accent", 170, 255, 150)
 
 local terminal_on = false
+local sdf_on = false
 local clock = 0
+
+d.shader("sdf", {
+    uniforms = { softness = 1.5, edge = 2.5 },
+    frag = function(s, u)
+        local p = s.pixel
+        local t = s.time
+        local c1 = {
+            W * 0.5 + s.sin(t * 0.6) * 90,
+            H * 0.5 + s.cos(t * 0.8) * 45,
+        }
+        local c2 = {
+            W * 0.5 + s.cos(t * 0.5) * 120,
+            H * 0.5 + s.sin(t * 0.7) * 50,
+        }
+        local d = s.sdfcircle(p, c1, 62)
+        d = s.smin(d, s.sdfbox(p, c2, { 72, 38 }), 24)
+        d = s.smin(d, s.sdfring(p, { W * 0.5, H * 0.5 }, 100, 8), 12)
+        d = s.smax(d, -s.sdfcircle(p, { W * 0.5, H * 0.5 }, 48), 18)
+        local fill = s.sdffill(d, u.softness)
+        local edge = s.sdfoutline(d, 3, u.edge)
+        local tint = s.mix(
+            s.vec3(0.15, 0.65, 1.0),
+            s.vec3(1.0, 0.35, 0.55),
+            s.uv.x
+        )
+        return s.vec4(tint * fill + edge, 1)
+    end,
+})
 
 local function start_term_physics()
     d.physicsclear()
@@ -102,6 +131,11 @@ while true do
         start_term_physics()
     end
 
+    if d.keypress("f") then
+        sdf_on = not sdf_on
+        d.setshader(sdf_on and "sdf" or nil)
+    end
+
     if d.keypress("escape") then
         break
     end
@@ -117,7 +151,8 @@ while true do
     d.text(24, 88, "draw.termgradient uses palette names and ANSI colors", 1, dim)
     d.text(24, 104, "draw.termphysics renders circles, boxes and gravity", 1, dim)
     d.text(24, 120, "R resets terminal physics", 1, dim)
-    d.text(24, 144, string.format("time %.1fs", clock), 1, cool)
+    d.text(24, 144, sdf_on and "SDF shader: ON" or "SDF shader: OFF  (F)", 1, gold)
+    d.text(24, 168, string.format("time %.1fs", clock), 1, cool)
 
     if not d.present() then
         break

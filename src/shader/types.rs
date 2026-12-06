@@ -115,6 +115,16 @@ pub enum Func {
     Normalize,
     Reflect,
     Select,
+    SdfCircle,
+    SdfBox,
+    SdfRoundBox,
+    SdfSegment,
+    SdfCapsule,
+    SdfRing,
+    SdfSmin,
+    SdfSmax,
+    SdfFill,
+    SdfOutline,
 }
 
 impl Func {
@@ -146,6 +156,16 @@ impl Func {
             Func::Normalize => "normalize",
             Func::Reflect => "reflect",
             Func::Select => "select",
+            Func::SdfCircle => "sd_circle",
+            Func::SdfBox => "sd_box",
+            Func::SdfRoundBox => "sd_round_box",
+            Func::SdfSegment => "sd_segment",
+            Func::SdfCapsule => "sd_capsule",
+            Func::SdfRing => "sd_ring",
+            Func::SdfSmin => "sd_smin",
+            Func::SdfSmax => "sd_smax",
+            Func::SdfFill => "sd_fill",
+            Func::SdfOutline => "sd_outline",
         }
     }
 }
@@ -387,8 +407,65 @@ impl Arena {
                 }
                 common_ty(tys[1], tys[2]).ok_or_else(|| "select branches must match".into())
             }
+            Func::SdfCircle => sdf_scalar(
+                &tys,
+                &[Ty::Vec2, Ty::Vec2, Ty::Scalar],
+                "sdfcircle expects point, center, radius",
+            ),
+            Func::SdfBox => sdf_scalar(
+                &tys,
+                &[Ty::Vec2, Ty::Vec2, Ty::Vec2],
+                "sdfbox expects point, center, half_size",
+            ),
+            Func::SdfRoundBox => sdf_scalar(
+                &tys,
+                &[Ty::Vec2, Ty::Vec2, Ty::Vec2, Ty::Scalar],
+                "sdfroundbox expects point, center, half_size, radius",
+            ),
+            Func::SdfSegment => sdf_scalar(
+                &tys,
+                &[Ty::Vec2, Ty::Vec2, Ty::Vec2],
+                "sdfsegment expects point, a, b",
+            ),
+            Func::SdfCapsule => sdf_scalar(
+                &tys,
+                &[Ty::Vec2, Ty::Vec2, Ty::Vec2, Ty::Scalar],
+                "sdfcapsule expects point, a, b, radius",
+            ),
+            Func::SdfRing => sdf_scalar(
+                &tys,
+                &[Ty::Vec2, Ty::Vec2, Ty::Scalar, Ty::Scalar],
+                "sdfring expects point, center, radius, thickness",
+            ),
+            Func::SdfSmin => sdf_scalar(
+                &tys,
+                &[Ty::Scalar, Ty::Scalar, Ty::Scalar],
+                "smin expects distance, distance, smoothness",
+            ),
+            Func::SdfSmax => sdf_scalar(
+                &tys,
+                &[Ty::Scalar, Ty::Scalar, Ty::Scalar],
+                "smax expects distance, distance, smoothness",
+            ),
+            Func::SdfFill => sdf_scalar(
+                &tys,
+                &[Ty::Scalar, Ty::Scalar],
+                "sdffill expects distance, softness",
+            ),
+            Func::SdfOutline => sdf_scalar(
+                &tys,
+                &[Ty::Scalar, Ty::Scalar, Ty::Scalar],
+                "sdfoutline expects distance, width, softness",
+            ),
         }
     }
+}
+
+fn sdf_scalar(tys: &[Ty], expected: &[Ty], message: &str) -> Result<Ty, String> {
+    if tys != expected {
+        return Err(message.into());
+    }
+    Ok(Ty::Scalar)
 }
 
 impl BinaryOp {

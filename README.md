@@ -91,6 +91,38 @@ Lua превращает результат comparison metamethod в `boolean`. 
 - `s.select(cond, a, b)`;
 - `s.sum(n, function(i) ... end)` — unroll до 64 итераций.
 
+### SDF
+
+SDF-функции возвращают знаковое расстояние: отрицательное внутри фигуры, положительное
+снаружи. Координаты и размеры задаются в одних и тех же единицах: используйте `s.pixel`
+для пиксельных фигур или `s.uv` для нормализованных.
+
+- `s.sdfcircle(p, center, radius)`;
+- `s.sdfbox(p, center, half_size)`;
+- `s.sdfroundbox(p, center, half_size, radius)`;
+- `s.sdfsegment(p, a, b)`;
+- `s.sdfcapsule(p, a, b, radius)`;
+- `s.sdfring(p, center, radius, thickness)`;
+- `s.smin(a, b, k)` / `s.smax(a, b, k)` — плавное объединение/пересечение;
+- `s.sdffill(d, softness)` — маска заливки;
+- `s.sdfoutline(d, width, softness)` — контур шириной `width`.
+
+```lua
+draw.shader("sdf", {
+    uniforms = { softness = 1.5 },
+    frag = function(s, u)
+        local p = s.pixel
+        local d = s.sdfcircle(p, { 160, 120 }, 48)
+        d = s.smin(d, s.sdfbox(p, { 240, 120 }, { 56, 32 }), 18)
+        d = s.smin(d, s.sdfring(p, { 320, 120 }, 44, 6), 10)
+        local fill = s.sdffill(d, u.softness)
+        local edge = s.sdfoutline(d, 3, u.softness)
+        local tint = s.mix(s.vec3(0.2, 0.6, 1.0), s.vec3(1.0, 0.35, 0.5), s.uv.x)
+        return s.vec4(tint * fill + edge, 1)
+    end,
+})
+```
+
 ### Uniforms
 
 `uniforms` задаются таблицей `имя = число | {x,y} | {x,y,z} | {x,y,z,w}`. Число создаёт `float`,

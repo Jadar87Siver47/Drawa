@@ -7029,6 +7029,61 @@ mod tests {
     }
 
     #[test]
+    fn sdf_shader_helpers_compile_and_validate() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.shader("sdf", {
+                uniforms = { soft = 1.5 },
+                frag = function(s, u)
+                    local p = s.pixel
+                    local d = s.sdfcircle(p, {100, 80}, 40)
+                    d = s.smin(d, s.sdfbox(p, {160, 80}, {30, 20}), 12)
+                    d = s.smin(d, s.sdfroundbox(p, {80, 140}, {24, 16}, 6), 8)
+                    d = s.smin(d, s.sdfsegment(p, {20, 20}, {60, 60}), 4)
+                    d = s.smin(d, s.sdfcapsule(p, {20, 100}, {60, 140}, 3), 4)
+                    d = s.smin(d, s.sdfring(p, {200, 140}, 24, 6), 4)
+                    d = s.smax(d, -s.sdfcircle(p, {150, 60}, 12), u.soft)
+                    local fill = s.sdffill(d, u.soft)
+                    local edge = s.sdfoutline(d, 3, u.soft)
+                    return s.vec4(fill + edge, fill, edge, 1)
+                end
+            })
+            local src = draw.shadersource("sdf")
+            assert(src:find("float sd_circle", 1, true))
+            assert(src:find("float sd_box", 1, true))
+            assert(src:find("float sd_round_box", 1, true))
+            assert(src:find("float sd_segment", 1, true))
+            assert(src:find("float sd_capsule", 1, true))
+            assert(src:find("float sd_ring", 1, true))
+            assert(src:find("float sd_smin", 1, true))
+            assert(src:find("float sd_smax", 1, true))
+            assert(src:find("float sd_fill", 1, true))
+            assert(src:find("float sd_outline", 1, true))
+            assert(src:find("sd_smax(", 1, true))
+            assert(not pcall(function()
+                draw.shader("bad_arity", {
+                    frag = function(s) return s.sdfcircle(s.pixel, 4) end
+                })
+            end))
+            assert(not pcall(function()
+                draw.shader("bad_type", {
+                    frag = function(s) return s.sdfbox(s.pixel, {0, 0}, 4) end
+                })
+            end))
+            assert(not pcall(function()
+                draw.shader("bad_fill", {
+                    frag = function(s) return s.sdfoutline(1, 2) end
+                })
+            end))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
     fn comparison_functions_generate_glsl() -> mlua::Result<()> {
         let lua = Lua::new();
         lua.globals().set("draw", create_module(&lua)?)?;
