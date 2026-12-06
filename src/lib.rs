@@ -61,6 +61,10 @@ const HELP: &[(&str, &str)] = &[
         "termgradient",
         "draw.termgradient(x, y, w, h, color1, color2, [mode], [symbol]) -> boolean",
     ),
+    (
+        "termphysics",
+        "draw.termphysics([scale], [color], [symbol]) -> boolean",
+    ),
     ("clear", "draw.clear([color])"),
     ("pixel", "draw.pixel(x, y, color)"),
     ("getpixel", "draw.getpixel(x, y) -> r, g, b, a | nil"),
@@ -611,6 +615,27 @@ fn terminal_color_spec(
     Ok(TerminalColorSpec::Solid(rgb_from_color(color_value(
         state, value,
     )?)))
+}
+
+fn point_in_convex_polygon(x: f64, y: f64, vertices: &[Vec2]) -> bool {
+    if vertices.len() < 3 {
+        return false;
+    }
+    let mut sign = 0.0f64;
+    for index in 0..vertices.len() {
+        let a = vertices[index];
+        let b = vertices[(index + 1) % vertices.len()];
+        let cross = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+        if cross.abs() <= 1e-9 {
+            continue;
+        }
+        if sign == 0.0 {
+            sign = cross.signum();
+        } else if sign != cross.signum() {
+            return false;
+        }
+    }
+    true
 }
 
 fn restore_canvas(draw: &mut Draw) {
@@ -4256,6 +4281,115 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
     {
         let state = state.clone();
         table.set(
+            "termphysics",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                let scale = match args.first().and_then(number_f64) {
+                    Some(value) => finite_number(value, "termphysics: scale must be finite")?
+                        .abs()
+                        .clamp(0.1, 1000.0),
+                    None => 8.0,
+                };
+                let symbol = args
+                    .get(2)
+                    .and_then(|value| value.as_string())
+                    .and_then(|text| text.to_str().ok())
+                    .and_then(|text| text.chars().find(|ch| !ch.is_control()))
+                    .unwrap_or('█');
+                let default_color = {
+                    let draw = state.borrow();
+                    match args.get(1) {
+                        Some(value) if !value.is_nil() => {
+                            Some(rgb_from_color(color_value(&draw, value.clone())?))
+                        }
+                        _ => None,
+                    }
+                };
+                let (bodies, palette, camera) = {
+                    let draw = state.borrow();
+                    (
+                        draw.physics.bodies.clone(),
+                        draw.palette.clone(),
+                        draw.camera,
+                    )
+                };
+                let mut draw = state.borrow_mut();
+                let Some(terminal) = draw.terminal.as_mut() else {
+                    return Ok(false);
+                };
+                let terminal_width = terminal.width() as i64;
+                let terminal_height = terminal.height() as i64;
+                let mut drawn = false;
+                for body in bodies.iter().filter(|body| body.used) {
+                    let color = if body.has_color {
+                        palette
+                            .get(&body.color)
+                            .copied()
+                            .map(rgb_from_color)
+                            .unwrap_or(default_color.unwrap_or([255, 255, 255]))
+                    } else {
+                        default_color.unwrap_or([255, 255, 255])
+                    };
+                    let (min_x, min_y, max_x, max_y, vertices, count) =
+                        if body.shape == ShapeKind::Circle {
+                            (
+                                body.x - body.radius,
+                                body.y - body.radius,
+                                body.x + body.radius,
+                                body.y + body.radius,
+                                [Vec2::new(0.0, 0.0); 4],
+                                0,
+                            )
+                        } else {
+                            let (vertices, count) = physics::body_vertices(body);
+                            let mut min_x = vertices[0].x;
+                            let mut min_y = vertices[0].y;
+                            let mut max_x = vertices[0].x;
+                            let mut max_y = vertices[0].y;
+                            for point in vertices.iter().take(count).skip(1) {
+                                min_x = min_x.min(point.x);
+                                min_y = min_y.min(point.y);
+                                max_x = max_x.max(point.x);
+                                max_y = max_y.max(point.y);
+                            }
+                            (min_x, min_y, max_x, max_y, vertices, count)
+                        };
+                    let start_x = (((min_x - camera.0) / scale).floor() as i64).max(0);
+                    let start_y = (((min_y - camera.1) / scale).floor() as i64).max(0);
+                    let end_x = (((max_x - camera.0) / scale).ceil() as i64)
+                        .min(terminal_width.saturating_sub(1));
+                    let end_y = (((max_y - camera.1) / scale).ceil() as i64)
+                        .min(terminal_height.saturating_sub(1));
+                    if end_x < start_x || end_y < start_y {
+                        continue;
+                    }
+                    for cy in start_y..=end_y {
+                        for cx in start_x..=end_x {
+                            let wx = camera.0 + (cx as f64 + 0.5) * scale;
+                            let wy = camera.1 + (cy as f64 + 0.5) * scale;
+                            let inside = if body.shape == ShapeKind::Circle {
+                                (wx - body.x).powi(2) + (wy - body.y).powi(2) <= body.radius.powi(2)
+                            } else {
+                                point_in_convex_polygon(wx, wy, &vertices[..count])
+                            };
+                            if inside {
+                                let mut buffer = [0u8; 4];
+                                let text = symbol.encode_utf8(&mut buffer);
+                                if terminal.set(cx, cy, text, color) {
+                                    drawn = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(drawn)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
             "play",
             lua.create_function(move |lua, args: Variadic<Value>| {
                 let args: Vec<Value> = args.into_iter().collect();
@@ -7087,7 +7221,7 @@ mod tests {
     fn legacy_api_surface_is_complete() -> mlua::Result<()> {
         let lua = Lua::new();
         let draw = create_module(&lua)?;
-        assert_eq!(super::HELP.len(), 116);
+        assert_eq!(super::HELP.len(), 117);
         for (name, _) in super::HELP {
             assert!(!draw.get::<Value>(*name)?.is_nil(), "missing draw.{}", name);
         }
@@ -7236,6 +7370,11 @@ mod tests {
             assert(draw.read(0, 0) == "a" and draw.read(0, 1) == "b")
             assert(not draw.write(99, 99, "x"))
             assert(draw.read(-1, 0) == nil)
+            draw.physicsworld(0, 0)
+            draw.physicsbody({ circle = { radius = 2 }, x = 2, y = 2, color = "red" })
+            assert(draw.termphysics(1, "blue", "#"))
+            local mark, pr, pg, pb = draw.read(2, 2)
+            assert(mark == "#" and pr == 255 and pg == 0 and pb == 0)
             assert(draw.termclear("blue"))
             local blank, r5, g5, b5 = draw.read(0, 0)
             assert(blank == " " and r5 == 0 and g5 == 0 and b5 == 255)
@@ -7243,6 +7382,7 @@ mod tests {
             assert(draw.read(0, 0) == nil)
             assert(not draw.write(0, 0, "x"))
             assert(not draw.termclear())
+            assert(not draw.termphysics())
             "##,
         )
         .exec()?;

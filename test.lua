@@ -2,7 +2,7 @@ local W, H = 640, 360
 local d = require("draw")
 
 d.open(W, H, 60)
-d.title("draw terminal test")
+d.title("draw terminal + physics test")
 
 local bg = d.palette("bg", 8, 10, 18)
 local fg = d.palette("fg", 230, 240, 255)
@@ -10,18 +10,64 @@ local dim = d.palette("dim", 110, 130, 160)
 local hot = d.palette("hot", 255, 90, 120)
 local cool = d.palette("cool", 80, 180, 255)
 local gold = d.palette("gold", 255, 210, 90)
+local accent = d.palette("accent", 170, 255, 150)
 
 local terminal_on = false
 local clock = 0
 
+local function start_term_physics()
+    d.physicsclear()
+    d.physicsworld(0, 180)
+    d.camera(0, -40)
+    d.physicsbody({
+        box = { width = 240, height = 4 },
+        x = 128,
+        y = 36,
+        type = "static",
+        color = "dim",
+    })
+    d.physicsbody({
+        circle = { radius = 8 },
+        x = 48,
+        y = 4,
+        color = "hot",
+        restitution = 0.82,
+        friction = 0.25,
+    })
+    d.physicsbody({
+        box = { width = 24, height = 16 },
+        x = 112,
+        y = -2,
+        color = "cool",
+        restitution = 0.4,
+        friction = 0.5,
+    })
+    d.physicsbody({
+        circle = { radius = 6 },
+        x = 176,
+        y = -8,
+        color = "gold",
+        restitution = 0.9,
+        friction = 0.2,
+    })
+    d.physicsbody({
+        circle = { radius = 5 },
+        x = 216,
+        y = -16,
+        color = "accent",
+        restitution = 0.86,
+        friction = 0.3,
+    })
+end
+
 local function draw_terminal()
     d.termclear()
-    d.write(1, 0, " D R A W   T E R M I N A L ", {
+    d.write(1, 0, " D R A W   T E R M I N A L   +   P H Y S I C S ", {
         from = "hot",
         to = "cool",
         mode = "horizontal",
     })
-    d.write(1, 2, "palette colors feed both text and gradients", "fg")
+    d.write(1, 2, "T toggle   R reset physics   ESC quit", "gold")
     d.termgradient(2, 4, 8, 3, "hot", "gold", "vertical")
     d.termgradient(12, 4, 8, 3, "cool", "gold", "diagonal")
     d.termgradient(22, 4, 8, 3, "hot", "cool", "radial", "#")
@@ -29,19 +75,12 @@ local function draw_terminal()
     d.termgradient(42, 4, 8, 3, "cool", "fg", "vertical", "▒")
 
     local pulse = math.floor((0.5 + 0.5 * math.sin(clock * 2.4)) * 58) + 1
-    d.termgradient(2, 9, pulse, 1, "hot", "gold", "horizontal", "█")
-    d.termgradient(2, 10, 60, 1, "dim", "cool", "horizontal", "─")
+    d.termgradient(2, 8, pulse, 1, "hot", "gold", "horizontal", "█")
+    local ch, r, g, b = d.read(2, 8)
+    d.write(1, 9, string.format("read(2,8) = %q  rgb(%d,%d,%d)", ch, r, g, b), "dim")
 
-    local ch, r, g, b = d.read(2, 9)
-    d.write(1, 12, string.format("read(2,9) = %q  rgb(%d,%d,%d)", ch, r, g, b), "dim")
-    d.write(1, 14, "T  toggle terminal", "gold")
-    d.write(1, 15, "ESC  quit", "gold")
-    d.write(1, 17, "the terminal is drawn with ANSI 24-bit color", "dim")
-    d.write(1, 18, "gradient endpoints use palette names", {
-        from = "cool",
-        to = "hot",
-        mode = "horizontal",
-    })
+    d.physicsstep(math.min(d.delta(), 0.05))
+    d.termphysics(4, "fg", "█")
 end
 
 while true do
@@ -51,9 +90,16 @@ while true do
         terminal_on = not terminal_on
         if terminal_on then
             d.term(64, 20)
+            start_term_physics()
         else
             d.term()
+            d.physicsclear()
+            d.camera(0, 0)
         end
+    end
+
+    if terminal_on and d.keypress("r") then
+        start_term_physics()
     end
 
     if d.keypress("escape") then
@@ -65,11 +111,13 @@ while true do
     end
 
     d.clear(bg)
-    d.text(24, 24, "TERMINAL CANVAS TEST", 1, fg)
+    d.text(24, 24, "TERMINAL CANVAS + PHYSICS TEST", 1, fg)
     d.text(24, 48, terminal_on and "terminal: ON" or "terminal: OFF", 1, gold)
-    d.text(24, 72, "T toggles draw.term / draw.termclear / draw.write / draw.read", 1, dim)
+    d.text(24, 72, "T toggles draw.term / draw.write / draw.read", 1, dim)
     d.text(24, 88, "draw.termgradient uses palette names and ANSI colors", 1, dim)
-    d.text(24, 112, string.format("time %.1fs", clock), 1, cool)
+    d.text(24, 104, "draw.termphysics renders circles, boxes and gravity", 1, dim)
+    d.text(24, 120, "R resets terminal physics", 1, dim)
+    d.text(24, 144, string.format("time %.1fs", clock), 1, cool)
 
     if not d.present() then
         break

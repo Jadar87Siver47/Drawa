@@ -126,11 +126,11 @@ draw.postfx(nil)
 
 ## Команды Lua
 
-Модуль экспортирует 116 команд: `draw.help()` печатает список,
+Модуль экспортирует 117 команд: `draw.help()` печатает список,
 `draw.help("pixel")` возвращает сигнатуру конкретной команды.
 
 `draw.open`, `draw.present`, `draw.close`, `draw.term`, `draw.termclear`, `draw.write`,
-`draw.read`, `draw.termgradient`, `draw.clear`, `draw.pixel`, `draw.getpixel`,
+`draw.read`, `draw.termgradient`, `draw.termphysics`, `draw.clear`, `draw.pixel`, `draw.getpixel`,
 `draw.width`, `draw.height`, `draw.title`, `draw.delta`, `draw.alpha`, `draw.mouse`,
 `draw.mouseposition`, `draw.mousebutton`, `draw.lastkey`, `draw.key`, `draw.keypress`,
 `draw.mousepress`, `draw.wheel`, `draw.gamepadcount`, `draw.gamepadname`,
@@ -178,7 +178,14 @@ draw.write(2, 1, "terminal gradient", {
     mode = "horizontal",
 })
 draw.termgradient(2, 3, 20, 4, "red", "blue", "diagonal", "█")
+draw.physicsworld(0, 600)
+draw.physicsbody({ circle = { radius = 10 }, x = 120, y = 20, color = "red" })
 local text, r, g, b = draw.read(2, 1)
+draw.present()
+
+draw.physicsstep(draw.delta())
+draw.termclear()
+draw.termphysics(8)
 draw.present()
 draw.term()
 ```
@@ -191,6 +198,10 @@ draw.term()
 - `draw.termgradient(x, y, w, h, color1, color2, [mode], [symbol])` заполняет
   прямоугольник градиентом; режимы: `vertical`, `horizontal`, `diagonal`, `radial`,
   символ по умолчанию `█`.
+- `draw.termphysics([scale], [color], [symbol])` рисует тела физического мира в
+  терминальную сетку. `scale` — размер world-пикселя в ячейке (по умолчанию `8`),
+  `color` — цвет тел без собственного цвета, `symbol` — заполняющий символ (`█`).
+  Круги и выпуклые тела заливаются по проверке точки внутри фигуры.
 
 ## Физика
 
