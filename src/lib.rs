@@ -7044,6 +7044,11 @@ mod tests {
                     d = s.smin(d, s.sdfsegment(p, {20, 20}, {60, 60}), 4)
                     d = s.smin(d, s.sdfcapsule(p, {20, 100}, {60, 140}, 3), 4)
                     d = s.smin(d, s.sdfring(p, {200, 140}, 24, 6), 4)
+                    d = s.smin(d, s.sdfellipse(p, {260, 40}, {36, 18}), 6)
+                    d = s.smin(d, s.sdftriangle(p, {40, 180}, {70, 150}, {20, 140}), 5)
+                    d = s.smin(d, s.sdfhexagon(p, {250, 180}, 24), 5)
+                    d = s.smin(d, s.sdfstar(p, {300, 60}, 26, 12), 5)
+                    d = s.smin(d, s.sdfrhombus(p, {100, 40}, 20), 5)
                     d = s.smax(d, -s.sdfcircle(p, {150, 60}, 12), u.soft)
                     local fill = s.sdffill(d, u.soft)
                     local edge = s.sdfoutline(d, 3, u.soft)
@@ -7057,6 +7062,11 @@ mod tests {
             assert(src:find("float sd_segment", 1, true))
             assert(src:find("float sd_capsule", 1, true))
             assert(src:find("float sd_ring", 1, true))
+            assert(src:find("float sd_ellipse", 1, true))
+            assert(src:find("float sd_triangle", 1, true))
+            assert(src:find("float sd_hexagon", 1, true))
+            assert(src:find("float sd_star5", 1, true))
+            assert(src:find("float sd_rhombus", 1, true))
             assert(src:find("float sd_smin", 1, true))
             assert(src:find("float sd_smax", 1, true))
             assert(src:find("float sd_fill", 1, true))
@@ -7070,6 +7080,11 @@ mod tests {
             assert(not pcall(function()
                 draw.shader("bad_type", {
                     frag = function(s) return s.sdfbox(s.pixel, {0, 0}, 4) end
+                })
+            end))
+            assert(not pcall(function()
+                draw.shader("bad_ellipse", {
+                    frag = function(s) return s.sdfellipse(s.pixel, {0, 0}, 4) end
                 })
             end))
             assert(not pcall(function()

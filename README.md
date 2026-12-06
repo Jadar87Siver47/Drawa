@@ -103,6 +103,11 @@ SDF-функции возвращают знаковое расстояние: �
 - `s.sdfsegment(p, a, b)`;
 - `s.sdfcapsule(p, a, b, radius)`;
 - `s.sdfring(p, center, radius, thickness)`;
+- `s.sdfellipse(p, center, radii)`;
+- `s.sdftriangle(p, a, b, c)`;
+- `s.sdfhexagon(p, center, radius)`;
+- `s.sdfstar(p, center, radius, inner_radius)`;
+- `s.sdfrhombus(p, center, radius)`;
 - `s.smin(a, b, k)` / `s.smax(a, b, k)` — плавное объединение/пересечение;
 - `s.sdffill(d, softness)` — маска заливки;
 - `s.sdfoutline(d, width, softness)` — контур шириной `width`.
@@ -115,6 +120,7 @@ draw.shader("sdf", {
         local d = s.sdfcircle(p, { 160, 120 }, 48)
         d = s.smin(d, s.sdfbox(p, { 240, 120 }, { 56, 32 }), 18)
         d = s.smin(d, s.sdfring(p, { 320, 120 }, 44, 6), 10)
+        d = s.smin(d, s.sdfstar(p, { 420, 120 }, 38, 17), 12)
         local fill = s.sdffill(d, u.softness)
         local edge = s.sdfoutline(d, 3, u.softness)
         local tint = s.mix(s.vec3(0.2, 0.6, 1.0), s.vec3(1.0, 0.35, 0.5), s.uv.x)

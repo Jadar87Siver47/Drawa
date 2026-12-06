@@ -32,6 +32,16 @@ d.shader("sdf", {
         local d = s.sdfcircle(p, c1, 62)
         d = s.smin(d, s.sdfbox(p, c2, { 72, 38 }), 24)
         d = s.smin(d, s.sdfring(p, { W * 0.5, H * 0.5 }, 100, 8), 12)
+        d = s.smin(d, s.sdfellipse(p, c2, { 90, 28 }), 14)
+        d = s.smin(d, s.sdftriangle(
+            p,
+            { W * 0.2, H * 0.75 },
+            { W * 0.32, H * 0.55 },
+            { W * 0.12, H * 0.55 }
+        ), 10)
+        d = s.smin(d, s.sdfhexagon(p, { W * 0.8, H * 0.72 }, 42), 10)
+        d = s.smin(d, s.sdfstar(p, { W * 0.5, H * 0.25 }, 46, 21), 10)
+        d = s.smin(d, s.sdfrhombus(p, { W * 0.72, H * 0.28 }, 34), 8)
         d = s.smax(d, -s.sdfcircle(p, { W * 0.5, H * 0.5 }, 48), 18)
         local fill = s.sdffill(d, u.softness)
         local edge = s.sdfoutline(d, 3, u.edge)

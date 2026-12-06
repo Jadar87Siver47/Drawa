@@ -34,6 +34,58 @@ float sd_ring(vec2 p, vec2 c, float r, float thickness) {
     return abs(length(p - c) - r) - max(thickness, 0.0) * 0.5;
 }
 
+float sd_ellipse(vec2 p, vec2 c, vec2 radii) {
+    vec2 r = max(abs(radii), vec2(0.0001));
+    vec2 q = abs(p - c);
+    float k0 = length(q / r);
+    return (k0 - 1.0) * min(r.x, r.y);
+}
+
+float sd_triangle(vec2 p, vec2 a, vec2 b, vec2 c) {
+    vec2 e0 = b - a;
+    vec2 e1 = c - b;
+    vec2 e2 = a - c;
+    vec2 v0 = p - a;
+    vec2 v1 = p - b;
+    vec2 v2 = p - c;
+    vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 0.0001), 0.0, 1.0);
+    vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 0.0001), 0.0, 1.0);
+    vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 0.0001), 0.0, 1.0);
+    float s = sign(e0.x * e2.y - e0.y * e2.x);
+    vec2 d = min(min(vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
+                     vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
+                 vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));
+    return -sqrt(max(d.x, 0.0)) * sign(d.y);
+}
+
+float sd_hexagon(vec2 p, vec2 c, float r) {
+    vec2 q = abs(p - c);
+    const vec3 k = vec3(-0.866025404, 0.5, 0.577350269);
+    q -= 2.0 * min(dot(k.xy, q), 0.0) * k.xy;
+    q -= vec2(clamp(q.x, -k.z * r, k.z * r), r);
+    return length(q) * sign(q.y);
+}
+
+float sd_star5(vec2 p, vec2 c, float r, float inner) {
+    vec2 q = p - c;
+    const vec2 k1 = vec2(0.809016994, -0.587785252);
+    const vec2 k2 = vec2(-k1.x, k1.y);
+    q.x = abs(q.x);
+    q -= 2.0 * max(dot(k1, q), 0.0) * k1;
+    q -= 2.0 * max(dot(k2, q), 0.0) * k2;
+    q.x = abs(q.x);
+    q.y -= r;
+    float rf = clamp(inner / max(r, 0.0001), 0.0, 1.0);
+    vec2 ba = rf * vec2(-k1.y, k1.x) - vec2(0.0, 1.0);
+    float h = clamp(dot(q, ba) / max(dot(ba, ba), 0.0001), 0.0, r);
+    return length(q - ba * h) * sign(q.y * ba.x - q.x * ba.y);
+}
+
+float sd_rhombus(vec2 p, vec2 c, float r) {
+    vec2 q = abs(p - c);
+    return (q.x + q.y - max(r, 0.0)) * 0.707106781;
+}
+
 float sd_smin(float a, float b, float k) {
     float smoothness = max(k, 0.0);
     float h = max(smoothness - abs(a - b), 0.0) / max(smoothness, 1e-6);
