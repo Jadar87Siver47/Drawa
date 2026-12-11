@@ -485,6 +485,22 @@ impl Runtime {
 
     pub fn set_vsync(&mut self, _enabled: bool) {}
 
+    pub fn resize(&mut self, _width: u32, _height: u32) -> Result<(), String> {
+        Err("draw.resize is not supported by the framebuffer runtime".into())
+    }
+
+    pub fn set_fullscreen(&self, _enabled: bool) {}
+
+    pub fn set_resizable(&self, _enabled: bool) {}
+
+    pub fn set_cursor(&self, name: &str) -> Result<(), String> {
+        crate::runtime::cursor_name(name)
+            .map(|_| ())
+            .ok_or_else(|| format!("unknown cursor '{name}'"))
+    }
+
+    pub fn set_ime_allowed(&self, _enabled: bool) {}
+
     pub fn close(&mut self) {
         self.closed = true;
     }

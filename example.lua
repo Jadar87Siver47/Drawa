@@ -304,6 +304,7 @@ local function keyboard_axis(neg_a, neg_b, pos_a, pos_b)
 end
 
 local elapsed = 0
+local typed_text = ""
 
 while true do
     local dt = d.delta()
@@ -349,6 +350,16 @@ while true do
     if d.keypress("p") then
         post_mode = (post_mode + 1) % #post_sets
         apply_post()
+    end
+    if d.keypress("f11") then
+        d.fullscreen(not d.fullscreen())
+    end
+    local typed = d.textInput()
+    if typed ~= "" then
+        typed_text = (typed_text .. typed):sub(-48)
+    end
+    if d.keypress("backspace") then
+        typed_text = typed_text:sub(1, -2)
     end
 
     local contacts = d.physics.step(sdt)
@@ -404,6 +415,7 @@ while true do
         song_bars, spring_id, contacts), 1, dim)
 
     d.text(26, H - 34, "keyboard: WASD move  SPACE orb  J jump/pulse  C crate  P postfx  R reset  F1 slow  M mute", 1, dim)
+    d.text(26, H - 18, string.format("F11 fullscreen  buffer %dx%d  text: %s", d.width(), d.height(), typed_text), 1, dim)
 
     local left_cx, left_cy = W - 205, H - 82
     local right_cx, right_cy = W - 105, H - 82

@@ -22,7 +22,8 @@
 
 - Оконный рендеринг на `wgpu`: пиксели, линии, фигуры, текст, спрайты и canvas.
 - Палитра цветов, анимации, tilemap, камера, частицы и tween-анимации.
-- Ввод с клавиатуры, мыши и геймпада.
+- Ввод с клавиатуры, мыши и геймпада, Unicode-текст и IME.
+- Управление окном: изменение размера, fullscreen, resizable и курсоры.
 - Воспроизведение звуковых файлов, музыки и процедурных мелодий.
 - Физический мир с телами, контактами, фильтрами столкновений, соединениями и raycast. Физика реализована внутри Drawa, внешняя физическая библиотека не используется.
 - Терминальный буфер с цветом 24-bit ANSI, градиентами и визуализацией физики.
@@ -122,7 +123,45 @@ end
 
 `draw.key(name)` проверяет, удерживается ли клавиша, а `draw.keypress(name)` — новое нажатие.
 Для прочих устройств есть `draw.mouse`, `draw.mouseposition`, `draw.mousepress`, `draw.wheel`
-и семейство `draw.gamepad*`.
+и семейство `draw.gamepad*`. Координаты и дельты мыши возвращаются в пикселях framebuffer,
+поэтому они совпадают с системой координат `draw.width()`/`draw.height()` и на HiDPI.
+
+### Окно
+
+```lua
+draw.resize(1280, 720)          -- меняет framebuffer и размер окна
+draw.resizable(false)           -- запретить ручное изменение размера
+draw.fullscreen(true)           -- borderless fullscreen
+draw.cursor("crosshair")        -- default, pointer, text, move, wait, none, ...
+```
+
+- `draw.resize(width, height) -> boolean` пересоздаёт framebuffer и обновляет
+  `draw.width()`/`draw.height()`;
+- `draw.fullscreen([enabled]) -> boolean` включает или выключает borderless fullscreen;
+- `draw.resizable([enabled]) -> boolean` управляет изменением размера окна вручную;
+- `draw.cursor([name]) -> string` задаёт курсор: `default`, `crosshair`, `pointer`, `text`,
+  `move`, `wait`, `progress`, `notAllowed`, `grab`, `grabbing`, `none`;
+- настройки окна, заданные до `draw.open`, применяются при создании окна.
+
+### Ввод текста
+
+`draw.textInput()` возвращает весь Unicode-текст, введённый с прошлого вызова, и очищает буфер.
+IME-подтверждения попадают в тот же буфер; управляющие символы отфильтровываются. IME включён
+по умолчанию, переключить можно через `draw.ime([enabled])`.
+
+```lua
+local typed = ""
+local chunk = draw.textInput()
+if chunk ~= "" then
+    typed = typed .. chunk
+end
+if draw.keypress("backspace") then
+    typed = typed:sub(1, -2)
+end
+if draw.keypress("f11") then
+    draw.fullscreen(not draw.fullscreen())
+end
+```
 
 ## Примитивы и объекты
 
@@ -207,8 +246,8 @@ local shader = draw.shader.new("crt", {
     end,
 })
 
-shader:param("scan", 0.3)
-shader:params({ barrel = 0.05 })
+shader:setParam("scan", 0.3)
+shader:setParams({ barrel = 0.05 })
 shader:use()
 ```
 
@@ -258,8 +297,8 @@ draw.shader.new("sdf", {
 
 - `uniforms = { name = number | {x, y} | {x, y, z} | {x, y, z, w} }` задаёт `float` или вектор
   от `vec2` до `vec4`. Каждый uniform занимает один `vec4` слот в GLSL.
-- `shader:param(name, x[, y[, z[, w]]])` обновляет первые 1–4 компонента; неуказанные
-  компоненты сохраняют значение. `shader:params(table)` задаёт несколько uniform.
+- `shader:setParam(uniform, x[, y[, z[, w]]])` обновляет первые 1–4 компонента; неуказанные
+  компоненты сохраняют значение. `shader:setParams(table)` задаёт несколько uniform.
 - Swizzle-компоненты: `.x/.y/.z/.w`, `.r/.g/.b/.a`, `.s/.t/.p/.q` и комбинации длиной до 4 символов.
 - `textures = { original = "source" }` объявляет именованную текстуру. Сейчас поддерживаемый
   источник — `"source"`, исходный кадр до post-processing.
@@ -398,8 +437,9 @@ draw.close()
 
 `draw.audio` группирует микшер, музыку и каналы:
 
-- `draw.audio.playSample(name, [volume], [speed], [wave])`;
-- `draw.audio.playMusic(name, [volume], [speed], [wave])`;
+- `draw.audio.playSample(name, [volume], [loops], [x], [y], [pan])` — `loops = 0` означает
+  бесконечный повтор;
+- `draw.audio.playMusic(name, [loops], [volume])`;
 - `draw.audio.stopMusic()`, `draw.audio.musicPause([paused])`,
   `draw.audio.musicPlaying()`, `draw.audio.musicVolume([volume])`;
 - `draw.audio.masterVolume([volume])`;
@@ -409,7 +449,7 @@ draw.close()
 - `draw.audio.mixerRemove(name)`, `draw.audio.mixerCount()`.
 
 Импорт с `notes`/`melody`/`midi`/`audio` возвращает userdata `Sound`. Методы:
-`sound:play([volume], [speed], [wave])`, `sound:stop()`, `sound:volume([value])`,
+`sound:play([volume], [loops], [x], [y], [pan])`, `sound:stop()`, `sound:volume([value])`,
 `sound:name()`, `sound:kind()`, `sound:remove()`. Для музыки `loops = 0` означает бесконечный
 повтор, положительное число — число повторов, по умолчанию `1`.
 
@@ -417,8 +457,10 @@ draw.close()
 
 Модуль экспортирует команды для окна и рисования, ввода, спрайтов и canvas, анимации,
 шейдеров, звука, шрифтов, tilemap, частиц, tween, терминала и физики. Необязательно запоминать
-все имена: запустите `draw.help()` для списка или `draw.help("pixel")` для сигнатуры одной
-команды. Неизвестная команда справки возвращает `nil`.
+все имена. `draw.help()` печатает сгруппированный список с сигнатурами и возвращает `nil`;
+`draw.help("pixel")` возвращает сигнатуру одной команды; `draw.help("physics")`, `"shader"`,
+`"term"`, `"audio"`, `"fill"`, `"line"` и `"new"` возвращают подробную справку по модулю.
+Неизвестное имя возвращает `nil`.
 
 Группы для ориентира:
 

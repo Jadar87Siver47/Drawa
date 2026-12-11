@@ -19,11 +19,11 @@ use wgpu::{
     VertexAttribute, VertexBufferLayout, VertexState, VertexStepMode,
 };
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Event, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoop, EventLoopWindowTarget};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
-use winit::window::{Window, WindowBuilder};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowBuilder};
 
 use crate::shader::codegen::MAX_TEXTURES;
 
@@ -128,6 +128,157 @@ pub struct MouseState {
     pub wheel_x: f64,
     pub wheel_y: f64,
     pub last_key: Option<String>,
+    pub text: String,
+}
+
+fn append_text(target: &mut String, text: &str) {
+    target.extend(text.chars().filter(|character| !character.is_control()));
+}
+
+fn frame_scale(
+    window_width: u32,
+    window_height: u32,
+    frame_width: u32,
+    frame_height: u32,
+) -> (f64, f64) {
+    let scale_x = if window_width == 0 {
+        1.0
+    } else {
+        frame_width as f64 / window_width as f64
+    };
+    let scale_y = if window_height == 0 {
+        1.0
+    } else {
+        frame_height as f64 / window_height as f64
+    };
+    (scale_x, scale_y)
+}
+
+fn create_render_texture(
+    device: &Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    usage: TextureUsages,
+) -> Texture {
+    device.create_texture(&TextureDescriptor {
+        label: Some(label),
+        size: Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage,
+        view_formats: &[],
+    })
+}
+
+fn create_blit_bind_group(
+    device: &Device,
+    layout: &BindGroupLayout,
+    view: &TextureView,
+    sampler: &Sampler,
+) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("blit bind group"),
+        layout,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureView(view),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn create_batch_pipeline(
+    device: &Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &ShaderModule,
+    format: TextureFormat,
+) -> RenderPipeline {
+    device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("batch"),
+        layout: Some(layout),
+        vertex: VertexState {
+            module: shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[Some(VertexBufferLayout {
+                array_stride: std::mem::size_of::<RectInstance>() as u64,
+                step_mode: VertexStepMode::Instance,
+                attributes: &[
+                    VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 16,
+                        shader_location: 1,
+                    },
+                ],
+            })],
+        },
+        fragment: Some(FragmentState {
+            module: shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        primitive: PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+pub fn cursor_name(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "default" | "arrow" => Some("default"),
+        "crosshair" => Some("crosshair"),
+        "pointer" | "hand" => Some("pointer"),
+        "text" => Some("text"),
+        "move" => Some("move"),
+        "wait" => Some("wait"),
+        "progress" => Some("progress"),
+        "notallowed" | "not-allowed" => Some("notAllowed"),
+        "grab" => Some("grab"),
+        "grabbing" => Some("grabbing"),
+        "none" => Some("none"),
+        _ => None,
+    }
+}
+
+fn cursor_icon(name: &str) -> Option<(CursorIcon, bool)> {
+    Some(match name {
+        "default" => (CursorIcon::Default, true),
+        "crosshair" => (CursorIcon::Crosshair, true),
+        "pointer" => (CursorIcon::Pointer, true),
+        "text" => (CursorIcon::Text, true),
+        "move" => (CursorIcon::Move, true),
+        "wait" => (CursorIcon::Wait, true),
+        "progress" => (CursorIcon::Progress, true),
+        "notAllowed" => (CursorIcon::NotAllowed, true),
+        "grab" => (CursorIcon::Grab, true),
+        "grabbing" => (CursorIcon::Grabbing, true),
+        "none" => (CursorIcon::Default, false),
+        _ => return None,
+    })
 }
 
 pub struct Runtime {
@@ -151,6 +302,7 @@ pub struct Runtime {
     linear: Sampler,
     vertex: ShaderModule,
     blit_pipeline: RenderPipeline,
+    blit_layout: BindGroupLayout,
     blit_bind_group: BindGroup,
     blit_post_bind_groups: [BindGroup; 2],
     batch_buffer: Buffer,
@@ -498,6 +650,7 @@ impl Runtime {
             linear,
             vertex,
             blit_pipeline,
+            blit_layout,
             blit_bind_group,
             blit_post_bind_groups,
             batch_buffer,
@@ -532,6 +685,107 @@ impl Runtime {
         }
     }
 
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let _ = self
+            .window
+            .request_inner_size(PhysicalSize::new(width, height));
+        if width == self.frame_width && height == self.frame_height {
+            return Ok(());
+        }
+        self.frame_width = width;
+        self.frame_height = height;
+        let frame = create_render_texture(
+            &self.device,
+            "draw frame",
+            width,
+            height,
+            TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_DST
+                | TextureUsages::RENDER_ATTACHMENT,
+        );
+        self.frame_view = frame.create_view(&TextureViewDescriptor::default());
+        self.frame = frame;
+        self.post_a = create_render_texture(
+            &self.device,
+            "post a",
+            width,
+            height,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
+        );
+        self.post_a_view = self.post_a.create_view(&TextureViewDescriptor::default());
+        self.post_b = create_render_texture(
+            &self.device,
+            "post b",
+            width,
+            height,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
+        );
+        self.post_b_view = self.post_b.create_view(&TextureViewDescriptor::default());
+        self.blit_bind_group = create_blit_bind_group(
+            &self.device,
+            &self.blit_layout,
+            &self.frame_view,
+            &self.nearest,
+        );
+        self.blit_post_bind_groups = [&self.post_a_view, &self.post_b_view].map(|view| {
+            create_blit_bind_group(&self.device, &self.blit_layout, view, &self.nearest)
+        });
+        let batch_shader = self.device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("batch shader"),
+            source: ShaderSource::Wgsl(batch_shader(width, height).into()),
+        });
+        let batch_layout = self
+            .device
+            .create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some("batch pipeline layout"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            });
+        self.batch_pipeline = create_batch_pipeline(
+            &self.device,
+            &batch_layout,
+            &batch_shader,
+            self.config.format,
+        );
+        self.batch_frame_pipeline = create_batch_pipeline(
+            &self.device,
+            &batch_layout,
+            &batch_shader,
+            TextureFormat::Rgba8Unorm,
+        );
+        self.post_pipelines.clear();
+        Ok(())
+    }
+
+    pub fn set_fullscreen(&self, enabled: bool) {
+        let fullscreen = if enabled {
+            let monitor = self.window.current_monitor();
+            Some(Fullscreen::Borderless(monitor))
+        } else {
+            None
+        };
+        self.window.set_fullscreen(fullscreen);
+    }
+
+    pub fn set_resizable(&self, enabled: bool) {
+        self.window.set_resizable(enabled);
+    }
+
+    pub fn set_cursor(&self, name: &str) -> Result<(), String> {
+        let canonical = cursor_name(name).ok_or_else(|| format!("unknown cursor '{name}'"))?;
+        let (icon, visible) =
+            cursor_icon(canonical).ok_or_else(|| format!("unknown cursor '{name}'"))?;
+        self.window.set_cursor_visible(visible);
+        self.window.set_cursor_icon(icon);
+        Ok(())
+    }
+
+    pub fn set_ime_allowed(&self, enabled: bool) {
+        self.window.set_ime_allowed(enabled);
+    }
+
     pub fn close(&mut self) {
         self.closed = true;
     }
@@ -544,7 +798,19 @@ impl Runtime {
     ) -> bool {
         let window = self.window.clone();
         let window_id = window.id();
-        let scale_factor = window.scale_factor();
+        let window_size = window.inner_size();
+        let frame_width = self.frame_width;
+        let frame_height = self.frame_height;
+        let (mouse_scale_x, mouse_scale_y) = frame_scale(
+            window_size.width,
+            window_size.height,
+            frame_width,
+            frame_height,
+        );
+        mouse.dx = 0.0;
+        mouse.dy = 0.0;
+        mouse.wheel_x = 0.0;
+        mouse.wheel_y = 0.0;
         self.event_loop.set_control_flow(ControlFlow::Poll);
         let status = self.event_loop.pump_events(
             Some(Duration::ZERO),
@@ -569,6 +835,14 @@ impl Runtime {
                                 }
                             }
                         }
+                        if event.state == ElementState::Pressed
+                            && let Some(text) = event.text
+                        {
+                            append_text(&mut mouse.text, &text);
+                        }
+                    }
+                    WindowEvent::Ime(Ime::Commit(text)) => {
+                        append_text(&mut mouse.text, &text);
                     }
                     WindowEvent::Focused(false) => {
                         held.clear();
@@ -577,11 +851,12 @@ impl Runtime {
                         mouse.button = None;
                     }
                     WindowEvent::CursorMoved { position, .. } => {
-                        let position = position.to_logical::<f64>(scale_factor);
-                        mouse.dx += position.x - mouse.x;
-                        mouse.dy += position.y - mouse.y;
-                        mouse.x = position.x;
-                        mouse.y = position.y;
+                        let x = position.x * mouse_scale_x;
+                        let y = position.y * mouse_scale_y;
+                        mouse.dx += x - mouse.x;
+                        mouse.dy += y - mouse.y;
+                        mouse.x = x;
+                        mouse.y = y;
                     }
                     WindowEvent::MouseInput { button, state, .. } => {
                         if let Some(name) = mouse_button_name(button)
@@ -597,9 +872,8 @@ impl Runtime {
                             mouse.wheel_y += y as f64;
                         }
                         MouseScrollDelta::PixelDelta(position) => {
-                            let position = position.to_logical::<f64>(scale_factor);
-                            mouse.wheel_x += position.x;
-                            mouse.wheel_y += position.y;
+                            mouse.wheel_x += position.x * mouse_scale_x;
+                            mouse.wheel_y += position.y * mouse_scale_y;
                         }
                     },
                     _ => {}
@@ -607,10 +881,6 @@ impl Runtime {
                 _ => {}
             },
         );
-        mouse.dx = 0.0;
-        mouse.dy = 0.0;
-        mouse.wheel_x = 0.0;
-        mouse.wheel_y = 0.0;
         !self.closed && !matches!(status, PumpStatus::Exit(_))
     }
 
@@ -1127,4 +1397,29 @@ fn key_name(key: PhysicalKey) -> Option<&'static str> {
         KeyCode::F12 => "f12",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_text_skips_control_characters() {
+        let mut text = String::new();
+        append_text(&mut text, "a\r\nб\t");
+        assert_eq!(text, "aб");
+    }
+
+    #[test]
+    fn frame_scale_maps_window_to_frame_pixels() {
+        assert_eq!(frame_scale(100, 50, 200, 100), (2.0, 2.0));
+        assert_eq!(frame_scale(0, 0, 10, 10), (1.0, 1.0));
+    }
+
+    #[test]
+    fn cursor_names_are_normalized() {
+        assert_eq!(cursor_name("POINTER"), Some("pointer"));
+        assert_eq!(cursor_name("not-allowed"), Some("notAllowed"));
+        assert_eq!(cursor_name("bogus"), None);
+    }
 }

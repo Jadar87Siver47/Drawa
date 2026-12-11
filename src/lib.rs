@@ -59,9 +59,13 @@ const HELP: &[(&str, &str)] = &[
     ("vsync", "draw.vsync([enabled]) -> boolean"),
     ("present", "draw.present() -> boolean"),
     ("close", "draw.close()"),
+    ("resize", "draw.resize(width, height) -> boolean"),
+    ("fullscreen", "draw.fullscreen([enabled]) -> boolean"),
+    ("resizable", "draw.resizable([enabled]) -> boolean"),
+    ("cursor", "draw.cursor([name]) -> string"),
     (
         "term",
-        "draw.term.open(width, height), draw.term.clear([color]), draw.term.write(x, y, text, [color]), draw.term.read(x, y), draw.term.gradient(...), draw.term.physics(...), draw.term.close()",
+        "draw.term.* — терминальный буфер; подробнее draw.help(\"term\")",
     ),
     ("clear", "draw.clear([color])"),
     ("pixel", "draw.pixel(x, y, color)"),
@@ -82,6 +86,8 @@ const HELP: &[(&str, &str)] = &[
     ("keypress", "draw.keypress(name) -> boolean"),
     ("mousepress", "draw.mousepress(button) -> boolean"),
     ("wheel", "draw.wheel() -> dx, dy"),
+    ("textInput", "draw.textInput() -> string"),
+    ("ime", "draw.ime([enabled]) -> boolean"),
     ("gamepadcount", "draw.gamepadcount() -> number"),
     ("gamepadname", "draw.gamepadname([index]) -> string | nil"),
     (
@@ -99,15 +105,15 @@ const HELP: &[(&str, &str)] = &[
     ),
     (
         "line",
-        "draw.line(x1, y1, x2, y2, color, [width]) -> table; draw.line.segment/rect/circle/ellipse/triangle/polygon/roundRect/arc",
+        "draw.line(...) — отрезок, draw.line.* — линии; подробнее draw.help(\"line\")",
     ),
     (
         "fill",
-        "draw.fill.rect/circle/ellipse/triangle/polygon/roundRect/gradient(...) -> table",
+        "draw.fill.* — immediate-заливки; подробнее draw.help(\"fill\")",
     ),
     (
         "new",
-        "draw.new.fill.*, draw.new.line.*, draw.new.text, draw.new.sprite -> deferred table",
+        "draw.new.* — отложенные объекты; подробнее draw.help(\"new\")",
     ),
     ("circle", "draw.circle(x, y, radius, color) -> table"),
     (
@@ -172,7 +178,7 @@ const HELP: &[(&str, &str)] = &[
     ("canvasDraw", "draw.canvasDraw(id, x, y, ...)"),
     (
         "shader",
-        "draw.shader.new(name, spec) -> shader; draw.shader.get/source/param/params/remove/use/postFx/postFxCount/count",
+        "draw.shader.* — шейдеры и postFx; подробнее draw.help(\"shader\")",
     ),
     (
         "particle",
@@ -197,7 +203,7 @@ const HELP: &[(&str, &str)] = &[
     ("tweenCount", "draw.tweenCount() -> count"),
     (
         "audio",
-        "draw.audio.playSample/playMusic/stopMusic/musicPause/musicPlaying/musicVolume/masterVolume/channelVolume/channelPan/stopChannel/listener/mixerRemove/mixerCount",
+        "draw.audio.* — звук и микшер; подробнее draw.help(\"audio\")",
     ),
     (
         "play",
@@ -226,10 +232,274 @@ const HELP: &[(&str, &str)] = &[
     ),
     (
         "physics",
-        "draw.physics.world/clear/body/step/draw/position/velocity/setPosition/setVelocity/applyForce/applyImpulse/filter/remove/contacts/callback/joint/jointRemove/raycast/bodyCount/jointCount",
+        "draw.physics.* — физика; подробнее draw.help(\"physics\")",
     ),
     ("help", "draw.help([command])"),
 ];
+
+const HELP_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Окно и кадр",
+        &[
+            "open",
+            "mode",
+            "vsync",
+            "present",
+            "close",
+            "resize",
+            "fullscreen",
+            "resizable",
+            "cursor",
+            "clear",
+            "pixel",
+            "getpixel",
+            "width",
+            "height",
+            "title",
+            "delta",
+            "alpha",
+        ],
+    ),
+    (
+        "Ввод",
+        &[
+            "key",
+            "keypress",
+            "lastkey",
+            "mouse",
+            "mouseposition",
+            "mousebutton",
+            "mousepress",
+            "wheel",
+            "textInput",
+            "ime",
+            "gamepadcount",
+            "gamepadname",
+            "gamepadbutton",
+            "gamepadpress",
+            "gamepadstick",
+            "gamepadrumble",
+        ],
+    ),
+    (
+        "Примитивы и объекты",
+        &[
+            "fill",
+            "line",
+            "new",
+            "circle",
+            "ellipse",
+            "rect",
+            "roundRect",
+            "triangle",
+            "polygon",
+            "gradient",
+            "arc",
+            "text",
+            "sprite",
+            "massive",
+            "draw",
+        ],
+    ),
+    (
+        "Ресурсы и файлы",
+        &[
+            "palette",
+            "import",
+            "frames",
+            "animation",
+            "saveImage",
+            "readFile",
+            "writeFile",
+            "exists",
+            "listDir",
+        ],
+    ),
+    (
+        "Canvas",
+        &[
+            "canvas",
+            "setCanvas",
+            "canvasClear",
+            "canvasSize",
+            "canvasRemove",
+            "canvasCount",
+            "canvasDraw",
+        ],
+    ),
+    (
+        "Эффекты и анимации",
+        &[
+            "shader",
+            "particle",
+            "emit",
+            "particleUpdate",
+            "particleDraw",
+            "particleClear",
+            "particleCount",
+            "tween",
+            "tweenValue",
+            "tweenUpdate",
+            "tweenRemove",
+            "tweenClear",
+            "tweenCount",
+        ],
+    ),
+    ("Терминал", &["term"]),
+    ("Звук", &["audio", "play", "stop"]),
+    (
+        "Сцена",
+        &[
+            "drawTileMap",
+            "camera",
+            "screenToWorld",
+            "tilemapRemove",
+            "tilemapCount",
+            "collision",
+            "contactangle",
+        ],
+    ),
+    ("Физика", &["physics"]),
+    ("Шрифты", &["ttfText", "ttfSize", "ttfRemove", "ttfCount"]),
+    ("Справка", &["help"]),
+];
+
+const MODULE_HELP: &[(&str, &str)] = &[
+    (
+        "fill",
+        r#"draw.fill.rect(x, y, width, height, color, [angle])
+draw.fill.circle(x, y, radius, color)
+draw.fill.ellipse(x, y, radiusX, radiusY, color)
+draw.fill.triangle(x1, y1, x2, y2, x3, y3, color)
+draw.fill.polygon(points, color)
+draw.fill.roundRect(x, y, width, height, radius, color, [angle])
+draw.fill.gradient(x, y, width, height, color1, color2, [mode])"#,
+    ),
+    (
+        "line",
+        r#"draw.line(x1, y1, x2, y2, color, [width])
+draw.line.segment(x1, y1, x2, y2, color, [width])
+draw.line.rect(x, y, width, height, color, [lineWidth], [angle])
+draw.line.circle(x, y, radius, color, [lineWidth])
+draw.line.ellipse(x, y, radiusX, radiusY, color, [lineWidth])
+draw.line.triangle(x1, y1, x2, y2, x3, y3, color, [lineWidth])
+draw.line.polygon(points, color, [lineWidth])
+draw.line.roundRect(x, y, width, height, radius, color, [lineWidth], [angle])
+draw.line.arc(x, y, radius, startAngle, endAngle, color, [lineWidth])"#,
+    ),
+    (
+        "new",
+        r#"draw.new.fill.*(...)  — как draw.fill.*, но без немедленного рисования
+draw.new.line.*(...)   — как draw.line.*, но без немедленного рисования
+draw.new.segment(...)
+draw.new.text({ x=, y=, text=, [font] или [size]=, [color]= })
+draw.new.sprite({ sprite=, x=, y=, [scale]=, [angle]=, [flip]=, [tint]=, [pivot]= })"#,
+    ),
+    (
+        "term",
+        r#"draw.term.open(width, height)
+draw.term.close()
+draw.term.clear([color])
+draw.term.write(x, y, text, [color])
+draw.term.read(x, y) -> char, r, g, b | nil
+draw.term.gradient(x, y, w, h, color1, color2, [mode], [symbol])
+draw.term.physics([scale], [color], [symbol])"#,
+    ),
+    (
+        "shader",
+        r#"Модуль:
+  draw.shader.new(name, spec) -> shader
+  draw.shader.get(name) -> shader | nil
+  draw.shader.source(name)
+  draw.shader.param(name, uniform, x[, y[, z[, w]]])
+  draw.shader.params(name, table)
+  draw.shader.remove(name)
+  draw.shader.use([name])
+  draw.shader.postFx([name | list | nil])
+  draw.shader.postFxCount()
+  draw.shader.count()
+
+Userdata:
+  shader:name()
+  shader:source()
+  shader:setParam(uniform, x[, y[, z[, w]]])
+  shader:setParams(table)
+  shader:use()
+  shader:remove()"#,
+    ),
+    (
+        "audio",
+        r#"draw.audio.playSample(name, [volume], [loops], [x], [y], [pan])
+draw.audio.playMusic(name, [loops], [volume])
+draw.audio.stopMusic()
+draw.audio.musicPause([paused])
+draw.audio.musicPlaying()
+draw.audio.musicVolume([volume])
+draw.audio.masterVolume([volume])
+draw.audio.channelVolume(channel[, volume])
+draw.audio.channelPan(channel[, pan])
+draw.audio.stopChannel(channel)
+draw.audio.listener([x, y, spread])
+draw.audio.mixerRemove(name)
+draw.audio.mixerCount()
+
+Sound userdata:
+  sound:name(); sound:kind()
+  sound:play([volume], [loops], [x], [y], [pan])
+  sound:stop(); sound:volume([value]); sound:remove()"#,
+    ),
+    (
+        "physics",
+        r#"Мир:
+  draw.physics.world([gx, gy]) -> gx, gy
+  draw.physics.clear() -> boolean
+  draw.physics.step([dt]) -> contacts
+  draw.physics.draw([color])
+
+Тела (Body или числовой id):
+  draw.physics.body(shape) -> Body
+  draw.physics.position(body) -> x, y, angle
+  draw.physics.velocity(body) -> vx, vy, omega
+  draw.physics.setPosition(body, x, y[, angle])
+  draw.physics.setVelocity(body, vx, vy[, omega])
+  draw.physics.applyForce(body, fx, fy)
+  draw.physics.applyImpulse(body, ix, iy)
+  draw.physics.filter(body[, category[, mask]]) -> category, mask
+  draw.physics.remove(body) -> boolean
+
+Контакты и соединения:
+  draw.physics.contacts() -> table
+  draw.physics.callback([fn]) -> boolean
+  draw.physics.joint(kind, a, b[, options]) -> id
+  draw.physics.jointRemove(id) -> boolean
+  draw.physics.raycast(x1, y1, x2, y2[, cat[, mask]]) -> Body, x, y, nx, ny, t
+  draw.physics.bodyCount(); draw.physics.jointCount()
+
+Body userdata:
+  body:id(); body:alive(); body:position(); body:velocity()
+  body:setPosition(x, y[, angle]); body:setVelocity(vx, vy[, omega])
+  body:applyForce(fx, fy); body:applyImpulse(ix, iy)
+  body:filter([category[, mask]]); body:draw([color]); body:remove()"#,
+    ),
+];
+
+fn help_overview() -> String {
+    let mut text = String::from("Drawa API\n\n");
+    for &(title, names) in HELP_GROUPS {
+        text.push_str(title);
+        text.push_str(":\n");
+        for &name in names {
+            if let Some((_, signature)) = HELP.iter().find(|(entry, _)| *entry == name) {
+                text.push_str("  ");
+                text.push_str(signature);
+                text.push('\n');
+            }
+        }
+        text.push('\n');
+    }
+    text.push_str("Подробнее: draw.help(\"команда\") или draw.help(\"модуль\").\n");
+    text
+}
 
 #[derive(Clone, Copy)]
 struct Note {
@@ -332,6 +602,10 @@ struct Draw {
     physics: World,
     physics_callback: Option<Function>,
     title: String,
+    fullscreen: bool,
+    resizable: bool,
+    cursor: String,
+    ime: bool,
     started: Instant,
     last: Instant,
     closed: bool,
@@ -390,6 +664,10 @@ impl Default for Draw {
             physics: World::default(),
             physics_callback: None,
             title: "draw".to_string(),
+            fullscreen: false,
+            resizable: true,
+            cursor: "default".to_string(),
+            ime: true,
             started: now,
             last: now,
             closed: false,
@@ -5841,11 +6119,21 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 clear_tilemap_body_ids(&mut draw, None);
                 let runtime = Runtime::new(width.max(1) as u32, height.max(1) as u32, &title)
                     .map_err(Error::RuntimeError)?;
-                let vsync = draw.vsync;
+                let (vsync, fullscreen, resizable, cursor, ime) = (
+                    draw.vsync,
+                    draw.fullscreen,
+                    draw.resizable,
+                    draw.cursor.clone(),
+                    draw.ime,
+                );
                 draw.gpu_batch.clear();
                 draw.runtime = Some(runtime);
                 if let Some(runtime) = draw.runtime.as_mut() {
                     runtime.set_vsync(vsync);
+                    runtime.set_resizable(resizable);
+                    runtime.set_fullscreen(fullscreen);
+                    runtime.set_ime_allowed(ime);
+                    runtime.set_cursor(&cursor).map_err(Error::RuntimeError)?;
                 }
                 Ok(true)
             })?,
@@ -7320,6 +7608,111 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
     {
         let state = state.clone();
         table.set(
+            "resize",
+            lua.create_function(move |_, (width, height): (i64, i64)| {
+                let width = u32::try_from(width)
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| {
+                        Error::RuntimeError("draw.resize expects positive width".into())
+                    })?;
+                let height = u32::try_from(height)
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or_else(|| {
+                        Error::RuntimeError("draw.resize expects positive height".into())
+                    })?;
+                let frame_len = (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    .ok_or_else(|| Error::RuntimeError("draw.resize is too large".into()))?;
+                let mut draw = state.borrow_mut();
+                restore_canvas(&mut draw);
+                if let Some(runtime) = draw.runtime.as_mut() {
+                    runtime.resize(width, height).map_err(Error::RuntimeError)?;
+                }
+                draw.width = width as usize;
+                draw.height = height as usize;
+                draw.frame = vec![0; frame_len];
+                draw.gpu_batch.clear();
+                Ok(true)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "fullscreen",
+            lua.create_function(move |_, enabled: Option<bool>| {
+                let mut draw = state.borrow_mut();
+                if let Some(enabled) = enabled {
+                    draw.fullscreen = enabled;
+                    if let Some(runtime) = draw.runtime.as_mut() {
+                        runtime.set_fullscreen(enabled);
+                    }
+                }
+                Ok(draw.fullscreen)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "resizable",
+            lua.create_function(move |_, enabled: Option<bool>| {
+                let mut draw = state.borrow_mut();
+                if let Some(enabled) = enabled {
+                    draw.resizable = enabled;
+                    if let Some(runtime) = draw.runtime.as_mut() {
+                        runtime.set_resizable(enabled);
+                    }
+                }
+                Ok(draw.resizable)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "cursor",
+            lua.create_function(move |_, name: Option<String>| {
+                let mut draw = state.borrow_mut();
+                if let Some(name) = name {
+                    let canonical = crate::runtime::cursor_name(&name)
+                        .ok_or_else(|| Error::RuntimeError(format!("unknown cursor '{name}'")))?;
+                    draw.cursor = canonical.to_string();
+                    if let Some(runtime) = draw.runtime.as_mut() {
+                        runtime.set_cursor(canonical).map_err(Error::RuntimeError)?;
+                    }
+                }
+                Ok(draw.cursor.clone())
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "ime",
+            lua.create_function(move |_, enabled: Option<bool>| {
+                let mut draw = state.borrow_mut();
+                if let Some(enabled) = enabled {
+                    draw.ime = enabled;
+                    if let Some(runtime) = draw.runtime.as_mut() {
+                        runtime.set_ime_allowed(enabled);
+                    }
+                }
+                Ok(draw.ime)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
             "alpha",
             lua.create_function(move |_, args: Variadic<Value>| {
                 let args: Vec<Value> = args.into_iter().collect();
@@ -7430,6 +7823,17 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     Value::Integer(draw.mouse.wheel_x as i64),
                     Value::Integer(draw.mouse.wheel_y as i64),
                 ]))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "textInput",
+            lua.create_function(move |lua, ()| {
+                let text = std::mem::take(&mut state.borrow_mut().mouse.text);
+                Ok(Value::String(lua.create_string(&text)?))
             })?,
         )?;
     }
@@ -9612,20 +10016,19 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
         table.set(
             "help",
             lua.create_function(move |lua, name: Option<String>| {
-                let text = match name {
-                    None => HELP
-                        .iter()
-                        .map(|(name, _)| (*name).to_string())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    Some(name) => match HELP.iter().find(|(entry, _)| *entry == name) {
-                        Some((_, signature)) => (*signature).to_string(),
-                        None => return Ok(Value::Nil),
-                    },
+                let Some(name) = name else {
+                    let text = help_overview();
+                    let print: Function = lua.globals().get("print")?;
+                    print.call::<()>(text)?;
+                    return Ok(Value::Nil);
                 };
-                let print: Function = lua.globals().get("print")?;
-                print.call::<()>(text.clone())?;
-                Ok(Value::String(lua.create_string(text)?))
+                if let Some((_, text)) = MODULE_HELP.iter().find(|(entry, _)| *entry == name) {
+                    return Ok(Value::String(lua.create_string(text)?));
+                }
+                match HELP.iter().find(|(entry, _)| *entry == name) {
+                    Some((_, signature)) => Ok(Value::String(lua.create_string(signature)?)),
+                    None => Ok(Value::Nil),
+                }
             })?,
         )?;
     }
@@ -10041,9 +10444,81 @@ mod tests {
                 name
             );
         }
+        for &(_, names) in super::HELP_GROUPS {
+            for &name in names {
+                assert!(
+                    super::HELP.iter().any(|(entry, _)| *entry == name),
+                    "help group references unknown draw.{}",
+                    name
+                );
+            }
+        }
+        for &(name, _) in super::HELP {
+            assert!(
+                super::HELP_GROUPS
+                    .iter()
+                    .any(|&(_, names)| names.contains(&name)),
+                "draw.{} is missing from help groups",
+                name
+            );
+        }
         assert!(draw.get::<Value>("square")?.is_nil());
         assert!(draw.get::<Value>("roundrect")?.is_nil());
         assert!(draw.get::<Value>("physicsworld")?.is_nil());
+        Ok(())
+    }
+
+    #[test]
+    fn help_is_grouped_and_module_specific() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            local lines = {}
+            local saved = print
+            print = function(message) lines[#lines + 1] = message end
+            local result = draw.help()
+            print = saved
+            assert(result == nil)
+            assert(#lines == 1)
+            local overview = lines[1]
+            assert(overview:find("Примитивы", 1, true))
+            assert(overview:find("draw.circle", 1, true))
+            assert(overview:find("draw.physics.*", 1, true))
+            assert(draw.help("pixel") == "draw.pixel(x, y, color)")
+            assert(draw.help("physics"):find("draw.physics.body", 1, true))
+            assert(draw.help("shader"):find("shader:setParam", 1, true))
+            assert(draw.help("audio"):find("draw.audio.playSample", 1, true))
+            assert(draw.help("missing") == nil)
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn window_and_text_input_api_is_available() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            assert(draw.fullscreen() == false)
+            assert(draw.fullscreen(true) == true)
+            assert(draw.resizable() == true)
+            assert(draw.resizable(false) == false)
+            assert(draw.cursor() == "default")
+            assert(draw.cursor("text") == "text")
+            assert(draw.cursor("not-allowed") == "notAllowed")
+            assert(not pcall(draw.cursor, "bogus"))
+            assert(draw.ime() == true)
+            assert(draw.ime(false) == false)
+            assert(draw.textInput() == "")
+            assert(draw.resize(64, 32))
+            assert(draw.width() == 64 and draw.height() == 32)
+            assert(not pcall(draw.resize, 0, 10))
+            "##,
+        )
+        .exec()?;
         Ok(())
     }
 
