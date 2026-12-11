@@ -1,0 +1,676 @@
+# Drawa: понятный справочник команд
+
+Это руководство объясняет, **что делает команда, какие значения ей передать и что она вернёт**.
+Оно рассчитано на Lua 5.4. Установка и первое окно описаны в [README](../README.md#сборка-и-запуск).
+
+## Содержание
+
+**Начало работы**
+
+- [Учебный пример целиком](#учебный-пример-целиком) — движение, мышь и клавиатура
+- [Окно и кадр](#окно-и-кадр) — открытие окна, цикл и время
+  - [Полный пример окна](#полный-пример)
+- [Установка и сборка](../README.md#сборка-и-запуск) — в основном README
+
+**Графика и ввод**
+
+- [Цвета и пиксели](#цвета-и-пиксели)
+  - [Как задаётся цвет](#чем-задаётся-color)
+- [Фигуры, линии и текст](#фигуры-линии-и-текст)
+  - [Текст, размеры и кириллица](#текст)
+- [Ввод: клавиатура, мышь, геймпад](#ввод-клавиатура-мышь-геймпад)
+- [Объекты и группы](#объекты-и-группы) — создание и повторное рисование
+- [Спрайты, изображения и анимация](#спрайты-изображения-и-анимация)
+  - [Загрузка через `draw.import`](#drawimport-создать-ресурс)
+- [Карта и камера](#карта-и-камера)
+- [Canvas](#canvas) — отдельная поверхность
+
+**Игровые системы и эффекты**
+
+- [Частицы и tween](#частицы-и-tween)
+- [Физика](#физика)
+  - [Как прочитать контакты](#как-прочитать-контакты)
+- [Звук](#звук)
+- [Шейдеры](#шейдеры)
+- [Терминал](#терминал)
+- [Файлы](#файлы)
+- [Частые вопросы](#частые-вопросы)
+
+## Как пользоваться справочником
+
+В сигнатуре `draw.rect(x, y, width, height, color, [angle])` квадратные скобки означают,
+что `angle` можно не передавать. Сами скобки в код писать не нужно. `->` показывает возврат;
+`nil` означает отсутствие значения. Имена чувствительны к регистру: `draw.roundRect` и
+`draw.roundrect` — разные имена.
+
+Почти все примеры ниже — **фрагменты**: в начале файла нужно выполнить
+`local draw = require("draw")` и открыть окно через `draw.open(...)`, а команды рисования
+вызвать внутри цикла перед `draw.present()`. Файлы `assets/...` в примерах условные: подставьте
+свои. Используйте [полный рабочий шаблон](#окно-и-кадр), чтобы запустить фрагмент.
+
+Типы данных: `number` — число, `string` — строка в кавычках, `boolean` — `true` или `false`,
+`table` — таблица Lua, `Body` / `Sound` — объект с методами. Вызов `body:position()` использует
+двоеточие Lua, потому что `position` — метод конкретного объекта.
+
+## Учебный пример целиком
+
+Скопируйте код в файл `move.lua` в корне репозитория. После [сборки модуля](../README.md#сборка-и-запуск)
+запустите `LUA_CPATH="./target/release/?.so;;" lua5.4 move.lua`. Дополнительных файлов не нужно.
+Стрелки двигают круг, левый клик переносит его к указателю, пробел меняет цвет, Escape закрывает окно.
+
+```lua
+local draw = require("draw")
+
+draw.title("Move the circle")
+draw.open(640, 360)
+
+local background = { 18, 20, 28 }
+local colors = {
+    { 90, 190, 255 },
+    { 255, 150, 90 },
+}
+local colorIndex = 1                 -- обычный индекс таблицы Lua, начинается с 1
+local ball = draw.new.fill.circle {
+    x = 320, y = 180, radius = 15, color = colors[colorIndex],
+}
+local speed = 180                    -- пикселей в секунду
+local dt = 0
+
+while true do
+    -- 1. Считываем ввод, полученный во время предыдущего present().
+    if draw.keypress("escape") then break end
+    if draw.keypress("space") then
+        colorIndex = colorIndex == 1 and 2 or 1
+        ball.color = colors[colorIndex]
+    end
+    if draw.mousepress("left") then
+        ball.x, ball.y = draw.mouseposition()
+    end
+
+    -- 2. Обновляем состояние и не даём кругу выйти за границы окна.
+    if draw.key("left")  then ball.x = ball.x - speed * dt end
+    if draw.key("right") then ball.x = ball.x + speed * dt end
+    if draw.key("up")    then ball.y = ball.y - speed * dt end
+    if draw.key("down")  then ball.y = ball.y + speed * dt end
+    ball.x = math.max(15, math.min(draw.width() - 15, ball.x))
+    ball.y = math.max(15, math.min(draw.height() - 15, ball.y))
+
+    -- 3. Очищаем и заново рисуем сцену.
+    draw.clear(background)
+    draw.draw(ball)
+    draw.text(12, 12, "Arrows: move   Click: teleport   Space: color   Esc: quit",
+        1, { 240, 240, 240 })
+
+    -- 4. Запоминаем прошедшее время для следующего прохода и показываем кадр.
+    dt = math.min(draw.delta(), 0.05)
+    if not draw.present() then break end
+end
+
+draw.close()
+```
+
+**Почему такой порядок?** `draw.new.fill.circle` создаёт описание, а `draw.draw(ball)` рисует его
+в каждом кадре. `keypress` реагирует на новое нажатие, а `key` — на удержание. `present()`
+обрабатывает события и сбрасывает начало отсчёта `draw.delta()`; поэтому пример измеряет
+время перед ним и использует на следующей итерации. Ограничение в 0,05 секунды намеренно
+замедляет движение после длинной паузы вместо резкого скачка.
+
+## Окно и кадр
+
+### Полный пример
+
+```lua
+local draw = require("draw")
+
+draw.title("My game")       -- настройки можно задавать до открытия
+draw.open(640, 360)          -- ширина и высота в пикселях
+
+while true do
+    -- Здесь читаем ввод и изменяем состояние игры.
+    if draw.keypress("escape") then break end
+
+    draw.clear({ 20, 22, 30 })  -- фон; вызывается каждый кадр
+    draw.rect(40, 40, 100, 60, { 80, 180, 240 })
+    draw.text(40, 120, "Hello!", 1, { 255, 255, 255 })
+
+    -- Показываем кадр и обрабатываем события окна.
+    if not draw.present() then break end
+end
+
+draw.close()
+```
+
+**Что получится:** окно 640×360 с прямоугольником и текстом. Выход — Escape или закрытие окна.
+`present()` обрабатывает события; ввод, полученный в нём, читается на следующем проходе цикла.
+
+| Команда | Что делает и что возвращает |
+|---|---|
+| `draw.open(width, height) -> boolean` | Создаёт окно. Например, `draw.open(800, 600)`. Очищает физический мир. Старый третий аргумент FPS игнорируется. |
+| `draw.title(text) -> boolean` | Устанавливает заголовок, например `draw.title("Game")`. Возвращает `true`; это не getter. |
+| `draw.clear(color) -> boolean` | Закрашивает текущую цель. Цвет обязателен: `draw.clear({0, 0, 0})`. Без очистки предыдущие рисунки могут оставаться на экране. |
+| `draw.present() -> boolean` | Показывает кадр, опрашивает события. `false` означает завершение окна или терминального вывода. |
+| `draw.close() -> boolean` | Закрывает вывод и очищает физический мир. После цикла вызывайте явно. |
+| `draw.width()`, `draw.height()` | Текущая ширина и высота; при активном canvas — его размеры. |
+| `draw.resize(width, height) -> boolean` | Меняет размер окна; framebuffer backend не поддерживает resize. |
+| `draw.fullscreen([enabled])`, `draw.resizable([enabled])` | Передайте `true`/`false`, чтобы изменить настройку, или вызовите без аргумента, чтобы получить её состояние. |
+| `draw.vsync([enabled]) -> boolean` | Управляет вертикальной синхронизацией и возвращает её состояние. Это не точный ограничитель FPS. |
+| `draw.cursor([name]) -> string` | Вид курсора, например `"default"`, `"crosshair"` или `"none"`. Другие значения — в [README](../README.md#окно-и-кадр). |
+| `draw.mode([name]) -> string или boolean` | `"compatible"` — пиксельный рендер, `"fast"` — GPU-батч простых заливок. Без аргумента возвращает режим, при установке — `true`. Сложные операции могут переключить его обратно в `compatible`. |
+| `draw.delta() -> number` | Секунды, прошедшие **с начала последнего `present()`**, а не сохранённая длительность последнего кадра. |
+
+Для движения используйте время, а не фиксированное число пикселей за кадр:
+
+```lua
+-- До цикла: local x, dt = 0, 0
+-- В цикле, до рисования:
+x = x + 100 * dt             -- примерно 100 пикселей в секунду
+-- Непосредственно перед present():
+dt = math.min(draw.delta(), 0.05) -- применим на следующем проходе
+```
+
+Первый шаг равен нулю. Ограничение `0.05` предотвращает большой скачок после паузы, но при этом
+пропускает часть времени. Для физики рассмотрите фиксированный шаг. `draw.close()` сам по себе
+не заменяет явное управление всей музыкой и сэмплами: их можно остановить `draw.stop()`.
+
+## Цвета и пиксели
+
+### Чем задаётся `color`
+
+```lua
+local red = draw.palette("red", 255, 0, 0) -- имя и RGB, возвращает индекс
+
+draw.pixel(10, 10, "red")                 -- имя из палитры
+draw.pixel(11, 10, red)                   -- полученный индекс
+draw.pixel(12, 10, { 255, 0, 0 })         -- RGB напрямую
+draw.pixel(13, 10, { 255, 0, 0, 0.5 })    -- RGB и прозрачность 50%
+```
+
+RGB задаётся числами `0..255`. В таблице цвета четвёртый компонент — альфа: `0` прозрачно,
+`1` непрозрачно, значения больше `1` интерпретируются в шкале `0..255`. Важно: в самой
+`draw.palette(name, r, g, b, [a])` альфа задаётся по шкале **0..255**, поэтому 50% — `128`.
+Названия цветов не встроены: прежде чем использовать `"red"`, зарегистрируйте его.
+
+`draw.palette(...) -> index` создаёт или обновляет цвет и возвращает индекс с нуля. Числовой
+первый аргумент записывает слот напрямую и удаляет прежнюю связь этого слота с именем.
+Не путайте индекс палитры с позицией в таблице Lua: `colors[1]` — первый элемент Lua.
+
+| Команда | Назначение |
+|---|---|
+| `draw.pixel(x, y, color)` | Рисует один пиксель текущей цели. `(0, 0)` — верхний левый угол. |
+| `draw.getpixel(x, y) -> r, g, b, a` | Читает компоненты `0..255`; за границами возвращает `nil`. |
+| `draw.alpha([value])` | Устанавливает общую прозрачность последующих примитивов и возвращает прежнюю; значения `<= 1` — доля, большие — шкала `0..255`. |
+
+```lua
+local previous = draw.alpha(128)
+draw.rect(20, 20, 80, 40, {255, 0, 0}) -- полупрозрачный
+draw.alpha(previous / 255)              -- восстановить прежний уровень как долю
+```
+
+## Фигуры, линии и текст
+
+Фигуры с заливкой рисуют сразу. `x, y` прямоугольника — его верхний левый угол;
+`x, y` круга — центр. `width`, `height`, `radius` задаются в пикселях; углы — в градусах.
+
+```lua
+local white = {255, 255, 255}
+local blue = {60, 160, 240}
+
+draw.rect(20, 20, 100, 50, blue)             -- x, y, ширина, высота, цвет
+draw.circle(180, 45, 25, blue)                -- центр, радиус, цвет
+draw.ellipse(260, 45, 40, 20, blue)           -- центр, радиусы X и Y
+draw.line(20, 100, 180, 100, white, 3)        -- начало, конец, цвет, толщина
+draw.line.circle(250, 110, 25, white, 2)       -- только контур
+```
+
+| Команда | Как читать аргументы |
+|---|---|
+| `draw.fill.rect(x, y, w, h, color, [angle])` | Прямоугольник с заливкой. `draw.rect` — короткая форма. |
+| `draw.fill.circle(x, y, radius, color)` | Круг с заливкой; короткая форма — `draw.circle`. |
+| `draw.fill.ellipse(x, y, rx, ry, color)` | Эллипс с горизонтальным и вертикальным радиусом. |
+| `draw.fill.roundRect(x, y, w, h, radius, color, [angle])` | Прямоугольник со скруглёнными углами. |
+| `draw.fill.triangle(x1, y1, x2, y2, x3, y3, color)` | Три пары координат вершин. |
+| `draw.fill.polygon(points, color)` | Многоугольник; точки например `{{10,10}, {60,10}, {30,50}}`. |
+| `draw.fill.gradient(x, y, w, h, color1, color2, [mode])` | Градиент; `mode`: `"vertical"`, `"horizontal"`, `"diagonal"`, `"radial"`. |
+| `draw.line.segment(x1, y1, x2, y2, color, [width])` | Отрезок; `draw.line(...)` — та же форма. |
+| `draw.line.rect`, `.circle`, `.ellipse`, `.triangle`, `.polygon`, `.roundRect` | Контур соответствующей фигуры; необязательная толщина идёт после цвета, а у прямоугольников после неё — угол. |
+| `draw.arc(x, y, radius, startAngle, endAngle, color, [width])` | Дуга между двумя углами. Есть также `draw.line.arc`. |
+
+Точные сигнатуры каждого варианта контура — в [README](../README.md#примитивы) или
+`print(draw.help("line"))`. Immediate-команды также возвращают описание объекта, пригодное
+для `draw.draw`; они уже нарисовали фигуру при вызове.
+
+### Текст
+
+`draw.text(x, y, text, [size], [color])` рисует встроенным шрифтом **только ASCII**.
+`size` — индекс: `0`, `1`, `2`, `3` соответствуют размерам `4`, `8`, `16`, `24` пикселя.
+
+```lua
+draw.text(10, 10, "Score: 42", 1, {255, 255, 255})
+```
+
+Для кириллицы загрузите свой TTF и используйте имя шрифта:
+
+```lua
+-- Один раз после открытия окна (файл должен существовать):
+draw.import("ui", "assets/font.ttf", { size = 24 })
+-- В цикле:
+draw.ttfText(10, 40, "ui", "Привет!", {255, 255, 255})
+local w, h = draw.ttfSize("ui", "Привет!")
+-- Когда шрифт больше не нужен: draw.ttfRemove("ui")
+```
+
+`draw.ttfText(x, y, font, text, [color], [alpha])` рисует строку, `draw.ttfSize(font, text)`
+возвращает её ширину и высоту, `draw.ttfCount()` — число загруженных TTF-шрифтов. Подробнее,
+включая bitmap-шрифты, — [в README](../README.md#текст-и-шрифты).
+
+## Ввод: клавиатура, мышь, геймпад
+
+Ввод обновляется при `present()`. `key` отвечает на вопрос «удерживается ли?», `keypress` —
+«было ли новое нажатие?». `keypress` потребляет событие: следующий вызов для этой же клавиши
+вернёт `false`, пока не придёт новое нажатие.
+
+```lua
+-- Внутри цикла:
+if draw.key("left") then x = x - 1 end        -- выполняется при удержании
+if draw.keypress("space") then jump = true end  -- один раз на нажатие
+if draw.keypress("escape") then break end
+
+local mx, my = draw.mouseposition()             -- положение в пикселях окна
+if draw.mousepress("left") then
+    print("Клик:", mx, my)
+end
+local dx, dy = draw.mouse()                     -- изменение положения
+local wx, wy = draw.wheel()                     -- прокрутка
+local entered = draw.textInput()                -- введённый Unicode-текст
+```
+
+| Команда | Что возвращает |
+|---|---|
+| `draw.key(name)`, `draw.keypress(name)` | `boolean`. Например, `"left"`, `"space"`, `"a"`, `"escape"`. |
+| `draw.lastkey()` | Имя последней нажатой клавиши или `nil`. |
+| `draw.mouseposition([axis])` | `x, y`; с `"x"` или `"y"` — только выбранная координата. |
+| `draw.mouse()` | `dx, dy` — изменение положения мыши. |
+| `draw.mousepress(button)` | Новое нажатие `"left"`, `"middle"` или `"right"`. |
+| `draw.mousebutton()` | Последняя нажатая кнопка или `nil`. |
+| `draw.wheel()` | Две компоненты прокрутки. |
+| `draw.textInput()` | Строка накопленного текста; при отсутствии ввода — пустая. Чтение забирает накопленный текст. |
+| `draw.ime([enabled])` | Управляет IME для ввода текста; возвращает состояние. |
+| `draw.gamepadcount()` | Количество подключённых геймпадов. |
+| `draw.gamepadname([index])` | Имя геймпада или `nil`; индекс от 1 до 4. |
+| `draw.gamepadbutton(name, [index])` | Удерживается ли кнопка, например `"a"`. |
+| `draw.gamepadpress(name, [index])` | Новое нажатие кнопки. |
+| `draw.gamepadstick(name, [index])` | Значение оси, например `"leftx"` или `"lefty"`. |
+| `draw.gamepadrumble(left, right, [ms], [index])` | Вибрация левого/правого мотора, силы `0..1`. Возвращает успех. |
+
+Все имена клавиш, кнопок и осей перечислены в [README](../README.md#основной-цикл-и-ввод).
+Координаты мыши относятся к окну даже при выбранном canvas.
+
+## Объекты и группы
+
+**Разница:** `draw.fill.circle(...)` сразу рисует круг; `draw.new.fill.circle{...}` создаёт
+описание, но не рисует его. Описание удобно менять и рисовать в каждом кадре:
+
+```lua
+-- До цикла:
+local ball = draw.new.fill.circle { x = 50, y = 80, radius = 15, color = {255, 100, 50} }
+-- В цикле:
+ball.x = ball.x + 1
+draw.draw(ball)                 -- нарисовать один объект
+```
+
+`draw.draw(object)` возвращает число нарисованных объектов. Можно передать список
+`draw.draw({ball, label})` или именованную группу:
+
+```lua
+local group = draw.massive { player = ball, caption = label }
+draw.draw(group)                        -- вся группа
+draw.draw(group, { "player" })          -- только player
+draw.draw(group, { "-player" })         -- всё, кроме player
+```
+
+Здесь `label` должен быть заранее создан через `draw.new.text`. Пустой фильтр `{}` означает
+все объекты, а не отсутствие объектов. Формы `draw.new.fill.*`, `draw.new.line.*`,
+`draw.new.text` и `draw.new.sprite` описаны с примерами в [README](../README.md#отложенные-объекты-и-группы).
+
+## Спрайты, изображения и анимация
+
+### `draw.import`: создать ресурс
+
+```lua
+-- Один раз, до цикла:
+draw.import("hero", "assets/hero.png")
+-- В цикле:
+draw.draw(100, 80, "hero", 2) -- x, y, имя, масштаб
+```
+
+`draw.import(name, path, [options])` загружает файл и связывает его с именем;
+`draw.import(path)` выводит имя из имени файла. Путь отсчитывается от рабочего каталога,
+не обязательно от каталога Lua-скрипта. PNG, BMP, PPM/PGM/PBM, TGA, QOI и JPEG поддерживаются
+как изображения; GIF загружается через `draw.frames`.
+
+Проверка наличия и обработка ошибки загрузки:
+
+```lua
+local path = "assets/hero.png"
+if not draw.exists(path) then
+    error("Не найден файл: " .. path)
+end
+local ok, result = pcall(draw.import, "hero", path)
+if not ok then
+    error("Не удалось загрузить изображение: " .. tostring(result))
+end
+-- При успехе result — индекс загруженного спрайта.
+```
+
+`pcall` возвращает `true` и результаты функции при успехе или `false` и ошибку при исключении.
+Это не универсальная проверка успеха: некоторые команды возвращают `false` или `nil` без
+исключения, и их результат надо проверять отдельно. Относительные пути зависят от каталога,
+из которого запущен Lua.
+
+```lua
+local index, count, fps = draw.frames("walk", "assets/walk.gif", { fps = 8 })
+local walk = draw.animation("walking", { "walk_0", "walk_1" }, 8)
+-- В цикле:
+local frame = walk:frame()
+if frame then draw.draw(100, 80, frame, 2) end
+-- Когда анимация больше не нужна: walk:remove()
+```
+
+`draw.frames` возвращает индекс первого кадра, количество кадров и частоту. Имена кадров
+получаются `walk_0`, `walk_1` и т. д. `walk:frame()` возвращает текущий кадр; также доступны
+`walk:setFps(fps)`, `walk:count()`, `walk:sprite()` и `walk:remove()`.
+
+`draw.import` используется и для других типов ресурсов: возвращаемое значение зависит от
+типа файла. Например, спрайт возвращает индекс, звук — объект `Sound`, а мелодия из таблицы —
+число нот. Не считайте результат каждого импорта одним и тем же типом. Процедурный спрайт и
+параметры импорта показаны [в README](../README.md#спрайты-анимации-и-tilemap).
+
+## Карта и камера
+
+`draw.tilemap.draw(name, [camx], [camy])` рисует заранее импортированную карту. Если координаты
+камеры не переданы, используются значения `draw.camera`. Камера задаёт смещение карты, а не
+автоматическую трансформацию всех нарисованных объектов.
+
+```lua
+-- После создания карты с именем level:
+draw.camera(100, 50)
+draw.tilemap.draw("level")
+local mx, my = draw.mouseposition()
+local worldX, worldY = draw.screenToWorld(mx, my) -- добавляет смещение камеры
+```
+
+Для простой проверки пересечения без создания физического мира используйте `draw.collision(a, b)`:
+
+```lua
+local a = { square = { x = 0, y = 0, width = 30, height = 30 } }
+local b = { square = { x = 20, y = 10, width = 30, height = 30 } }
+if draw.collision(a, b) then print("Фигуры пересекаются") end
+```
+
+`draw.contactangle(a, b, old_b)` оценивает контакт при движении `b` из прежнего положения
+`old_b`; возвращает угол и координаты или `nil`. Описания `b` и `old_b` должны иметь один тип.
+
+`draw.camera()` без аргументов возвращает `x, y`, `draw.tilemap.count()` — число карт,
+`draw.tilemap.remove(name)` удаляет карту. Рабочий пример создания карты —
+[в README](../README.md#tilemap).
+
+## Canvas
+
+Canvas — отдельная поверхность для рисования, а не отдельное окно. Удобен для подготовки
+слоя или сохранения изображения. Порядок команд важен:
+
+```lua
+-- До цикла:
+local layer = draw.canvas.create(160, 90, {0, 0, 0})
+draw.canvas.set(layer)                      -- теперь рисуем в canvas
+draw.clear({0, 0, 0})
+draw.text(8, 8, "HUD", 1, {255, 255, 255})
+draw.canvas.set(nil)                        -- снова рисуем в окно
+-- В цикле после очистки окна:
+draw.canvas.draw(layer, 20, 20, 2)         -- позиция и масштаб
+-- После цикла:
+draw.canvas.remove(layer)
+```
+
+| Команда | Что делает |
+|---|---|
+| `draw.canvas.create(width, height, [color]) -> id` | Создаёт canvas и возвращает его идентификатор. |
+| `draw.canvas.set([id]) -> previous` | Переключает цель и возвращает предыдущую; `nil` выбирает окно. |
+| `draw.canvas.clear([color])` | Очищает текущую цель canvas; по умолчанию прозрачным цветом. |
+| `draw.canvas.draw(id, x, y, [scale], [angle], [flip], [tint], [pivot], [alpha])` | Рисует canvas в текущую цель. |
+| `draw.canvas.size(id) -> width, height` | Размер canvas. |
+| `draw.canvas.count()` / `draw.canvas.remove(id)` | Количество / удаление canvas. |
+| `draw.saveImage(path, [source])` | Сохраняет экран или canvas по id; формат выбирается по расширению PNG/BMP/PPM/QOI. |
+
+`present()` возвращает цель рисования к окну; не рассчитывайте, что canvas останется выбранным
+между кадрами. Подробнее — [в README](../README.md#canvas).
+
+## Частицы и tween
+
+Частицы нужно **обновлять и рисовать**. `life` и `dt` задаются в секундах:
+
+```lua
+-- Однократно: частица в (100, 100), скорость (30, -50), жизнь 1 секунда.
+draw.particle.add(100, 100, 30, -50, 1, {255, 200, 0}, 3, 100, 0)
+-- В каждом кадре до present(), dt берётся из цикла:
+draw.particle.update(dt)
+draw.particle.draw()
+```
+
+`draw.particle.emit(x, y, count, speed, life, color, [size], [angle], [spread], [gravity], [drag])`
+создаёт сразу несколько частиц. `draw.particle.count()` возвращает количество,
+`draw.particle.clear()` удаляет их. `add` возвращает id, `emit` — число созданных частиц.
+
+Tween вычисляет плавное значение между двумя числами; сам объект он не перемещает:
+
+```lua
+-- До цикла: от 20 до 300 за одну секунду.
+local tween = draw.tween.create(20, 300, 1, "linear")
+-- В цикле:
+draw.tween.update(dt)
+local x, done = draw.tween.value(tween)
+draw.circle(x, 100, 10, {255, 100, 50})
+-- Когда больше не нужен: draw.tween.remove(tween)
+```
+
+`draw.tween.create(from, to, duration, [easing], [delay]) -> id`, `value(id) -> value, done`,
+`update([dt]) -> active`; `count()` и `clear()` управляют списком. `delay` откладывает начало
+на заданное число секунд. `done == true` означает конец анимации, но не удаляет tween:
+вызовите `remove(id)` самостоятельно. `value` для отсутствующего id возвращает `nil`. Список easing —
+[в README](../README.md#частицы-и-tween).
+
+## Физика
+
+Физический мир **не обновляется автоматически**: создайте тела, вызывайте `step(dt)`, затем
+рисуйте их. Ось Y направлена вниз; `dt` — секунды, положение — пиксели.
+
+```lua
+-- До цикла:
+draw.palette("ball", 255, 120, 40)
+draw.physics.world(0, 900)             -- гравитация направлена вниз
+local ball = draw.physics.body {
+    shape = "circle", x = 100, y = 40, radius = 12,
+    mass = 1, color = "ball",
+}
+local floor = draw.physics.body {
+    shape = "box", x = 160, y = 220, width = 300, height = 20,
+    type = "static", color = "ball",
+}
+-- В цикле:
+if draw.keypress("space") then ball:applyImpulse(0, -200) end
+local contactCount = draw.physics.step(dt)
+draw.physics.draw()
+```
+
+### Как прочитать контакты
+
+После `draw.physics.step(dt)` можно получить контакты последнего шага или установить callback
+заранее. Оба способа возвращают тела как `Body`, а не как имена или обычные числа:
+
+```lua
+-- В цикле, после step:
+for _, contact in ipairs(draw.physics.contacts()) do
+    print("Тела:", contact.a:id(), contact.b:id())
+    print("Точка:", contact.x, contact.y, "нормаль:", contact.nx, contact.ny)
+    if contact.sensor then print("Контакт с датчиком") end
+end
+
+-- Альтернатива: установить один раз до цикла.
+draw.physics.callback(function(a, b, x, y, nx, ny, sensor)
+    print("Контакт", a:id(), b:id(), x, y)
+end)
+-- Отключить callback: draw.physics.callback(nil)
+```
+
+Callback вызывается при `step`, поэтому не вызывайте его повторно без необходимости: обработка
+контактов из callback и из таблицы за один шаг может продублировать действие игры.
+
+`step` возвращает **число** контактов, а `draw.physics.contacts()` — таблицу контактов.
+`dt` ограничивается сверху `1/30` секунды; передавайте рассчитанный шаг явно. Для точной
+симуляции при разной частоте кадров используйте фиксированный шаг и аккумулятор.
+
+| Команда / метод | Действие |
+|---|---|
+| `draw.physics.world([gx, gy])` | Установить или узнать гравитацию. |
+| `draw.physics.body(spec) -> Body` | Создать тело по таблице параметров. Цвет тела — имя зарегистрированного цвета. |
+| `body:position()` / `body:velocity()` | Получить положение `x, y, angle` / скорость `vx, vy, omega`. |
+| `body:setPosition(x, y, [angle])` / `body:setVelocity(vx, vy, [omega])` | Изменить положение / скорость. |
+| `body:applyForce(fx, fy)` | Добавить силу до следующего шага. |
+| `body:applyImpulse(ix, iy)` | Сразу изменить скорость импульсом. |
+| `body:id()` / `body:alive()` / `body:remove()` | Получить id, проверить существование, удалить тело. |
+| `body:draw([color])` / `draw.physics.draw([color])` | Нарисовать одно тело / все тела. |
+| `draw.physics.callback(fn)` | Вызывать функцию при контактах; `nil` отключает callback. |
+| `draw.physics.raycast(x1, y1, x2, y2, [category], [mask])` | Найти первое пересечение луча с телом; возвращает тело и данные попадания либо `nil`. |
+| `draw.physics.joint(kind, a, b, [options])` | Соединить два тела; тип `"distance"`, `"spring"` или `"pin"`. |
+| `draw.physics.jointRemove(id)` / `draw.physics.clear()` | Удалить соединение / очистить мир. |
+| `draw.physics.bodyCount()` / `draw.physics.jointCount()` | Получить количество тел / соединений. |
+
+Большинство методов `Body` также доступны как `draw.physics.position(body)`,
+`draw.physics.applyImpulse(body, ...)` и т. д. Поля тел, фильтры, контакты и соединения
+подробно перечислены [в README](../README.md#физика).
+
+## Звук
+
+Звуковые файлы сначала импортируются, затем воспроизводятся. Для работы нужно доступное
+аудиоустройство. Громкость задаётся `0..255`; значения `<= 1` трактуются как доля.
+
+```lua
+-- Один раз до цикла; подставьте существующие файлы.
+draw.import("hit", "assets/hit.wav", { mode = "sample" })
+draw.import("theme", "assets/theme.ogg", { mode = "music" })
+draw.audio.playMusic("theme", 0, 160)   -- 0 повторов = бесконечно, громкость 160
+-- В цикле при событии:
+if draw.keypress("space") then
+    local channel = draw.audio.playSample("hit", 200, 1)
+end
+-- При завершении:
+draw.audio.stopMusic()
+draw.stop()
+```
+
+| Команда | Действие |
+|---|---|
+| `draw.audio.playSample(name, [volume], [loops], [x], [y], [pan])` | Проиграть сэмпл; возвращает номер канала с нуля. |
+| `draw.audio.playMusic(name, [loops], [volume])` | Проиграть музыку; порядок `loops` и `volume` отличается от `playSample`. |
+| `draw.audio.stopMusic()` | Остановить музыку. |
+| `draw.audio.musicPause([paused])`, `draw.audio.musicPlaying()` | Пауза / проверка воспроизведения музыки. |
+| `draw.audio.musicVolume([v])`, `draw.audio.masterVolume([v])` | Установить или получить громкость музыки / общую. |
+| `draw.audio.channelVolume(channel, [v])`, `draw.audio.channelPan(channel, [pan])` | Изменить громкость / панораму канала. |
+| `draw.audio.stopChannel(channel)` | Остановить канал. |
+| `draw.audio.listener([x, y, spread])` | Установить или получить положение слушателя. |
+| `draw.audio.mixerRemove(name)`, `draw.audio.mixerCount()` | Удалить загруженный звук / узнать количество. |
+| `draw.play(name, [volume], [speed], [wave])`, `draw.stop()` | Воспроизвести процедурную мелодию или импортированный звук / остановить проигрывание. |
+
+`draw.import` аудиофайла также возвращает `Sound`, у которого есть `:play`, `:stop`,
+`:volume`, `:remove`, `:name`, `:kind`. У сэмпла `:stop()` и `:volume()` не управляют
+отдельным проигрыванием: используйте канал. Подробнее и пример нот — [в README](../README.md#звук).
+
+## Шейдеры
+
+Шейдер применяется к уже нарисованному кадру. Lua-функция `frag` строит выражение при
+создании шейдера, а не выполняется Lua-интерпретатором для каждого пикселя.
+
+```lua
+-- До цикла:
+local fade = draw.shader.new("fade", {
+    uniforms = { amount = 0.5 },
+    frag = function(s, u)
+        local color = s.tex(s.uv)
+        return s.vec4(color.rgb * u.amount, color.a)
+    end,
+})
+fade:use()                       -- включить эффект
+-- Позже можно менять параметр:
+fade:setParam("amount", 0.8)
+-- Для отключения: draw.shader.use(nil)
+```
+
+`draw.shader.new(name, spec)` создаёт шейдер; `get(name)` ищет его, `source(name)` возвращает
+сгенерированный код, `param` / `params` меняют uniform, `use` выбирает эффект,
+`postFx` задаёт цепочку, `remove` удаляет шейдер. У объекта есть аналогичные методы
+`:source()`, `:setParam()`, `:setParams()`, `:use()`, `:remove()` и `:name()`.
+Подробности DSL, типы выражений и пример цепочки — [в README](../README.md#шейдеры-и-постобработка).
+
+## Терминал
+
+Терминальный буфер измеряется **ячейками**, а не пикселями. Для корректного отображения нужен
+терминал с поддержкой ANSI truecolor. В этом примере окно не открывается:
+
+```lua
+local draw = require("draw")
+draw.term.open(40, 10)
+draw.term.clear({0, 0, 0})
+draw.term.write(2, 2, "Hello!", {255, 255, 255})
+draw.present()                    -- вывести буфер
+draw.term.close()                -- восстановить терминал
+```
+
+`draw.term.read(x, y)` возвращает символ и RGB или `nil`; `draw.term.gradient(...)` рисует
+градиент в ячейках; `draw.term.physics(...)` отображает тела физического мира. Полный пример
+и аргументы — [в README](../README.md#терминальный-режим).
+
+## Файлы
+
+```lua
+local ok = draw.writeFile("save.txt", "score=42\n")
+if ok and draw.exists("save.txt") then
+    local data = draw.readFile("save.txt")
+    print(data)
+end
+for _, name in ipairs(draw.listDir(".")) do print(name) end
+-- draw.saveImage("screen.png") -- сохранить текущий экран
+```
+
+`writeFile(path, data) -> boolean` записывает строку, `readFile(path) -> string | nil` читает
+файл целиком (строка может содержать бинарные данные), `exists(path) -> boolean` проверяет
+существование, `listDir([path]) -> table` возвращает отсортированные имена. При ошибке
+чтения `readFile` возвращает `nil`, а при ошибке записи `writeFile` — `false`. `listDir`
+возвращает пустую таблицу и для пустого каталога, и при ошибке чтения: по одному результату
+нельзя различить эти случаи. Пути относительны
+рабочему каталогу. Не загружайте непроверенные внешние файлы без обработки возможных ошибок.
+
+## Частые вопросы
+
+**Почему ничего не видно?** Проверьте, что окно открыто, в цикле после `clear` есть команда
+рисования и вызывается `present`. `draw.new.*` создаёт объект, но не рисует его: нужен `draw.draw`.
+
+**Почему мой canvas внезапно перестал быть целью?** `present()` и `saveImage()` возвращают
+цель к окну. После них снова выберите canvas через `draw.canvas.set(id)`, если хотите
+продолжить рисовать в него.
+
+**Почему `tween.value` не меняется?** Создание tween не запускает обновление само по себе:
+вызывайте `draw.tween.update(dt)` каждый кадр, затем используйте возвращаемое `value`.
+
+**Почему `"red"` вызывает ошибку?** Имена цветов сначала регистрируются: `draw.palette("red", 255, 0, 0)`.
+Либо используйте `{255, 0, 0}` напрямую.
+
+**Почему не видно русский текст?** Встроенный `draw.text` поддерживает ASCII; загрузите TTF и
+используйте `draw.ttfText`.
+
+**Почему движение скачет или не движется?** Умножайте скорость на `dt` в секундах. Не считайте,
+что `draw.delta()` хранит длительность прошлого кадра: измеряйте до `present` и применяйте на
+следующей итерации, как в [примере](#окно-и-кадр).
+
+**Как найти другие команды?** `draw.help()` печатает обзор; `print(draw.help("physics"))`
+показывает справку модуля. [README](../README.md#справочник-api) содержит полный обзор групп,
+дополнительные параметры и примеры, в том числе старые имена и ограничения.
