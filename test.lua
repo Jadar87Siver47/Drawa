@@ -12,11 +12,16 @@ local cool = d.palette("cool", 80, 180, 255)
 local gold = d.palette("gold", 255, 210, 90)
 local accent = d.palette("accent", 170, 255, 150)
 
+local object_dot = d.import("object_dot", { "0,0", "0,0" }, { "accent" })
+local demo_ball = d.new.fill.circle({ x = 340, y = 330, radius = 10, color = "cool" })
+local demo_sprite = d.new.sprite({ sprite = object_dot, x = 380, y = 330, scale = 3 })
+local demo_objects = { demo_ball, demo_sprite }
+
 local terminal_on = false
 local sdf_on = false
 local clock = 0
 
-d.shader("sdf", {
+d.shader.new("sdf", {
     uniforms = { softness = 1.5, edge = 2.5 },
     frag = function(s, u)
         local p = s.pixel
@@ -55,17 +60,17 @@ d.shader("sdf", {
 })
 
 local function start_term_physics()
-    d.physicsclear()
-    d.physicsworld(0, 180)
+    d.physics.clear()
+    d.physics.world(0, 180)
     d.camera(0, -40)
-    d.physicsbody({
+    d.physics.body({
         box = { width = 240, height = 4 },
         x = 128,
         y = 36,
         type = "static",
         color = "dim",
     })
-    d.physicsbody({
+    d.physics.body({
         circle = { radius = 8 },
         x = 48,
         y = 4,
@@ -73,7 +78,7 @@ local function start_term_physics()
         restitution = 0.82,
         friction = 0.25,
     })
-    d.physicsbody({
+    d.physics.body({
         box = { width = 24, height = 16 },
         x = 112,
         y = -2,
@@ -81,7 +86,7 @@ local function start_term_physics()
         restitution = 0.4,
         friction = 0.5,
     })
-    d.physicsbody({
+    d.physics.body({
         circle = { radius = 6 },
         x = 176,
         y = -8,
@@ -89,7 +94,7 @@ local function start_term_physics()
         restitution = 0.9,
         friction = 0.2,
     })
-    d.physicsbody({
+    d.physics.body({
         circle = { radius = 5 },
         x = 216,
         y = -16,
@@ -100,26 +105,26 @@ local function start_term_physics()
 end
 
 local function draw_terminal()
-    d.termclear()
-    d.write(1, 0, " D R A W   T E R M I N A L   +   P H Y S I C S ", {
+    d.term.clear()
+    d.term.write(1, 0, " D R A W   T E R M I N A L   +   P H Y S I C S ", {
         from = "hot",
         to = "cool",
         mode = "horizontal",
     })
-    d.write(1, 2, "T toggle   R reset physics   ESC quit", "gold")
-    d.termgradient(2, 4, 8, 3, "hot", "gold", "vertical")
-    d.termgradient(12, 4, 8, 3, "cool", "gold", "diagonal")
-    d.termgradient(22, 4, 8, 3, "hot", "cool", "radial", "#")
-    d.termgradient(32, 4, 8, 3, "gold", "hot", "horizontal", "░")
-    d.termgradient(42, 4, 8, 3, "cool", "fg", "vertical", "▒")
+    d.term.write(1, 2, "T toggle   R reset physics   ESC quit", "gold")
+    d.term.gradient(2, 4, 8, 3, "hot", "gold", "vertical")
+    d.term.gradient(12, 4, 8, 3, "cool", "gold", "diagonal")
+    d.term.gradient(22, 4, 8, 3, "hot", "cool", "radial", "#")
+    d.term.gradient(32, 4, 8, 3, "gold", "hot", "horizontal", "░")
+    d.term.gradient(42, 4, 8, 3, "cool", "fg", "vertical", "▒")
 
     local pulse = math.floor((0.5 + 0.5 * math.sin(clock * 2.4)) * 58) + 1
-    d.termgradient(2, 8, pulse, 1, "hot", "gold", "horizontal", "█")
-    local ch, r, g, b = d.read(2, 8)
-    d.write(1, 9, string.format("read(2,8) = %q  rgb(%d,%d,%d)", ch, r, g, b), "dim")
+    d.term.gradient(2, 8, pulse, 1, "hot", "gold", "horizontal", "█")
+    local ch, r, g, b = d.term.read(2, 8)
+    d.term.write(1, 9, string.format("read(2,8) = %q  rgb(%d,%d,%d)", ch, r, g, b), "dim")
 
-    d.physicsstep(math.min(d.delta(), 0.05))
-    d.termphysics(4, "fg", "█")
+    d.physics.step(math.min(d.delta(), 0.05))
+    d.term.physics(4, "fg", "█")
 end
 
 while true do
@@ -128,11 +133,11 @@ while true do
     if d.keypress("t") then
         terminal_on = not terminal_on
         if terminal_on then
-            d.term(64, 20)
+            d.term.open(64, 20)
             start_term_physics()
         else
-            d.term()
-            d.physicsclear()
+            d.term.close()
+            d.physics.clear()
             d.camera(0, 0)
         end
     end
@@ -143,7 +148,7 @@ while true do
 
     if d.keypress("f") then
         sdf_on = not sdf_on
-        d.setshader(sdf_on and "sdf" or nil)
+        d.shader.use(sdf_on and "sdf" or nil)
     end
 
     if d.keypress("escape") then
@@ -155,14 +160,22 @@ while true do
     end
 
     d.clear(bg)
+    demo_ball.x = 340 + math.sin(clock * 2) * 8
+    d.draw(demo_objects)
+    d.text(420, 196, "ellipse / polygon / roundrect / arc", 1, dim)
+    d.ellipse(470, 244, 44, 24, cool)
+    d.polygon({ { x = 520, y = 220 }, { x = 582, y = 220 }, { x = 551, y = 278 } }, gold)
+    d.line.roundRect(500, 292, 90, 38, 12, hot, 2)
+    d.arc(420, 300, 34, 200, 340, accent, 3)
     d.text(24, 24, "TERMINAL CANVAS + PHYSICS TEST", 1, fg)
     d.text(24, 48, terminal_on and "terminal: ON" or "terminal: OFF", 1, gold)
-    d.text(24, 72, "T toggles draw.term / draw.write / draw.read", 1, dim)
-    d.text(24, 88, "draw.termgradient uses palette names and ANSI colors", 1, dim)
-    d.text(24, 104, "draw.termphysics renders circles, boxes and gravity", 1, dim)
+    d.text(24, 72, "T toggles draw.term.*", 1, dim)
+    d.text(24, 88, "draw.term.gradient uses palette names and ANSI colors", 1, dim)
+    d.text(24, 104, "draw.term.physics renders circles, boxes and gravity", 1, dim)
     d.text(24, 120, "R resets terminal physics", 1, dim)
     d.text(24, 144, sdf_on and "SDF shader: ON" or "SDF shader: OFF  (F)", 1, gold)
     d.text(24, 168, string.format("time %.1fs", clock), 1, cool)
+    d.text(316, 350, "draw.draw object layer", 1, dim)
 
     if not d.present() then
         break

@@ -6,17 +6,29 @@
 
 ## Содержание
 
-- [Возможности](#возможности)
-- [Сборка и запуск](#сборка-и-запуск)
-- [Быстрый старт](#быстрый-старт)
-- [Основной цикл и ввод](#основной-цикл-и-ввод)
-- [Шейдеры и постобработка](#шейдеры-и-постобработка)
-- [Терминальный режим](#терминальный-режим)
-- [Физика](#физика)
-- [Справочник команд](#справочник-команд)
-- [Проверки проекта](#проверки-проекта)
+- `cdylib` с экспортом `luaopen_draw`;
+- `draw.open`, `draw.title`, `draw.clear`, `draw.present`, `draw.close`;
+- палитра `draw.palette`, клавиатура `draw.key`, `draw.keypress`, `draw.delta`;
+- примитивы `draw.fill.*` и `draw.line.*`, а также immediate-формы `draw.circle`,
+  `draw.rect`, `draw.ellipse`, `draw.triangle`, `draw.polygon`, `draw.roundRect`,
+  `draw.gradient`, `draw.arc`, `draw.text`, `draw.sprite`;
+- отложенные объекты `draw.new.*` и группы `draw.massive` для `draw.draw`;
+- шейдеры `draw.shader.new` с Lua function + proxy DSL;
+- expression graph, проверка типов и генерация GLSL 450;
+- `uniforms` с значениями по умолчанию;
+- `draw.shader.param`, `draw.shader.params`, `draw.shader.source`, `draw.shader.remove`,
+  `draw.shader.use`, `draw.shader.postFx`, `draw.shader.postFxCount`, `draw.shader.count`;
+- сохранение текущих значений uniform при повторной регистрации шейдера с тем же именем;
+- процедурный звук `draw.melody`, `draw.play`, `draw.stop`;
+- аудио-модуль `draw.audio.*` и userdata `Sound` для импортированных семплов и музыки;
+- геймпад `draw.gamepadcount`, `draw.gamepadbutton`, `draw.gamepadpress`,
+  `draw.gamepadstick`, `draw.gamepadrumble`;
+- спрайты, канвасы, частицы, tweens, tilemaps и терминальный буфер;
+- физика `draw.physics.*`: тело, шаг, контакты, колбэк, фильтры, соединения, луч и отладка.
 
-## Возможности
+Физика портирована как Rust-реализация старого синтаксиса Drawa; внешние физические
+библиотеки не используются. Старые слитные имена (`draw.physicsbody`, `draw.musicvolume`,
+`draw.termclear`, `draw.setcanvas` и т.п.) удалены: используйте подмодули и camelCase.
 
 - Оконный рендеринг на `wgpu`: пиксели, линии, фигуры, текст, спрайты и canvas.
 - Палитра цветов, анимации, tilemap, камера, частицы и tween-анимации.
@@ -59,57 +71,13 @@ LUA_CPATH="./target/release/?.so;;" lua5.4 example.lua
 ```lua
 local draw = require("draw")
 
-draw.open(640, 360)
-draw.title("Моя первая сцена")
-
-while true do
-    draw.clear({ 18, 20, 28 })
-    draw.square(80, 70, 160, 90, { 90, 190, 255 }, 1)
-    draw.text(80, 190, "Привет, Drawa!", 1, { 240, 240, 250 })
-
-    -- present() показывает кадр и возвращает false, когда окно закрыто.
-    if not draw.present() then
-        break
-    end
-end
-
-draw.close()
-```
-
-Цвет можно задавать RGB/RGBA-таблицей или зарегистрировать имя в палитре с помощью `draw.palette`. Геометрические команды принимают координаты в пикселях. Более полный интерактивный пример есть в [`example.lua`](example.lua); тестовый скрипт — [`test.lua`](test.lua).
-
-## Основной цикл и ввод
-
-Обычно каждый кадр состоит из четырёх шагов: обработать ввод, обновить состояние игры, очистить и нарисовать кадр, вызвать `draw.present()`.
-
-```lua
-while true do
-    local dt = draw.delta()
-
-    if draw.keypress("space") then
-        -- одноразовое действие при нажатии
-    end
-    if draw.key("right") then
-        -- удерживаемая клавиша
-    end
-
-    draw.clear({ 18, 20, 28 })
-    draw.text(20, 20, string.format("dt: %.3f", dt), 1, { 255, 255, 255 })
-    if not draw.present() then break end
-end
-```
-
-`draw.key(name)` проверяет, удерживается ли клавиша, а `draw.keypress(name)` — новое нажатие. Для прочих устройств есть `draw.mouse`, `draw.mouseposition`, `draw.mousepress`, `draw.wheel` и семейство `draw.gamepad*`.
-
-## Шейдеры и постобработка
-
-Шейдер можно задать таблицей `spec`, где `frag` — Lua-функция, строящая граф выражений. Она вызывается **один раз при регистрации**; функции `s.*` не выполняют обычные Lua-вычисления над пикселями, а записывают операции для GLSL.
-
-```lua
-local draw = require("draw")
-
-draw.shader("crt", {
-    uniforms = { barrel = 0.03, scan = 0.18, tint = { 1.0, 0.95, 0.9 } },
+local shader = draw.shader.new("crt", {
+    uniforms = {
+        barrel = 0.03,
+        scan = 0.18,
+        flash = 0.0,
+        tint = { 1.0, 0.95, 0.9 },
+    },
     frag = function(s, u)
         local p = s.uv * 2 - 1
         local color = s.tex(s.uv + p * s.dot(p, p) * u.barrel)
@@ -118,8 +86,9 @@ draw.shader("crt", {
     end,
 })
 
-draw.shaderparam("crt", "scan", 0.3)
-draw.setshader("crt")
+shader:param("flash", 0.25)
+shader:params({ scan = 0.3, tint = { 1.0, 0.8, 0.6 } })
+shader:use()
 ```
 
 Сравнения нельзя писать обычными Lua-операторами (`<`, `==` и т. п.): Lua сразу превращает результат в boolean. Используйте `s.eq/ne/lt/lte/gt/gte`, `s.select` и `s.sum`.
@@ -144,7 +113,7 @@ SDF-функции возвращают знаковое расстояние: �
 Пример комбинирования SDF:
 
 ```lua
-draw.shader("sdf", {
+draw.shader.new("sdf", {
     uniforms = { softness = 1.5 },
     frag = function(s, u)
         local p = s.pixel
@@ -160,13 +129,19 @@ draw.shader("sdf", {
 
 ### Uniforms, текстуры и цепочки
 
-- `uniforms = { name = number | {x, y} | {x, y, z} | {x, y, z, w} }` задаёт `float` или вектор от `vec2` до `vec4`. Каждый uniform занимает один `vec4` слот в GLSL.
-- `draw.shaderparam(shader, name, x[, y[, z[, w]]])` обновляет первые 1–4 компонента; неуказанные компоненты сохраняют значение. `draw.shaderparams(shader, table)` позволяет задать несколько uniform (см. пример вышеуказанного DSL).
-- Swizzle-компоненты: `.x/.y/.z/.w`, `.r/.g/.b/.a`, `.s/.t/.p/.q` и комбинации длиной до 4 символов.
-- `textures = { original = "source" }` объявляет именованную текстуру. Сейчас поддерживаемый источник — `"source"`, исходный кадр до post-processing.
+`uniforms` задаются таблицей `имя = число | {x,y} | {x,y,z} | {x,y,z,w}`. Число создаёт `float`,
+таблица создаёт `vec2`, `vec3` или `vec4`. В GLSL каждый uniform занимает один `vec4` слот.
+`draw.shader.param` обновляет первые `1..4` компонента, остальные сохраняются.
+
+Допустимые swizzles: `.x/.y/.z/.w`, `.r/.g/.b/.a`, `.s/.t/.p/.q` и их комбинации до 4 компонентов.
+
+`textures = { original = "source" }` добавляет именованные сэмплеры. Сейчас поддерживается
+только источник `"source"`: это исходный кадр до цепочки постобработки.
+
+### Постобработка
 
 ```lua
-draw.shader("glow", {
+draw.shader.new("glow", {
     textures = { original = "source" },
     uniforms = { amount = 0.25 },
     frag = function(s, u)
@@ -176,80 +151,242 @@ draw.shader("glow", {
     end,
 })
 
-draw.postfx({ "crt", "glow" }) -- цепочка эффектов
--- draw.postfx(nil)             -- выключить цепочку
+draw.shader.postFx({ "crt", "glow" })
+draw.shader.postFxCount()
+draw.shader.postFx(nil)
 ```
 
-`draw.postfx(shader | list | nil)` задаёт список проходов. Если цепочка задана, она имеет приоритет над `draw.setshader`; каждый проход получает результат предыдущего через `s.tex(uv)`. Промежуточные проходы используют `Rgba8Unorm`, итог выводится в окно.
+`draw.shader.postFx(name | list | nil)` задаёт цепочку пассов. Цепочка имеет приоритет над
+`draw.shader.use(name)`; каждый следующий пасс получает результат предыдущего в `s.tex(uv)`.
+Промежуточные пассы идут в `Rgba8Unorm`, финальный результат блитится в окно.
 
 Для исходного GLSL доступна форма `draw.shader(name, fragment_source[, vertex_source])`. Полный список команд шейдеров: `draw.help("shader")`, `draw.help("postfx")`, `draw.help("shaderparam")`.
 
-## Терминальный режим
+`draw.help()` печатает список, `draw.help("pixel")` возвращает сигнатуру конкретной команды.
 
-Терминальный буфер работает отдельно от графического окна. `draw.present()` выводит изменения в stdout; после первого кадра печатаются только изменившиеся ячейки. При включении режима терминал переключается в alternate screen, а `draw.term()` восстанавливает его.
+Основные команды:
+
+- окно: `draw.open`, `draw.mode`, `draw.vsync`, `draw.present`, `draw.close`,
+  `draw.clear`, `draw.pixel`, `draw.getpixel`, `draw.width`, `draw.height`, `draw.title`,
+  `draw.delta`, `draw.alpha`;
+- ввод: `draw.key`, `draw.keypress`, `draw.lastkey`, `draw.mouse`, `draw.mouseposition`,
+  `draw.mousebutton`, `draw.mousepress`, `draw.wheel`, `draw.gamepad*`;
+- примитивы: `draw.fill.*`, `draw.line.*`, `draw.rect`, `draw.circle`, `draw.ellipse`,
+  `draw.triangle`, `draw.polygon`, `draw.roundRect`, `draw.gradient`, `draw.arc`,
+  `draw.text`, `draw.sprite`, `draw.massive`, `draw.draw`;
+- ресурсы: `draw.palette`, `draw.import`, `draw.frames`, `draw.animation`, `draw.sprite`;
+- изображения и файлы: `draw.saveImage`, `draw.readFile`, `draw.writeFile`, `draw.exists`,
+  `draw.listDir`;
+- канвасы: `draw.canvas`, `draw.setCanvas`, `draw.canvasClear`, `draw.canvasSize`,
+  `draw.canvasRemove`, `draw.canvasCount`, `draw.canvasDraw`;
+- частицы и tweens: `draw.particle`, `draw.emit`, `draw.particleUpdate`, `draw.particleDraw`,
+  `draw.particleClear`, `draw.particleCount`, `draw.tween`, `draw.tweenValue`,
+  `draw.tweenUpdate`, `draw.tweenRemove`, `draw.tweenClear`, `draw.tweenCount`;
+- терминал: `draw.term.*`;
+- шейдеры: `draw.shader.*`;
+- физика: `draw.physics.*`;
+- звук: `draw.audio.*`, а также процедурные `draw.melody`, `draw.play`, `draw.stop`;
+- шрифты и tilemaps: `draw.ttf`, `draw.ttfText`, `draw.ttfSize`, `draw.ttfRemove`,
+  `draw.ttfCount`, `draw.tilemap`, `draw.drawTileMap`, `draw.camera`, `draw.screenToWorld`,
+  `draw.tilemapRemove`, `draw.tilemapCount`, `draw.collision`, `draw.contactangle`.
+
+Импорт изображений поддерживает PNG, BMP (24/32-bit без сжатия), PPM (`P3`/`P6`),
+PGM (`P2`/`P5`), PBM (`P1`/`P4`), TGA (2/10, 24/32-bit), QOI и JPEG.
+`draw.saveImage(path, [source])` сохраняет PNG, BMP, PPM или QOI; `source` — `nil`/`"screen"`
+для текущего кадра или id canvas. `draw.readFile`, `draw.writeFile`, `draw.exists`,
+`draw.listDir` дают базовый доступ к файлам без shell.
+
+## Примитивы
+
+Immediate-формы рисуют сразу и возвращают обычную таблицу-объект:
 
 ```lua
-draw.term(40, 12)
-draw.termclear()
-draw.write(2, 1, "Цветной текст", {
+draw.fill.circle(100, 80, 12, "red")
+draw.line.circle(160, 80, 12, "gold", 2)
+draw.rect(20, 20, 120, 40, "blue", 10)
+draw.text(24, 100, "hello", 2, "white")
+```
+
+- `draw.circle(x, y, radius, color)`;
+- `draw.ellipse(x, y, radiusX, radiusY, color)`;
+- `draw.rect(x, y, width, height, color, [angle])`;
+- `draw.roundRect(x, y, width, height, radius, color, [angle])`;
+- `draw.triangle(x1, y1, x2, y2, x3, y3, color)`;
+- `draw.polygon(points, color)`;
+- `draw.gradient(x, y, width, height, color1, color2, [mode])`;
+- `draw.arc(x, y, radius, startAngle, endAngle, color, [width])`;
+- `draw.text(x, y, text, [font], [color])`;
+- `draw.sprite(spec)`.
+
+`draw.line` — вызываемая таблица: `draw.line(x1, y1, x2, y2, color, [width])` рисует отрезок.
+Отдельные методы: `draw.line.segment`, `draw.line.rect`, `draw.line.circle`,
+`draw.line.ellipse`, `draw.line.triangle`, `draw.line.polygon`, `draw.line.roundRect`,
+`draw.line.arc`. Параметр толщины — `width`/`lineWidth`/`stroke`.
+
+`draw.fill` содержит `rect`, `circle`, `ellipse`, `triangle`, `polygon`, `roundRect`, `gradient`.
+
+Отложенные объекты создаются через `draw.new`:
+
+```lua
+local ball = draw.new.fill.circle({ x = 100, y = 80, radius = 12, color = "red" })
+local hero = draw.new.sprite({ sprite = "hero", x = 200, y = 100, scale = 2 })
+local line = draw.new.line.segment({ x1 = 0, y1 = 0, x2 = 200, y2 = 80, color = "gold", width = 2 })
+
+draw.draw({ ball, hero, line })
+ball.args[1] = 120
+draw.draw(ball)
+```
+
+Доступны `draw.new.fill.*`, `draw.new.line.*`, `draw.new.segment`, `draw.new.text`,
+`draw.new.sprite`. Именованные поля те же, что у позиционных аргументов. У объектов линий
+толщина задаётся через `lineWidth` или `stroke`.
+
+### Группы и массовое рисование
+
+```lua
+local group = draw.massive{
+    ball = draw.new.fill.circle({ x = 40, y = 40, radius = 8, color = "red" }),
+    hero = draw.new.sprite({ sprite = "hero", x = 120, y = 40, scale = 2 }),
+    line = draw.new.line.segment({ x1 = 0, y1 = 0, x2 = 200, y2 = 80, color = "gold" }),
+}
+
+draw.draw(group)                         -- все объекты
+draw.draw(group, { "ball", "hero" })     -- только выбранные
+draw.draw(group, { "-hero" })            -- все кроме hero
+draw.draw(group, {})                     -- пусто
+draw.draw(group, { only = { "ball" }, except = { "line" } })
+```
+
+`draw.draw(object)`, `draw.draw({ objects })`, `draw.draw(massive[, selection])` возвращают
+количество нарисованных объектов. Legacy-вызов `draw.draw(x, y, name, ...)` сохранён.
+
+## Терминал
+
+Терминальный буфер работает независимо от окна: `draw.present()` выводит его напрямую
+в stdout и переключает alternate screen при первом кадре. После первого кадра выводятся
+только изменённые ячейки. Цвета поддерживают 24-bit ANSI и разрешаются через палитру:
+имя, индекс или `{r, g, b}`.
+
+```lua
+draw.term.open(40, 12)
+draw.term.clear()
+draw.term.write(2, 1, "terminal gradient", {
     from = "red",
     to = "blue",
     mode = "horizontal",
 })
-draw.termgradient(2, 3, 20, 4, "red", "blue", "diagonal", "█")
-local char, r, g, b = draw.read(2, 1)
+draw.term.gradient(2, 3, 20, 4, "red", "blue", "diagonal", "█")
+draw.physics.world(0, 600)
+draw.physics.body({ circle = { radius = 10 }, x = 120, y = 20, color = "red" })
+local text, r, g, b = draw.term.read(2, 1)
 draw.present()
-draw.term() -- остановить режим и восстановить терминал
+
+draw.physics.step(draw.delta())
+draw.term.clear()
+draw.term.physics(8)
+draw.present()
+draw.term.close()
 ```
 
-- `draw.term(width, height)` создаёт буфер или меняет его размер; `draw.term()` завершает режим.
-- `draw.termclear([color])` очищает буфер.
-- `draw.write(x, y, text, [color])` пишет текст, поддерживает `\n` и градиент.
-- `draw.read(x, y)` возвращает символ и разрешённые компоненты `r, g, b`.
-- `draw.termgradient(x, y, w, h, color1, color2, [mode], [symbol])` заливает прямоугольник. Режимы: `vertical`, `horizontal`, `diagonal`, `radial`; символ по умолчанию — `█`.
-- `draw.termphysics([scale], [color], [symbol])` выводит физические тела в терминал. `scale` — размер world-пикселей на ячейку (по умолчанию `8`); `color` — цвет тел без собственного цвета; `symbol` — символ заливки (по умолчанию `█`).
-
-Цвет можно передать именем, индексом палитры или таблицей `{r, g, b}`. Поддерживаются 24-bit ANSI-цвета.
+- `draw.term.open(width, height)` создаёт или меняет размер сетки;
+- `draw.term.close()` останавливает режим и восстанавливает терминал;
+- `draw.term.clear([color])` очищает буфер;
+- `draw.term.write(x, y, text, [color])` пишет текст, поддерживает `\n` и цвет-градиент;
+- `draw.term.read(x, y)` возвращает символ и разрешённые `r, g, b`;
+- `draw.term.gradient(x, y, w, h, color1, color2, [mode], [symbol])` заполняет
+  прямоугольник градиентом; режимы: `vertical`, `horizontal`, `diagonal`, `radial`,
+  символ по умолчанию `█`.
+- `draw.term.physics([scale], [color], [symbol])` рисует тела физического мира в
+  терминальную сетку. `scale` — размер world-пикселя в ячейке (по умолчанию `8`),
+  `color` — цвет тел без собственного цвета, `symbol` — заполняющий символ (`█`).
 
 ## Физика
 
-Единицы измерения — пиксели и секунды, углы — градусы. `draw.physicsbody` возвращает целочисленный `id`. `draw.open` и `draw.close` очищают физический мир; палитра и спрайты сохраняются.
+Единицы — пиксели и секунды, углы — градусы. Тела имеют целочисленный `id` (1-based),
+`draw.physics.body` возвращает userdata `Body`; функции принимают и `Body`, и числовой `id`.
+`draw.open` и `draw.close` очищают физический мир; палитра и спрайты сохраняются.
 
 ```lua
-draw.physicsworld(0, 600) -- гравитация по X и Y
-local floor = draw.physicsbody({
+draw.physics.world(0, 600)
+local floor = draw.physics.body({
     box = { width = 320, height = 20 }, x = 160, y = 220,
     type = "static", color = "gray",
 })
-local ball = draw.physicsbody({
+local ball = draw.physics.body({
     circle = { radius = 10 }, x = 40, y = 20,
     restitution = 0.4, friction = 0.6, color = "orange",
 })
 
-draw.physicscallback(function(a, b, x, y, nx, ny, sensor)
+draw.physics.callback(function(a, b, x, y, nx, ny, sensor)
     if not sensor then draw.play("hit") end
 end)
 
 while true do
     if draw.keypress("space") then
-        draw.physicsapplyimpulse(ball, 0, -180)
+        ball:applyImpulse(0, -180)
     end
-    draw.clear({ 18, 18, 24 })
-    draw.physicsstep()
-    draw.physicsdraw()
+    draw.physics.step()
+    draw.physics.draw()
     if not draw.present() then break end
 end
 ```
 
 Формы: `{ circle = { radius = 10 } }`, `{ box = { width = 20, height = 12 } }`, `{ sprite = "hero", scale = 2 }` и `{ triangle = { x1=0, y1=-8, x2=8, y2=8, x3=-8, y3=8 } }`. Общие поля тела: `x`, `y`, `angle`, `vx`, `vy`, `omega`, `type`, `mass`, `density`, `restitution`, `friction`, `lineardamping`, `angulardamping`, `sensor`, `category`, `mask`, `color`.
 
-Основные команды:
+`Body`:
 
-- Мир и тела: `draw.physicsworld([gx, gy]) -> gx, gy`, `draw.physicsclear() -> boolean`, `draw.physicsbody(shape) -> id`, `draw.physicsremove(id) -> boolean`, `draw.physicsbodycount() -> number`.
-- Шаг и состояние: `draw.physicsstep([dt]) -> contacts`, `draw.physicsdraw([color])`, `draw.physicsposition(id) -> x, y, angle`, `draw.physicsvelocity(id) -> vx, vy, omega`, `draw.physicscontacts() -> table`.
-- Управление телом: `draw.physicssetposition(id, x, y[, angle])`, `draw.physicssetvelocity(id, vx, vy[, omega])`, `draw.physicsapplyforce(id, fx, fy)`, `draw.physicsapplyimpulse(id, ix, iy)`.
-- Столкновения: `draw.physicsfilter(id[, category[, mask]]) -> category, mask`, `draw.physicscallback([fn]) -> boolean`, `draw.physicsraycast(x1, y1, x2, y2[, cat[, mask]]) -> id, x, y, nx, ny, t` или `nil`.
-- Соединения: `draw.physicsjoint(kind, a, b[, options]) -> id` (типы `distance`, `spring`, `pin`), `draw.physicsjointremove(id) -> boolean`, `draw.physicsjointcount() -> number`.
+- `body:id() -> number`, `body:alive() -> boolean`;
+- `body:position() -> x, y, angle`;
+- `body:velocity() -> vx, vy, omega`;
+- `body:setPosition(x, y[, angle])`;
+- `body:setVelocity(vx, vy[, omega])`;
+- `body:applyForce(fx, fy)`;
+- `body:applyImpulse(ix, iy)`;
+- `body:filter([category[, mask]]) -> category, mask`;
+- `body:draw([color])`;
+- `body:remove() -> boolean`.
+
+Модуль `draw.physics`:
+
+- `draw.physics.world([gx, gy]) -> gx, gy`;
+- `draw.physics.clear() -> boolean`;
+- `draw.physics.body(shape) -> Body`;
+- `draw.physics.step([dt]) -> contacts`;
+- `draw.physics.draw([color])`;
+- `draw.physics.position(body) -> x, y, angle`;
+- `draw.physics.velocity(body) -> vx, vy, omega`;
+- `draw.physics.setPosition(body, x, y[, angle])`;
+- `draw.physics.setVelocity(body, vx, vy[, omega])`;
+- `draw.physics.applyForce(body, fx, fy)`;
+- `draw.physics.applyImpulse(body, ix, iy)`;
+- `draw.physics.filter(body[, category[, mask]]) -> category, mask`;
+- `draw.physics.remove(body) -> boolean`;
+- `draw.physics.contacts() -> table`;
+- `draw.physics.callback([fn]) -> boolean` — аргументы колбэка `Body`;
+- `draw.physics.joint(kind, a, b[, options]) -> id` — `distance`, `spring`, `pin`;
+- `draw.physics.jointRemove(id) -> boolean`;
+- `draw.physics.raycast(x1, y1, x2, y2[, cat[, mask]]) -> Body, x, y, nx, ny, t` или `nil`;
+- `draw.physics.bodyCount() -> number`;
+- `draw.physics.jointCount() -> number`.
+
+## Звук
+
+`draw.audio` группирует микшер, музыку и каналы:
+
+- `draw.audio.playSample(name, [volume], [speed], [wave])`;
+- `draw.audio.playMusic(name, [volume], [speed], [wave])`;
+- `draw.audio.stopMusic()`, `draw.audio.musicPause([paused])`,
+  `draw.audio.musicPlaying()`, `draw.audio.musicVolume([volume])`;
+- `draw.audio.masterVolume([volume])`;
+- `draw.audio.channelVolume(channel[, volume])`, `draw.audio.channelPan(channel[, pan])`,
+  `draw.audio.stopChannel(channel)`;
+- `draw.audio.listener([x, y, spread])`;
+- `draw.audio.mixerRemove(name)`, `draw.audio.mixerCount()`.
+
+Импорт с `notes`/`melody`/`midi`/`audio` возвращает userdata `Sound`. Методы:
+`sound:play([volume], [speed], [wave])`, `sound:stop()`, `sound:volume([value])`,
+`sound:name()`, `sound:kind()`, `sound:remove()`. Для музыки `loops = 0` означает бесконечный
+повтор, положительное число — число повторов, по умолчанию `1`.
 
 ## Справочник команд
 

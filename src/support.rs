@@ -205,6 +205,49 @@ impl TerminalCell {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct TerminalInput {
+    #[cfg(unix)]
+    saved: Option<libc::termios>,
+}
+
+impl TerminalInput {
+    fn activate(&mut self) {
+        #[cfg(unix)]
+        {
+            if self.saved.is_some() {
+                return;
+            }
+            unsafe {
+                let mut term: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(libc::STDIN_FILENO, &mut term) != 0 {
+                    return;
+                }
+                let original = term;
+                term.c_lflag &= !(libc::ECHO | libc::ICANON);
+                term.c_cc[libc::VMIN] = 0;
+                term.c_cc[libc::VTIME] = 0;
+                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &term) == 0 {
+                    libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+                    self.saved = Some(original);
+                }
+            }
+        }
+    }
+
+    fn restore(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(saved) = self.saved.take() {
+                unsafe {
+                    libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &saved);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Terminal {
     width: usize,
@@ -214,6 +257,7 @@ pub struct Terminal {
     screen_active: bool,
     full_redraw: bool,
     dirty: bool,
+    input: TerminalInput,
 }
 
 impl Terminal {
@@ -227,6 +271,7 @@ impl Terminal {
             screen_active: false,
             full_redraw: true,
             dirty: false,
+            input: TerminalInput::default(),
         }
     }
 
@@ -309,6 +354,7 @@ impl Terminal {
         let mut frame = Vec::with_capacity(256 + self.width.saturating_mul(self.height) * 8);
         let mut result = Ok(());
         if !self.screen_active {
+            self.input.activate();
             result = write!(frame, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
             if result.is_ok() {
                 self.screen_active = true;
@@ -376,14 +422,22 @@ impl Terminal {
 
     pub fn stop(&mut self) -> bool {
         if !self.screen_active {
+            self.input.restore();
             self.dirty = false;
             return true;
         }
         let mut out = std::io::stdout().lock();
         let result = write!(out, "\x1b[0m\x1b[?25h\x1b[?1049l").and_then(|_| out.flush());
+        self.input.restore();
         self.screen_active = false;
         self.dirty = false;
         result.is_ok()
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.input.restore();
     }
 }
 

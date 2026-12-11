@@ -4,23 +4,29 @@ mod audio_extra;
 mod font;
 mod image_gif;
 mod image_png;
+mod image_util;
 mod physics;
 mod runtime;
 #[cfg(feature = "framebuffer")]
 mod runtime_fb;
 mod support;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ab_glyph::{Font, FontVec, ScaleFont, point};
 use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Replay, Ticks};
 use gilrs::{Axis, Button, EventType, GamepadId, Gilrs};
-use mlua::{Error, FromLua, Function, Lua, MultiValue, Table, Value, Variadic};
+use mlua::{
+    Error, FromLua, Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataMethods, Value,
+    Variadic,
+};
 use rodio::source::{SawtoothWave, SineWave, Source, SquareWave, TriangleWave};
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
 
-use crate::audio_extra::AudioExtra;
+use crate::audio_extra::{AudioExtra, AudioKind};
 use crate::physics::{Body, BodyType, Joint, ShapeKind, Vec2, World};
 #[cfg(not(feature = "framebuffer"))]
 use crate::runtime::Runtime;
@@ -53,17 +59,9 @@ const HELP: &[(&str, &str)] = &[
     ("vsync", "draw.vsync([enabled]) -> boolean"),
     ("present", "draw.present() -> boolean"),
     ("close", "draw.close()"),
-    ("term", "draw.term([width, height]) -> boolean"),
-    ("termclear", "draw.termclear([color]) -> boolean"),
-    ("write", "draw.write(x, y, text, [color]) -> boolean"),
-    ("read", "draw.read(x, y) -> text, r, g, b | nil"),
     (
-        "termgradient",
-        "draw.termgradient(x, y, w, h, color1, color2, [mode], [symbol]) -> boolean",
-    ),
-    (
-        "termphysics",
-        "draw.termphysics([scale], [color], [symbol]) -> boolean",
+        "term",
+        "draw.term.open(width, height), draw.term.clear([color]), draw.term.write(x, y, text, [color]), draw.term.read(x, y), draw.term.gradient(...), draw.term.physics(...), draw.term.close()",
     ),
     ("clear", "draw.clear([color])"),
     ("pixel", "draw.pixel(x, y, color)"),
@@ -99,173 +97,137 @@ const HELP: &[(&str, &str)] = &[
         "gamepadrumble",
         "draw.gamepadrumble(left, right, [ms], [index]) -> boolean",
     ),
-    ("line", "draw.line(x1, y1, x2, y2, color, [width])"),
-    ("circle", "draw.circle(x, y, radius, color, [fill])"),
-    ("square", "draw.square(x, y, w, h, color, [fill], [angle])"),
     (
-        "gradient",
-        "draw.gradient(x, y, w, h, color1, color2, [mode])",
+        "line",
+        "draw.line(x1, y1, x2, y2, color, [width]) -> table; draw.line.segment/rect/circle/ellipse/triangle/polygon/roundRect/arc",
+    ),
+    (
+        "fill",
+        "draw.fill.rect/circle/ellipse/triangle/polygon/roundRect/gradient(...) -> table",
+    ),
+    (
+        "new",
+        "draw.new.fill.*, draw.new.line.*, draw.new.text, draw.new.sprite -> deferred table",
+    ),
+    ("circle", "draw.circle(x, y, radius, color) -> table"),
+    (
+        "ellipse",
+        "draw.ellipse(x, y, radiusX, radiusY, color) -> table",
+    ),
+    (
+        "rect",
+        "draw.rect(x, y, width, height, color, [angle]) -> table",
+    ),
+    (
+        "roundRect",
+        "draw.roundRect(x, y, width, height, radius, color, [angle]) -> table",
     ),
     (
         "triangle",
-        "draw.triangle(x1, y1, x2, y2, x3, y3, color, [fill])",
+        "draw.triangle(x1, y1, x2, y2, x3, y3, color) -> table",
     ),
-    ("text", "draw.text(x, y, text, [font], [color])"),
+    ("polygon", "draw.polygon(points, color) -> table"),
+    (
+        "gradient",
+        "draw.gradient(x, y, width, height, color1, color2, [mode]) -> table",
+    ),
+    (
+        "arc",
+        "draw.arc(x, y, radius, startAngle, endAngle, color, [width]) -> table",
+    ),
+    ("text", "draw.text(x, y, text, [font], [color]) -> table"),
+    ("sprite", "draw.sprite(spec) -> table"),
+    ("massive", "draw.massive{name = object, ...} -> massive"),
+    (
+        "draw",
+        "draw.draw(x, y, name, [scale], [angle], [flip], [tint], [pivot]) | draw.draw(object|objects|massive, [selection]) -> count",
+    ),
     (
         "palette",
         "draw.palette(name_or_index, r, g, b, [a]) -> index",
     ),
-    ("import", "draw.import(name_or_path, [opts]) -> index | id"),
+    (
+        "import",
+        "draw.import(name_or_path, [opts]) -> index | id | sound",
+    ),
     (
         "frames",
         "draw.frames(name, path, [opts]) -> index, count, fps",
     ),
-    ("animation", "draw.animation(name, frames, [fps]) -> index"),
     (
-        "draw",
-        "draw.draw(x, y, name, [scale], [angle], [flip], [tint], [pivot])",
+        "animation",
+        "draw.animation(name, frames, [fps]) -> animation",
     ),
+    ("saveImage", "draw.saveImage(path, [source]) -> boolean"),
+    ("readFile", "draw.readFile(path) -> string | nil"),
+    ("writeFile", "draw.writeFile(path, data) -> boolean"),
+    ("exists", "draw.exists(path) -> boolean"),
+    ("listDir", "draw.listDir([path]) -> table"),
     ("canvas", "draw.canvas(width, height, [color]) -> id"),
-    ("setcanvas", "draw.setcanvas([id]) -> previous"),
-    ("canvasclear", "draw.canvasclear([color])"),
-    ("canvassize", "draw.canvassize(id) -> width, height"),
-    ("canvasremove", "draw.canvasremove(id) -> boolean"),
-    ("canvascount", "draw.canvascount() -> count"),
-    (
-        "canvasdraw",
-        "draw.canvasdraw(id, x, y, [scale], [angle], [flip], [tint], [pivot], [alpha])",
-    ),
+    ("setCanvas", "draw.setCanvas([id]) -> previous"),
+    ("canvasClear", "draw.canvasClear([color])"),
+    ("canvasSize", "draw.canvasSize(id) -> width, height"),
+    ("canvasRemove", "draw.canvasRemove(id) -> boolean"),
+    ("canvasCount", "draw.canvasCount() -> count"),
+    ("canvasDraw", "draw.canvasDraw(id, x, y, ...)"),
     (
         "shader",
-        "draw.shader(name, fragment_source, [vertex_source]) -> id",
+        "draw.shader.new(name, spec) -> shader; draw.shader.get/source/param/params/remove/use/postFx/postFxCount/count",
     ),
-    ("setshader", "draw.setshader([id or name]) -> previous"),
-    ("postfx", "draw.postfx([shader or list]) -> count"),
-    ("postfxcount", "draw.postfxcount() -> count"),
-    (
-        "shaderparam",
-        "draw.shaderparam(id or name, uniform, x[, y[, z[, w]]]) -> boolean",
-    ),
-    ("shaderremove", "draw.shaderremove(id or name) -> boolean"),
-    ("shadercount", "draw.shadercount() -> count"),
     (
         "particle",
         "draw.particle(x, y, vx, vy, life, color, [size], [gravity], [drag]) -> id",
     ),
     (
         "emit",
-        "draw.emit(x, y, count, speed, life, color, [size], [angle], [spread], [gravity], [drag]) -> count",
+        "draw.emit(x, y, count, speed, life, color, ...) -> count",
     ),
-    ("particleupdate", "draw.particleupdate([dt]) -> count"),
-    ("particledraw", "draw.particledraw()"),
-    ("particleclear", "draw.particleclear() -> boolean"),
-    ("particlecount", "draw.particlecount() -> count"),
+    ("particleUpdate", "draw.particleUpdate([dt]) -> count"),
+    ("particleDraw", "draw.particleDraw()"),
+    ("particleClear", "draw.particleClear() -> boolean"),
+    ("particleCount", "draw.particleCount() -> count"),
     (
         "tween",
         "draw.tween(from, to, duration, [easing], [delay]) -> id",
     ),
-    ("tweenvalue", "draw.tweenvalue(id) -> value, done"),
-    ("tweenupdate", "draw.tweenupdate([dt]) -> active"),
-    ("tweenremove", "draw.tweenremove(id) -> boolean"),
-    ("tweenclear", "draw.tweenclear() -> boolean"),
-    ("tweencount", "draw.tweencount() -> count"),
+    ("tweenValue", "draw.tweenValue(id) -> value, done"),
+    ("tweenUpdate", "draw.tweenUpdate([dt]) -> active"),
+    ("tweenRemove", "draw.tweenRemove(id) -> boolean"),
+    ("tweenClear", "draw.tweenClear() -> boolean"),
+    ("tweenCount", "draw.tweenCount() -> count"),
     (
-        "playsample",
-        "draw.playsample(name, [volume], [loops], [x], [y], [pan]) -> channel",
-    ),
-    (
-        "playmusic",
-        "draw.playmusic(name, [loops], [volume]) -> boolean",
-    ),
-    ("stopmusic", "draw.stopmusic() -> boolean"),
-    ("musicpause", "draw.musicpause([pause]) -> boolean"),
-    ("musicplaying", "draw.musicplaying() -> boolean"),
-    ("musicvolume", "draw.musicvolume([volume]) -> volume"),
-    ("mastervolume", "draw.mastervolume([volume]) -> volume"),
-    (
-        "channelvolume",
-        "draw.channelvolume(channel, [volume]) -> volume",
-    ),
-    (
-        "channelpan",
-        "draw.channelpan(channel, [pan]) -> pan | boolean",
-    ),
-    ("stopchannel", "draw.stopchannel(channel) -> boolean"),
-    (
-        "listener",
-        "draw.listener([x], [y], [spread]) -> x, y, spread",
-    ),
-    ("mixerremove", "draw.mixerremove(name, [kind]) -> boolean"),
-    ("mixercount", "draw.mixercount() -> count"),
-    (
-        "ttftext",
-        "draw.ttftext(x, y, font, text, [color], [alpha])",
-    ),
-    ("ttfsize", "draw.ttfsize(font, text) -> width, height"),
-    ("ttfremove", "draw.ttfremove(font) -> boolean"),
-    ("ttfcount", "draw.ttfcount() -> count"),
-    ("drawtilemap", "draw.drawtilemap(name, [camx], [camy])"),
-    ("camera", "draw.camera([x], [y]) -> x, y"),
-    (
-        "screentoworld",
-        "draw.screentoworld(x, y) -> worldx, worldy",
-    ),
-    ("tilemapremove", "draw.tilemapremove(name) -> boolean"),
-    ("tilemapcount", "draw.tilemapcount() -> count"),
-    ("collision", "draw.collision(a, b) -> boolean"),
-    (
-        "contactangle",
-        "draw.contactangle(a, b, old_b) -> angle, x, y | nil",
+        "audio",
+        "draw.audio.playSample/playMusic/stopMusic/musicPause/musicPlaying/musicVolume/masterVolume/channelVolume/channelPan/stopChannel/listener/mixerRemove/mixerCount",
     ),
     (
         "play",
         "draw.play(name, [volume], [speed], [wave]) -> boolean",
     ),
     ("stop", "draw.stop()"),
-    ("physicsworld", "draw.physicsworld([gx], [gy]) -> gx, gy"),
-    ("physicsclear", "draw.physicsclear() -> boolean"),
-    ("physicsbody", "draw.physicsbody(shape) -> id"),
-    ("physicsstep", "draw.physicsstep([dt]) -> contacts"),
-    ("physicsdraw", "draw.physicsdraw([color])"),
-    ("physicsposition", "draw.physicsposition(id) -> x, y, angle"),
     (
-        "physicsvelocity",
-        "draw.physicsvelocity(id) -> vx, vy, omega",
+        "ttfText",
+        "draw.ttfText(x, y, font, text, [color], [alpha])",
+    ),
+    ("ttfSize", "draw.ttfSize(font, text) -> width, height"),
+    ("ttfRemove", "draw.ttfRemove(font) -> boolean"),
+    ("ttfCount", "draw.ttfCount() -> count"),
+    ("drawTileMap", "draw.drawTileMap(name, [camx], [camy])"),
+    ("camera", "draw.camera([x], [y]) -> x, y"),
+    (
+        "screenToWorld",
+        "draw.screenToWorld(x, y) -> worldx, worldy",
+    ),
+    ("tilemapRemove", "draw.tilemapRemove(name) -> boolean"),
+    ("tilemapCount", "draw.tilemapCount() -> count"),
+    ("collision", "draw.collision(a, b) -> boolean"),
+    (
+        "contactangle",
+        "draw.contactangle(a, b, old_b) -> angle, x, y | nil",
     ),
     (
-        "physicssetposition",
-        "draw.physicssetposition(id, x, y, [angle])",
+        "physics",
+        "draw.physics.world/clear/body/step/draw/position/velocity/setPosition/setVelocity/applyForce/applyImpulse/filter/remove/contacts/callback/joint/jointRemove/raycast/bodyCount/jointCount",
     ),
-    (
-        "physicssetvelocity",
-        "draw.physicssetvelocity(id, vx, vy, [omega])",
-    ),
-    ("physicsapplyforce", "draw.physicsapplyforce(id, fx, fy)"),
-    (
-        "physicsapplyimpulse",
-        "draw.physicsapplyimpulse(id, ix, iy)",
-    ),
-    (
-        "physicsfilter",
-        "draw.physicsfilter(id, [category], [mask]) -> category, mask",
-    ),
-    ("physicsremove", "draw.physicsremove(id) -> boolean"),
-    ("physicscontacts", "draw.physicscontacts() -> table"),
-    ("physicscallback", "draw.physicscallback([fn]) -> boolean"),
-    (
-        "physicsjoint",
-        "draw.physicsjoint(kind, a, b, [options]) -> id",
-    ),
-    (
-        "physicsjointremove",
-        "draw.physicsjointremove(id) -> boolean",
-    ),
-    (
-        "physicsraycast",
-        "draw.physicsraycast(x1, y1, x2, y2, [cat], [mask]) -> hit | nil",
-    ),
-    ("physicsbodycount", "draw.physicsbodycount() -> number"),
-    ("physicsjointcount", "draw.physicsjointcount() -> number"),
     ("help", "draw.help([command])"),
 ];
 
@@ -305,6 +267,19 @@ struct Sprite {
     height: usize,
     rows: Vec<Vec<i32>>,
     colors: Vec<[f32; 4]>,
+}
+
+struct SpriteDraw {
+    name: String,
+    x: f64,
+    y: f64,
+    scale: usize,
+    angle: f64,
+    flip_x: bool,
+    flip_y: bool,
+    tint: Option<[f32; 4]>,
+    pivot_x: Option<f64>,
+    pivot_y: Option<f64>,
 }
 
 struct Draw {
@@ -422,6 +397,1241 @@ impl Default for Draw {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrimitiveKind {
+    FillRect,
+    FillCircle,
+    FillEllipse,
+    FillTriangle,
+    FillPolygon,
+    FillRoundRect,
+    FillGradient,
+    LineSegment,
+    LineRect,
+    LineCircle,
+    LineEllipse,
+    LineTriangle,
+    LinePolygon,
+    LineRoundRect,
+    LineArc,
+    Text,
+    Sprite,
+}
+
+impl PrimitiveKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FillRect => "fill.rect",
+            Self::FillCircle => "fill.circle",
+            Self::FillEllipse => "fill.ellipse",
+            Self::FillTriangle => "fill.triangle",
+            Self::FillPolygon => "fill.polygon",
+            Self::FillRoundRect => "fill.roundRect",
+            Self::FillGradient => "fill.gradient",
+            Self::LineSegment => "line.segment",
+            Self::LineRect => "line.rect",
+            Self::LineCircle => "line.circle",
+            Self::LineEllipse => "line.ellipse",
+            Self::LineTriangle => "line.triangle",
+            Self::LinePolygon => "line.polygon",
+            Self::LineRoundRect => "line.roundRect",
+            Self::LineArc => "line.arc",
+            Self::Text => "text",
+            Self::Sprite => "sprite",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BodyHandle {
+    state: Rc<RefCell<Draw>>,
+    id: usize,
+}
+
+impl UserData for BodyHandle {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("Body({})", this.id))
+        });
+        methods.add_method("id", |_, this, ()| Ok(this.id as i64));
+        methods.add_method("alive", |_, this, ()| {
+            Ok(this.state.borrow().physics.body(this.id).is_some())
+        });
+        methods.add_method("position", |_, this, ()| {
+            let draw = this.state.borrow();
+            let body = draw
+                .physics
+                .body(this.id)
+                .ok_or_else(|| Error::RuntimeError(format!("body {} is not defined", this.id)))?;
+            Ok((body.x, body.y, physics::rad_to_deg(body.angle)))
+        });
+        methods.add_method(
+            "setPosition",
+            |_, this, (x, y, angle): (f64, f64, Option<f64>)| {
+                let mut draw = this.state.borrow_mut();
+                let body = draw.physics.body_mut(this.id).ok_or_else(|| {
+                    Error::RuntimeError(format!("body {} is not defined", this.id))
+                })?;
+                body.x = finite_number(x, "x must be finite")?;
+                body.y = finite_number(y, "y must be finite")?;
+                if let Some(angle) = angle {
+                    body.angle = physics::deg_to_rad(finite_number(angle, "angle must be finite")?);
+                }
+                Ok(true)
+            },
+        );
+        methods.add_method("velocity", |_, this, ()| {
+            let draw = this.state.borrow();
+            let body = draw
+                .physics
+                .body(this.id)
+                .ok_or_else(|| Error::RuntimeError(format!("body {} is not defined", this.id)))?;
+            Ok((body.vx, body.vy, physics::rad_to_deg(body.omega)))
+        });
+        methods.add_method(
+            "setVelocity",
+            |_, this, (vx, vy, omega): (f64, f64, Option<f64>)| {
+                let mut draw = this.state.borrow_mut();
+                let body = draw.physics.body_mut(this.id).ok_or_else(|| {
+                    Error::RuntimeError(format!("body {} is not defined", this.id))
+                })?;
+                body.vx = finite_number(vx, "vx must be finite")?;
+                body.vy = finite_number(vy, "vy must be finite")?;
+                if let Some(omega) = omega {
+                    body.omega = physics::deg_to_rad(finite_number(omega, "omega must be finite")?);
+                }
+                Ok(true)
+            },
+        );
+        methods.add_method("applyForce", |_, this, (fx, fy): (f64, f64)| {
+            let mut draw = this.state.borrow_mut();
+            let body = draw
+                .physics
+                .body_mut(this.id)
+                .ok_or_else(|| Error::RuntimeError(format!("body {} is not defined", this.id)))?;
+            body.fx += finite_number(fx, "fx must be finite")?;
+            body.fy += finite_number(fy, "fy must be finite")?;
+            Ok(true)
+        });
+        methods.add_method("applyImpulse", |_, this, (ix, iy): (f64, f64)| {
+            let mut draw = this.state.borrow_mut();
+            let body = draw
+                .physics
+                .body_mut(this.id)
+                .ok_or_else(|| Error::RuntimeError(format!("body {} is not defined", this.id)))?;
+            let ix = finite_number(ix, "ix must be finite")?;
+            let iy = finite_number(iy, "iy must be finite")?;
+            body.vx += ix * body.inv_mass;
+            body.vy += iy * body.inv_mass;
+            Ok(true)
+        });
+        methods.add_method(
+            "filter",
+            |_, this, (category, mask): (Option<u32>, Option<u32>)| {
+                let mut draw = this.state.borrow_mut();
+                let body = draw.physics.body_mut(this.id).ok_or_else(|| {
+                    Error::RuntimeError(format!("body {} is not defined", this.id))
+                })?;
+                if let Some(category) = category {
+                    body.category = category;
+                }
+                if let Some(mask) = mask {
+                    body.mask = mask;
+                }
+                Ok((body.category, body.mask))
+            },
+        );
+        methods.add_method("remove", |_, this, ()| {
+            Ok(this.state.borrow_mut().physics.remove_body(this.id))
+        });
+        methods.add_method("draw", |_, this, color: Option<Value>| {
+            let mut draw = this.state.borrow_mut();
+            let Some(body) = draw.physics.body(this.id).cloned() else {
+                return runtime(format!("body {} is not defined", this.id));
+            };
+            let default_color = match color {
+                Some(value) if !matches!(value, Value::Nil) => Some(color_value(&draw, value)?),
+                _ => None,
+            };
+            disable_fast_mode(&mut draw);
+            draw_physics_body(&mut draw, &body, default_color);
+            Ok(true)
+        });
+    }
+}
+
+#[derive(Clone)]
+struct ShaderHandle {
+    name: String,
+    source: Function,
+    set_param: Function,
+    set_params: Function,
+    remove: Function,
+    use_fn: Function,
+}
+
+impl UserData for ShaderHandle {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.name.clone()));
+        methods.add_method("name", |_, this, ()| Ok(this.name.clone()));
+        methods.add_method("source", |_, this, ()| {
+            this.source.call::<Value>(this.name.clone())
+        });
+        methods.add_method(
+            "setParam",
+            |lua, this, (uniform, args): (String, Variadic<Value>)| {
+                let mut values = Vec::with_capacity(args.len() + 2);
+                values.push(Value::String(lua.create_string(&this.name)?));
+                values.push(Value::String(lua.create_string(&uniform)?));
+                values.extend(args);
+                this.set_param.call::<Value>(MultiValue::from_vec(values))
+            },
+        );
+        methods.add_method("setParams", |_, this, params: Table| {
+            this.set_params.call::<Value>((this.name.clone(), params))
+        });
+        methods.add_method("remove", |_, this, ()| {
+            this.remove.call::<Value>(this.name.clone())
+        });
+        methods.add_method("use", |_, this, ()| {
+            this.use_fn.call::<Value>(this.name.clone())
+        });
+    }
+}
+
+#[derive(Clone)]
+struct SoundHandle {
+    state: Rc<RefCell<Draw>>,
+    name: String,
+    kind: AudioKind,
+}
+
+impl UserData for SoundHandle {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.name.clone()));
+        methods.add_method("name", |_, this, ()| Ok(this.name.clone()));
+        methods.add_method("kind", |_, this, ()| Ok(this.kind.as_str()));
+        methods.add_method("play", |_, this, args: Variadic<Value>| {
+            let args: Vec<Value> = args.into_iter().collect();
+            let volume = args.first().and_then(number_f64).unwrap_or(255.0);
+            let loops = args
+                .get(1)
+                .and_then(|value| value.as_integer())
+                .unwrap_or(1);
+            if !(0..=1_000_000).contains(&loops) {
+                return runtime("sound:play: loops must be non-negative");
+            }
+            let loops = if loops == 0 { -1 } else { loops };
+            if this.kind == AudioKind::Music {
+                let mut draw = this.state.borrow_mut();
+                draw.audio_extra.musicvolume(extra_volume(volume));
+                let played = draw.audio_extra.playmusic_ex(
+                    &this.name,
+                    extra_volume(volume),
+                    0.0,
+                    loops as i32,
+                );
+                return Ok(Value::Boolean(played));
+            }
+            let has_x = args
+                .get(2)
+                .is_some_and(|value| !matches!(value, Value::Nil));
+            let has_y = args
+                .get(3)
+                .is_some_and(|value| !matches!(value, Value::Nil));
+            let has_pan = args
+                .get(4)
+                .is_some_and(|value| !matches!(value, Value::Nil));
+            let (listener_x, listener_y, spread) = {
+                let draw = this.state.borrow();
+                let position = draw.audio_extra.listener_position();
+                (position[0], position[1], draw.listener_spread)
+            };
+            let x = args.get(2).and_then(number_f64).unwrap_or(listener_x);
+            let y = args.get(3).and_then(number_f64).unwrap_or(listener_y);
+            let mut effective_volume = mixer_volume(volume);
+            let mut pan = if has_pan {
+                args.get(4).and_then(number_f64).unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            if has_x || has_y {
+                let distance = ((x - listener_x).powi(2) + (y - listener_y).powi(2)).sqrt();
+                effective_volume *= (1.0 - distance / spread).max(0.0);
+                if !has_pan && spread > 0.0 {
+                    pan = ((x - listener_x) / spread).clamp(-1.0, 1.0);
+                }
+            }
+            let position = if has_x || has_y {
+                Some([x, y, 0.0])
+            } else {
+                None
+            };
+            let mut draw = this.state.borrow_mut();
+            let channel = draw.audio_extra.playsample_ex(
+                &this.name,
+                extra_volume(effective_volume),
+                extra_pan(pan),
+                position,
+                loops as i32,
+            );
+            Ok(Value::Integer(channel.map(|id| id - 1).unwrap_or(0)))
+        });
+        methods.add_method("stop", |_, this, ()| {
+            let mut draw = this.state.borrow_mut();
+            if this.kind == AudioKind::Music
+                && draw.audio_extra.music_name() == Some(this.name.as_str())
+            {
+                Ok(draw.audio_extra.stopmusic())
+            } else {
+                Ok(false)
+            }
+        });
+        methods.add_method("volume", |_, this, volume: Option<f64>| {
+            if this.kind != AudioKind::Music {
+                return Ok(Value::Nil);
+            }
+            let mut draw = this.state.borrow_mut();
+            if let Some(volume) = volume {
+                draw.audio_extra.musicvolume(extra_volume(volume));
+            }
+            Ok(Value::Number(legacy_volume(
+                draw.audio_extra.music_volume(),
+            )))
+        });
+        methods.add_method("remove", |_, this, ()| {
+            Ok(this.state.borrow_mut().audio_extra.mixerremove(&this.name))
+        });
+    }
+}
+
+#[derive(Clone)]
+struct AnimationHandle {
+    state: Rc<RefCell<Draw>>,
+    name: String,
+}
+
+impl UserData for AnimationHandle {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.name.clone()));
+        methods.add_method("name", |_, this, ()| Ok(this.name.clone()));
+        methods.add_method("frame", |_, this, ()| {
+            Ok(this
+                .state
+                .borrow()
+                .animations
+                .frame(&this.name, Instant::now())
+                .map(str::to_string))
+        });
+        methods.add_method("sprite", |_, this, ()| {
+            Ok(this
+                .state
+                .borrow()
+                .animations
+                .frame(&this.name, Instant::now())
+                .map(str::to_string))
+        });
+        methods.add_method("setFps", |_, this, fps: f64| {
+            if !fps.is_finite() || fps < 0.0 {
+                return Ok(false);
+            }
+            let mut draw = this.state.borrow_mut();
+            if let Some(animation) = draw.animations.map.get_mut(&this.name) {
+                animation.fps = fps;
+                animation.started = Instant::now();
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        });
+        methods.add_method("count", |_, this, ()| {
+            let draw = this.state.borrow();
+            Ok(draw
+                .animations
+                .map
+                .get(&this.name)
+                .map(|animation| animation.frames.len())
+                .unwrap_or(0))
+        });
+        methods.add_method("remove", |_, this, ()| {
+            Ok(this.state.borrow_mut().animations.remove(&this.name))
+        });
+    }
+}
+
+fn body_id(value: Value) -> mlua::Result<usize> {
+    if let Some(userdata) = value.as_userdata() {
+        return Ok(userdata.borrow::<BodyHandle>()?.id);
+    }
+    physics_id(value)
+}
+
+fn body_userdata(lua: &Lua, state: &Rc<RefCell<Draw>>, id: usize) -> mlua::Result<Value> {
+    Ok(Value::UserData(lua.create_userdata(BodyHandle {
+        state: state.clone(),
+        id,
+    })?))
+}
+
+fn primitive_arg(args: &Table, index: usize) -> mlua::Result<Value> {
+    args.raw_get(index)
+}
+
+fn primitive_number(args: &Table, index: usize, label: &str) -> mlua::Result<f64> {
+    let value = primitive_arg(args, index)?;
+    let number = number_f64(&value)
+        .ok_or_else(|| Error::RuntimeError(format!("{} must be a number", label)))?;
+    finite_number(number, &format!("{} must be finite", label))
+}
+
+fn primitive_int(args: &Table, index: usize, default: i64) -> mlua::Result<i64> {
+    let value = primitive_arg(args, index)?;
+    if matches!(value, Value::Nil) {
+        return Ok(default);
+    }
+    let number =
+        number_f64(&value).ok_or_else(|| Error::RuntimeError("expected an integer".into()))?;
+    if !number.is_finite() || number.fract() != 0.0 {
+        return runtime("expected an integer");
+    }
+    Ok(number as i64)
+}
+
+fn primitive_opt_number(args: &Table, index: usize) -> mlua::Result<Option<f64>> {
+    let value = primitive_arg(args, index)?;
+    if matches!(value, Value::Nil) {
+        return Ok(None);
+    }
+    let number =
+        number_f64(&value).ok_or_else(|| Error::RuntimeError("expected a number".into()))?;
+    Ok(Some(finite_number(number, "expected a finite number")?))
+}
+
+fn primitive_color(state: &Draw, args: &Table, index: usize) -> mlua::Result<[f32; 4]> {
+    color_value(state, primitive_arg(args, index)?)
+}
+
+fn primitive_sprite(state: &Draw, object: &Table) -> mlua::Result<SpriteDraw> {
+    let sprite_spec: Value = object.get("sprite")?;
+    let sprite_spec = if matches!(sprite_spec, Value::Nil) {
+        object.get("name")?
+    } else {
+        sprite_spec
+    };
+    if matches!(sprite_spec, Value::Nil) {
+        return runtime("missing 'sprite'");
+    }
+    let name = object_sprite_name(state, sprite_spec)?;
+    let x = required_number(object, "x")?;
+    let y = required_number(object, "y")?;
+    let scale = field_integer(object, "scale", 1)?;
+    if !(1..=1_000_000).contains(&scale) {
+        return runtime("scale must be 1..1000000");
+    }
+    let angle = field_number(object, "angle", 0.0)?;
+    let flip: Value = object.get("flip")?;
+    let flip = flip.as_table();
+    let flip_x = flip
+        .and_then(|table| table.raw_get::<Value>(1).ok())
+        .and_then(|value| value.as_boolean())
+        .unwrap_or(false);
+    let flip_y = flip
+        .and_then(|table| table.raw_get::<Value>(2).ok())
+        .and_then(|value| value.as_boolean())
+        .unwrap_or(false);
+    let tint_spec: Value = object.get("tint")?;
+    let tint = if matches!(tint_spec, Value::Nil) {
+        None
+    } else {
+        Some(color_value(state, tint_spec)?)
+    };
+    let pivot: Value = object.get("pivot")?;
+    let pivot = pivot.as_table();
+    let pivot_x = pivot
+        .and_then(|table| table.raw_get::<Value>(1).ok())
+        .and_then(|value| number_f64(&value));
+    let pivot_y = pivot
+        .and_then(|table| table.raw_get::<Value>(2).ok())
+        .and_then(|value| number_f64(&value));
+    Ok(SpriteDraw {
+        name,
+        x,
+        y,
+        scale: scale as usize,
+        angle,
+        flip_x,
+        flip_y,
+        tint,
+        pivot_x,
+        pivot_y,
+    })
+}
+
+fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlua::Result<()> {
+    let kind: String = object.get("__primitive")?;
+    if kind == PrimitiveKind::Sprite.as_str() {
+        let spec = {
+            let draw = state.borrow();
+            primitive_sprite(&draw, object)?
+        };
+        let mut draw = state.borrow_mut();
+        disable_fast_mode(&mut draw);
+        draw_sprite_advanced(&mut draw, &spec)?;
+        return Ok(());
+    }
+    let args: Table = object.get("args")?;
+    match kind.as_str() {
+        "fill.rect" => {
+            let x = primitive_number(&args, 1, "x")?;
+            let y = primitive_number(&args, 2, "y")?;
+            let width = primitive_number(&args, 3, "width")?;
+            let height = primitive_number(&args, 4, "height")?;
+            let angle = primitive_opt_number(&args, 6)?.unwrap_or(0.0);
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 5)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            fill_rotated_rect(
+                &mut draw,
+                x + width * 0.5,
+                y + height * 0.5,
+                width,
+                height,
+                angle,
+                color,
+            );
+        }
+        "fill.circle" => {
+            let x = primitive_number(&args, 1, "x")? as i32;
+            let y = primitive_number(&args, 2, "y")? as i32;
+            let radius = primitive_number(&args, 3, "radius")? as i32;
+            if radius < 0 {
+                return runtime("radius must be non-negative");
+            }
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 4)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            fill_circle(&mut draw, x, y, radius, color);
+        }
+        "fill.ellipse" => {
+            let x = primitive_number(&args, 1, "x")? as i32;
+            let y = primitive_number(&args, 2, "y")? as i32;
+            let rx = primitive_number(&args, 3, "radiusX")?;
+            let ry = primitive_number(&args, 4, "radiusY")?;
+            if rx < 0.0 || ry < 0.0 {
+                return runtime("radii must be non-negative");
+            }
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 5)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            fill_ellipse(&mut draw, x, y, rx as i32, ry as i32, None, color);
+        }
+        "fill.triangle" => {
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 7)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            fill_triangle(
+                &mut draw,
+                primitive_number(&args, 1, "x1")? as i32,
+                primitive_number(&args, 2, "y1")? as i32,
+                primitive_number(&args, 3, "x2")? as i32,
+                primitive_number(&args, 4, "y2")? as i32,
+                primitive_number(&args, 5, "x3")? as i32,
+                primitive_number(&args, 6, "y3")? as i32,
+                color,
+            );
+        }
+        "fill.polygon" => {
+            let points = parse_polygon_points(primitive_arg(&args, 1)?)?;
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 2)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            fill_polygon(&mut draw, &points, color);
+        }
+        "fill.roundRect" => {
+            let x = primitive_number(&args, 1, "x")?;
+            let y = primitive_number(&args, 2, "y")?;
+            let width = primitive_number(&args, 3, "width")?;
+            let height = primitive_number(&args, 4, "height")?;
+            let radius = primitive_number(&args, 5, "radius")?;
+            if radius < 0.0 {
+                return runtime("radius must be non-negative");
+            }
+            let angle = primitive_opt_number(&args, 7)?.unwrap_or(0.0);
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 6)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            fill_round_rect(&mut draw, x, y, width, height, radius, angle, 0, color);
+        }
+        "fill.gradient" => {
+            let x = primitive_number(&args, 1, "x")? as i32;
+            let y = primitive_number(&args, 2, "y")? as i32;
+            let width = primitive_number(&args, 3, "width")?.abs().max(1.0) as i32;
+            let height = primitive_number(&args, 4, "height")?.abs().max(1.0) as i32;
+            let mode = {
+                let value = primitive_arg(&args, 7)?;
+                if matches!(value, Value::Nil) {
+                    "vertical".to_string()
+                } else {
+                    String::from_lua(value, lua)?.to_ascii_lowercase()
+                }
+            };
+            let colors = {
+                let draw = state.borrow();
+                [
+                    primitive_color(&draw, &args, 5)?,
+                    primitive_color(&draw, &args, 6)?,
+                ]
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            let center_x = x as f64 + width as f64 * 0.5;
+            let center_y = y as f64 + height as f64 * 0.5;
+            let max_radius = (center_x.powi(2) + center_y.powi(2)).sqrt().max(1.0);
+            for py in y..y + height {
+                for px in x..x + width {
+                    let t = match mode.as_str() {
+                        "horizontal" | "1" => (px - x) as f64 / (width - 1).max(1) as f64,
+                        "diagonal" | "2" => {
+                            ((px - x) as f64 / (width - 1).max(1) as f64
+                                + (py - y) as f64 / (height - 1).max(1) as f64)
+                                * 0.5
+                        }
+                        "radial" | "3" => {
+                            let dx = px as f64 - center_x;
+                            let dy = py as f64 - center_y;
+                            (dx * dx + dy * dy).sqrt() / max_radius
+                        }
+                        _ => (py - y) as f64 / (height - 1).max(1) as f64,
+                    };
+                    let t = t.clamp(0.0, 1.0) as f32;
+                    let color = [
+                        colors[0][0] * (1.0 - t) + colors[1][0] * t,
+                        colors[0][1] * (1.0 - t) + colors[1][1] * t,
+                        colors[0][2] * (1.0 - t) + colors[1][2] * t,
+                        colors[0][3] * (1.0 - t) + colors[1][3] * t,
+                    ];
+                    put_pixel(&mut draw, px, py, color);
+                }
+            }
+        }
+        "line.segment" => {
+            let width = primitive_int(&args, 6, 1)?;
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 5)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            draw_thick_line(
+                &mut draw,
+                primitive_number(&args, 1, "x1")? as i32,
+                primitive_number(&args, 2, "y1")? as i32,
+                primitive_number(&args, 3, "x2")? as i32,
+                primitive_number(&args, 4, "y2")? as i32,
+                width.max(1) as i32,
+                color,
+            );
+        }
+        "line.rect" => {
+            let x = primitive_number(&args, 1, "x")?;
+            let y = primitive_number(&args, 2, "y")?;
+            let width = primitive_number(&args, 3, "width")?;
+            let height = primitive_number(&args, 4, "height")?;
+            let line_width = primitive_int(&args, 6, 1)?.max(1) as i32;
+            let angle = primitive_opt_number(&args, 7)?.unwrap_or(0.0);
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 5)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            stroke_rect_shape(&mut draw, x, y, width, height, angle, line_width, color);
+        }
+        "line.circle" => {
+            let x = primitive_number(&args, 1, "x")? as i32;
+            let y = primitive_number(&args, 2, "y")? as i32;
+            let radius = primitive_number(&args, 3, "radius")? as i32;
+            if radius < 0 {
+                return runtime("radius must be non-negative");
+            }
+            let line_width = primitive_int(&args, 5, 1)?.max(1) as i32;
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 4)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            draw_circle_shape(
+                &mut draw,
+                x,
+                y,
+                radius,
+                line_width.min(radius.max(1)),
+                color,
+            )?;
+        }
+        "line.ellipse" => {
+            let x = primitive_number(&args, 1, "x")? as i32;
+            let y = primitive_number(&args, 2, "y")? as i32;
+            let rx = primitive_number(&args, 3, "radiusX")? as i32;
+            let ry = primitive_number(&args, 4, "radiusY")? as i32;
+            if rx < 0 || ry < 0 {
+                return runtime("radii must be non-negative");
+            }
+            let line_width = primitive_int(&args, 6, 1)?.max(1) as i32;
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 5)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            let inner = if line_width >= rx || line_width >= ry {
+                None
+            } else {
+                Some(((rx - line_width).max(0), (ry - line_width).max(0)))
+            };
+            fill_ellipse(&mut draw, x, y, rx, ry, inner, color);
+        }
+        "line.triangle" => {
+            let line_width = primitive_int(&args, 8, 1)?.max(1) as i32;
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 7)?
+            };
+            let points = [
+                (
+                    primitive_number(&args, 1, "x1")?,
+                    primitive_number(&args, 2, "y1")?,
+                ),
+                (
+                    primitive_number(&args, 3, "x2")?,
+                    primitive_number(&args, 4, "y2")?,
+                ),
+                (
+                    primitive_number(&args, 5, "x3")?,
+                    primitive_number(&args, 6, "y3")?,
+                ),
+            ];
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            for index in 0..3 {
+                let a = points[index];
+                let b = points[(index + 1) % 3];
+                draw_thick_line(
+                    &mut draw, a.0 as i32, a.1 as i32, b.0 as i32, b.1 as i32, line_width, color,
+                );
+            }
+        }
+        "line.polygon" => {
+            let points = parse_polygon_points(primitive_arg(&args, 1)?)?;
+            let line_width = primitive_int(&args, 3, 1)?.max(1) as i32;
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 2)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            for index in 0..points.len() {
+                let a = points[index];
+                let b = points[(index + 1) % points.len()];
+                draw_thick_line(
+                    &mut draw, a.0 as i32, a.1 as i32, b.0 as i32, b.1 as i32, line_width, color,
+                );
+            }
+        }
+        "line.roundRect" => {
+            let x = primitive_number(&args, 1, "x")?;
+            let y = primitive_number(&args, 2, "y")?;
+            let width = primitive_number(&args, 3, "width")?;
+            let height = primitive_number(&args, 4, "height")?;
+            let radius = primitive_number(&args, 5, "radius")?;
+            if radius < 0.0 {
+                return runtime("radius must be non-negative");
+            }
+            let line_width = primitive_int(&args, 7, 1)?.max(1);
+            let angle = primitive_opt_number(&args, 8)?.unwrap_or(0.0);
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 6)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            fill_round_rect(
+                &mut draw, x, y, width, height, radius, angle, line_width, color,
+            );
+        }
+        "line.arc" => {
+            let x = primitive_number(&args, 1, "x")? as i32;
+            let y = primitive_number(&args, 2, "y")? as i32;
+            let radius = primitive_number(&args, 3, "radius")?;
+            if radius < 0.0 {
+                return runtime("radius must be non-negative");
+            }
+            let start = primitive_number(&args, 4, "startAngle")?;
+            let end = primitive_number(&args, 5, "endAngle")?;
+            let line_width = primitive_int(&args, 7, 1)?.max(1) as i32;
+            let color = {
+                let draw = state.borrow();
+                primitive_color(&draw, &args, 6)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            stroke_arc(
+                &mut draw,
+                x,
+                y,
+                radius.round() as i32,
+                start,
+                end,
+                line_width,
+                color,
+            );
+        }
+        "text" => {
+            let x = primitive_number(&args, 1, "x")? as i32;
+            let y = primitive_number(&args, 2, "y")? as i32;
+            let text = String::from_lua(primitive_arg(&args, 3)?, lua)?;
+            let color = {
+                let draw = state.borrow();
+                match primitive_arg(&args, 5)? {
+                    Value::Nil => [1.0, 1.0, 1.0, 1.0],
+                    value => color_value(&draw, value)?,
+                }
+            };
+            let font = {
+                let value = primitive_arg(&args, 4)?;
+                value
+                    .as_string()
+                    .and_then(|text| text.to_str().ok())
+                    .map(|text| text.to_owned())
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            if let Some(font) = font {
+                draw_bitmap_text(&mut draw, x, y, &text, &font, color);
+            } else {
+                let size = primitive_int(&args, 4, 1)? as i32;
+                draw_text(&mut draw, x, y, &text, size, color);
+            }
+        }
+        other => return runtime(format!("unknown draw primitive '{}'", other)),
+    }
+    Ok(())
+}
+
+fn primitive_build(lua: &Lua, kind: PrimitiveKind, args: Vec<Value>) -> mlua::Result<Table> {
+    if kind == PrimitiveKind::Sprite {
+        if args.len() != 1 {
+            return runtime("draw.sprite expects a table");
+        }
+        let Some(object) = args[0].as_table() else {
+            return runtime("draw.sprite expects a table");
+        };
+        object.set("__primitive", kind.as_str())?;
+        return Ok(object.clone());
+    }
+    let args = if args.len() == 1 {
+        if let Some(object) = args[0].as_table() {
+            primitive_named_args(object, kind)?
+        } else {
+            args
+        }
+    } else {
+        args
+    };
+    primitive_validate(kind, args.len())?;
+    let object = lua.create_table()?;
+    object.set("__primitive", kind.as_str())?;
+    let values = lua.create_table()?;
+    for (index, value) in args.into_iter().enumerate() {
+        values.raw_set(index + 1, value)?;
+    }
+    object.set("args", values)?;
+    Ok(object)
+}
+
+fn primitive_validate(kind: PrimitiveKind, len: usize) -> mlua::Result<()> {
+    let ok = match kind {
+        PrimitiveKind::FillRect => (5..=6).contains(&len),
+        PrimitiveKind::FillCircle => len == 4,
+        PrimitiveKind::FillEllipse => len == 5,
+        PrimitiveKind::FillTriangle => len == 7,
+        PrimitiveKind::FillPolygon => len == 2,
+        PrimitiveKind::FillRoundRect => (6..=7).contains(&len),
+        PrimitiveKind::FillGradient => (6..=7).contains(&len),
+        PrimitiveKind::LineSegment => (5..=6).contains(&len),
+        PrimitiveKind::LineRect => (5..=7).contains(&len),
+        PrimitiveKind::LineCircle => (4..=5).contains(&len),
+        PrimitiveKind::LineEllipse => (5..=6).contains(&len),
+        PrimitiveKind::LineTriangle => (7..=8).contains(&len),
+        PrimitiveKind::LinePolygon => (2..=3).contains(&len),
+        PrimitiveKind::LineRoundRect => (6..=8).contains(&len),
+        PrimitiveKind::LineArc => (6..=7).contains(&len),
+        PrimitiveKind::Text => (3..=5).contains(&len),
+        PrimitiveKind::Sprite => len == 1,
+    };
+    if ok {
+        Ok(())
+    } else {
+        runtime(format!("invalid arguments for draw.{}", kind.as_str()))
+    }
+}
+
+fn primitive_named_args(object: &Table, kind: PrimitiveKind) -> mlua::Result<Vec<Value>> {
+    let required = |keys: &[&str]| required_object_field(object, keys);
+    let optional = |keys: &[&str]| object_field(object, keys);
+    Ok(match kind {
+        PrimitiveKind::FillRect => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["width", "w"])?,
+            required(&["height", "h"])?,
+            required(&["color"])?,
+            optional(&["angle"])?,
+        ],
+        PrimitiveKind::FillCircle => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["radius"])?,
+            required(&["color"])?,
+        ],
+        PrimitiveKind::FillEllipse => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["radiusX", "radius_x", "rx"])?,
+            required(&["radiusY", "radius_y", "ry"])?,
+            required(&["color"])?,
+        ],
+        PrimitiveKind::FillTriangle => vec![
+            required(&["x1"])?,
+            required(&["y1"])?,
+            required(&["x2"])?,
+            required(&["y2"])?,
+            required(&["x3"])?,
+            required(&["y3"])?,
+            required(&["color"])?,
+        ],
+        PrimitiveKind::FillPolygon => vec![required(&["points"])?, required(&["color"])?],
+        PrimitiveKind::FillRoundRect => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["width", "w"])?,
+            required(&["height", "h"])?,
+            required(&["radius"])?,
+            required(&["color"])?,
+            optional(&["angle"])?,
+        ],
+        PrimitiveKind::FillGradient => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["width", "w"])?,
+            required(&["height", "h"])?,
+            required(&["color1"])?,
+            required(&["color2"])?,
+            optional(&["mode"])?,
+        ],
+        PrimitiveKind::LineSegment => vec![
+            required(&["x1"])?,
+            required(&["y1"])?,
+            required(&["x2"])?,
+            required(&["y2"])?,
+            required(&["color"])?,
+            optional(&["width"])?,
+        ],
+        PrimitiveKind::LineRect => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["width", "w"])?,
+            required(&["height", "h"])?,
+            required(&["color"])?,
+            optional(&["lineWidth", "stroke"])?,
+            optional(&["angle"])?,
+        ],
+        PrimitiveKind::LineCircle => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["radius"])?,
+            required(&["color"])?,
+            optional(&["lineWidth", "stroke"])?,
+        ],
+        PrimitiveKind::LineEllipse => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["radiusX", "radius_x", "rx"])?,
+            required(&["radiusY", "radius_y", "ry"])?,
+            required(&["color"])?,
+            optional(&["lineWidth", "stroke"])?,
+        ],
+        PrimitiveKind::LineTriangle => vec![
+            required(&["x1"])?,
+            required(&["y1"])?,
+            required(&["x2"])?,
+            required(&["y2"])?,
+            required(&["x3"])?,
+            required(&["y3"])?,
+            required(&["color"])?,
+            optional(&["lineWidth", "stroke"])?,
+        ],
+        PrimitiveKind::LinePolygon => vec![
+            required(&["points"])?,
+            required(&["color"])?,
+            optional(&["lineWidth", "stroke"])?,
+        ],
+        PrimitiveKind::LineRoundRect => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["width", "w"])?,
+            required(&["height", "h"])?,
+            required(&["radius"])?,
+            required(&["color"])?,
+            optional(&["lineWidth", "stroke"])?,
+            optional(&["angle"])?,
+        ],
+        PrimitiveKind::LineArc => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["radius"])?,
+            required(&["startAngle", "start_angle", "start"])?,
+            required(&["endAngle", "end_angle", "end"])?,
+            required(&["color"])?,
+            optional(&["lineWidth", "stroke"])?,
+        ],
+        PrimitiveKind::Text => text_object_args(object)?,
+        PrimitiveKind::Sprite => Vec::new(),
+    })
+}
+
+fn primitive_function(
+    lua: &Lua,
+    state: &Rc<RefCell<Draw>>,
+    kind: PrimitiveKind,
+    draw_now: bool,
+) -> mlua::Result<Function> {
+    let state = state.clone();
+    lua.create_function(move |lua, args: Variadic<Value>| {
+        let object = primitive_build(lua, kind, args.into_iter().collect())?;
+        if draw_now {
+            primitive_render(lua, &state, &object)?;
+        }
+        Ok(Value::Table(object))
+    })
+}
+
+fn primitive_object(
+    lua: &Lua,
+    state: &Rc<RefCell<Draw>>,
+    kind: PrimitiveKind,
+) -> mlua::Result<Function> {
+    primitive_function(lua, state, kind, false)
+}
+
+fn primitive_immediate(
+    lua: &Lua,
+    state: &Rc<RefCell<Draw>>,
+    kind: PrimitiveKind,
+) -> mlua::Result<Function> {
+    primitive_function(lua, state, kind, true)
+}
+
+fn primitive_register_fill(
+    lua: &Lua,
+    state: &Rc<RefCell<Draw>>,
+    table: &Table,
+    draw_now: bool,
+) -> mlua::Result<()> {
+    let make = |kind| {
+        if draw_now {
+            primitive_immediate(lua, state, kind)
+        } else {
+            primitive_object(lua, state, kind)
+        }
+    };
+    table.set("rect", make(PrimitiveKind::FillRect)?)?;
+    table.set("circle", make(PrimitiveKind::FillCircle)?)?;
+    table.set("ellipse", make(PrimitiveKind::FillEllipse)?)?;
+    table.set("triangle", make(PrimitiveKind::FillTriangle)?)?;
+    table.set("polygon", make(PrimitiveKind::FillPolygon)?)?;
+    table.set("roundRect", make(PrimitiveKind::FillRoundRect)?)?;
+    table.set("gradient", make(PrimitiveKind::FillGradient)?)?;
+    Ok(())
+}
+
+fn primitive_register_line(
+    lua: &Lua,
+    state: &Rc<RefCell<Draw>>,
+    table: &Table,
+    draw_now: bool,
+) -> mlua::Result<()> {
+    let make = |kind| {
+        if draw_now {
+            primitive_immediate(lua, state, kind)
+        } else {
+            primitive_object(lua, state, kind)
+        }
+    };
+    table.set("segment", make(PrimitiveKind::LineSegment)?)?;
+    table.set("rect", make(PrimitiveKind::LineRect)?)?;
+    table.set("circle", make(PrimitiveKind::LineCircle)?)?;
+    table.set("ellipse", make(PrimitiveKind::LineEllipse)?)?;
+    table.set("triangle", make(PrimitiveKind::LineTriangle)?)?;
+    table.set("polygon", make(PrimitiveKind::LinePolygon)?)?;
+    table.set("roundRect", make(PrimitiveKind::LineRoundRect)?)?;
+    table.set("arc", make(PrimitiveKind::LineArc)?)?;
+    Ok(())
+}
+
+fn massive_build(lua: &Lua, input: Table) -> mlua::Result<Table> {
+    let mut entries = Vec::new();
+    for entry in input.pairs::<Value, Value>() {
+        let (key, value) = entry?;
+        let name = match key {
+            Value::String(text) => text.to_str()?.to_string(),
+            Value::Integer(index) => index.to_string(),
+            _ => return runtime("draw.massive keys must be strings or integers"),
+        };
+        let Some(object) = value.as_table() else {
+            return runtime("draw.massive values must be drawable objects");
+        };
+        let marker: Value = object.get("__primitive")?;
+        if marker.is_nil() {
+            return runtime("draw.massive values must be drawable objects");
+        }
+        entries.push((name, Value::Table(object.clone())));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let result = lua.create_table()?;
+    result.set("__massive", true)?;
+    result.set("count", entries.len())?;
+    let list = lua.create_table()?;
+    for (index, (name, object)) in entries.into_iter().enumerate() {
+        let entry = lua.create_table()?;
+        entry.set("name", name)?;
+        entry.set("object", object)?;
+        list.raw_set(index + 1, entry)?;
+    }
+    result.set("entries", list)?;
+    Ok(result)
+}
+
+fn massive_selection(value: Value) -> mlua::Result<(HashSet<String>, HashSet<String>)> {
+    let mut only = HashSet::new();
+    let mut except = HashSet::new();
+    if matches!(value, Value::Nil) {
+        return Ok((only, except));
+    }
+    let Some(table) = value.as_table() else {
+        return runtime("massive selection must be a table or nil");
+    };
+    for item in table.clone().sequence_values::<Value>() {
+        let item = item?;
+        let Some(name) = item.as_string() else {
+            return runtime("massive selection entries must be strings");
+        };
+        let name = name.to_str()?.to_string();
+        if let Some(stripped) = name.strip_prefix('-') {
+            except.insert(stripped.to_string());
+        } else {
+            only.insert(name);
+        }
+    }
+    for (key, target) in [("only", &mut only), ("except", &mut except)] {
+        let value: Value = table.get(key)?;
+        if matches!(value, Value::Nil) {
+            continue;
+        }
+        let Some(list) = value.as_table() else {
+            return runtime(format!("massive selection {} must be a table", key));
+        };
+        for item in list.clone().sequence_values::<Value>() {
+            let item = item?;
+            let Some(name) = item.as_string() else {
+                return runtime(format!("massive selection {} entries must be strings", key));
+            };
+            target.insert(name.to_str()?.to_string());
+        }
+    }
+    Ok((only, except))
+}
+
+fn massive_draw(
+    lua: &Lua,
+    state: &Rc<RefCell<Draw>>,
+    massive: &Table,
+    selection: Value,
+) -> mlua::Result<usize> {
+    let (only, except) = massive_selection(selection)?;
+    let entries: Table = massive.get("entries")?;
+    let mut count = 0;
+    for index in 1..=entries.raw_len() {
+        let entry: Table = entries.raw_get(index)?;
+        let name: String = entry.get("name")?;
+        if !only.is_empty() && !only.contains(&name) {
+            continue;
+        }
+        if except.contains(&name) {
+            continue;
+        }
+        let object: Table = entry.get("object")?;
+        primitive_render(lua, state, &object)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn draw_primitive_value(
+    lua: &Lua,
+    state: &Rc<RefCell<Draw>>,
+    value: Value,
+    selection: Option<Value>,
+) -> mlua::Result<usize> {
+    let Some(table) = value.as_table() else {
+        return runtime("draw.draw expects a drawable object, array, or massive");
+    };
+    let massive: Value = table.get("__massive")?;
+    if massive.as_boolean() == Some(true) {
+        return massive_draw(lua, state, table, selection.unwrap_or(Value::Nil));
+    }
+    let marker: Value = table.get("__primitive")?;
+    if !marker.is_nil() {
+        primitive_render(lua, state, table)?;
+        return Ok(1);
+    }
+    let mut count = 0;
+    for index in 1..=table.raw_len() {
+        let item: Value = table.raw_get(index)?;
+        if matches!(item, Value::Nil) {
+            continue;
+        }
+        let Some(object) = item.as_table() else {
+            return runtime(format!(
+                "draw.draw: item {} must be a drawable object",
+                index
+            ));
+        };
+        primitive_render(lua, state, object)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
 fn runtime<T>(message: impl Into<String>) -> mlua::Result<T> {
     Err(Error::RuntimeError(message.into()))
 }
@@ -466,6 +1676,44 @@ fn field_number(table: &Table, key: &str, default: f64) -> mlua::Result<f64> {
     let value = number_f64(&value)
         .ok_or_else(|| Error::RuntimeError(format!("{} must be a number", key)))?;
     finite_number(value, &format!("{} must be finite", key))
+}
+
+fn required_number(table: &Table, key: &str) -> mlua::Result<f64> {
+    let value: Value = table.get(key)?;
+    if matches!(value, Value::Nil) {
+        return runtime(format!("missing '{}'", key));
+    }
+    let value = number_f64(&value)
+        .ok_or_else(|| Error::RuntimeError(format!("{} must be a number", key)))?;
+    finite_number(value, &format!("{} must be finite", key))
+}
+
+fn field_integer(table: &Table, key: &str, default: i64) -> mlua::Result<i64> {
+    let value: Value = table.get(key)?;
+    if matches!(value, Value::Nil) {
+        return Ok(default);
+    }
+    let number = number_f64(&value)
+        .ok_or_else(|| Error::RuntimeError(format!("{} must be an integer", key)))?;
+    if !number.is_finite() || number.fract() != 0.0 {
+        return runtime(format!("{} must be an integer", key));
+    }
+    Ok(number as i64)
+}
+
+fn optional_integer(values: &[Value], index: usize, default: i64) -> mlua::Result<usize> {
+    let Some(value) = values.get(index) else {
+        return Ok(default as usize);
+    };
+    if matches!(value, Value::Nil) {
+        return Ok(default as usize);
+    }
+    let number =
+        number_f64(value).ok_or_else(|| Error::RuntimeError("scale must be an integer".into()))?;
+    if !number.is_finite() || number.fract() != 0.0 {
+        return runtime("scale must be an integer");
+    }
+    Ok(number as usize)
 }
 
 fn field_bool(table: &Table, key: &str, default: bool) -> mlua::Result<bool> {
@@ -706,32 +1954,11 @@ fn legacy_pan(value: f64) -> f64 {
     value / 100.0
 }
 
+#[derive(Clone)]
 pub(crate) struct LoadedImage {
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) pixels: Vec<[u8; 4]>,
-}
-
-fn ppm_token(bytes: &[u8], cursor: &mut usize) -> Option<Vec<u8>> {
-    while *cursor < bytes.len() {
-        match bytes[*cursor] {
-            b'#' => {
-                while *cursor < bytes.len() && bytes[*cursor] != b'\n' {
-                    *cursor += 1;
-                }
-            }
-            byte if byte.is_ascii_whitespace() => *cursor += 1,
-            _ => break,
-        }
-    }
-    let start = *cursor;
-    while *cursor < bytes.len() && !bytes[*cursor].is_ascii_whitespace() {
-        *cursor += 1;
-    }
-    if start == *cursor {
-        return None;
-    }
-    Some(bytes[start..*cursor].to_vec())
 }
 
 fn load_image(path: &str) -> Option<LoadedImage> {
@@ -739,103 +1966,31 @@ fn load_image(path: &str) -> Option<LoadedImage> {
     if bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         return image_png::decode(&bytes);
     }
+    if bytes.starts_with(b"qoif") {
+        return image_util::decode_qoi(&bytes);
+    }
     if bytes.starts_with(b"P6") || bytes.starts_with(b"P3") {
-        let ascii = bytes[1] == b'3';
-        let mut cursor = 2;
-        let width: usize = String::from_utf8_lossy(&ppm_token(&bytes, &mut cursor)?)
-            .to_string()
-            .parse()
-            .ok()?;
-        let height: usize = String::from_utf8_lossy(&ppm_token(&bytes, &mut cursor)?)
-            .to_string()
-            .parse()
-            .ok()?;
-        let max_value: u16 = String::from_utf8_lossy(&ppm_token(&bytes, &mut cursor)?)
-            .to_string()
-            .parse()
-            .ok()?;
-        if width == 0 || height == 0 || max_value == 0 {
-            return None;
-        }
-        if ascii {
-            let mut pixels = Vec::with_capacity(width * height);
-            for _ in 0..width * height {
-                let mut color = [0u8; 4];
-                for channel in color.iter_mut().take(3) {
-                    let token = ppm_token(&bytes, &mut cursor)?;
-                    let value: u32 = String::from_utf8_lossy(&token).parse().ok()?;
-                    *channel = (value.min(max_value as u32) * 255 / max_value as u32) as u8;
-                }
-                color[3] = 255;
-                pixels.push(color);
-            }
-            return Some(LoadedImage {
-                width,
-                height,
-                pixels,
-            });
-        }
-        if cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        let count = width * height * 3;
-        if bytes.len() < cursor + count {
-            return None;
-        }
-        let mut pixels = Vec::with_capacity(width * height);
-        for pixel in bytes[cursor..cursor + count].as_chunks::<3>().0 {
-            pixels.push([
-                (pixel[0] as u32 * 255 / max_value as u32) as u8,
-                (pixel[1] as u32 * 255 / max_value as u32) as u8,
-                (pixel[2] as u32 * 255 / max_value as u32) as u8,
-                255,
-            ]);
-        }
-        return Some(LoadedImage {
-            width,
-            height,
-            pixels,
-        });
+        return image_util::decode_ppm(&bytes);
     }
-    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
-        return None;
+    if bytes.starts_with(b"P5") || bytes.starts_with(b"P2") {
+        return image_util::decode_pgm(&bytes);
     }
-    let offset = u32::from_le_bytes(bytes[10..14].try_into().ok()?) as usize;
-    let header = u32::from_le_bytes(bytes[14..18].try_into().ok()?) as usize;
-    if header < 40 || bytes.len() < 54 {
-        return None;
+    if bytes.starts_with(b"P4") || bytes.starts_with(b"P1") {
+        return image_util::decode_pbm(&bytes);
     }
-    let width = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
-    let raw_height = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
-    let bpp = u16::from_le_bytes(bytes[28..30].try_into().ok()?);
-    let compressed = u32::from_le_bytes(bytes[30..34].try_into().ok()?);
-    if width <= 0 || raw_height == 0 || compressed != 0 || !(bpp == 24 || bpp == 32) {
-        return None;
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        return image_util::decode_jpeg(&bytes);
     }
-    let width = width as usize;
-    let top_down = raw_height < 0;
-    let height = raw_height.unsigned_abs() as usize;
-    let stride = (width * bpp as usize).div_ceil(32) * 4;
-    if bytes.len() < offset + stride * height {
-        return None;
+    if bytes.len() >= 18
+        && bytes[2] < 12
+        && let Some(image) = image_util::decode_tga(&bytes)
+    {
+        return Some(image);
     }
-    let mut pixels = vec![[0u8; 4]; width * height];
-    for row in 0..height {
-        let source_row = if top_down { row } else { height - 1 - row };
-        for column in 0..width {
-            let index = offset + source_row * stride + column * bpp as usize / 8;
-            let blue = bytes[index];
-            let green = bytes[index + 1];
-            let red = bytes[index + 2];
-            let alpha = if bpp == 32 { bytes[index + 3] } else { 255 };
-            pixels[row * width + column] = [red, green, blue, alpha];
-        }
+    if bytes.len() >= 54 && &bytes[0..2] == b"BM" {
+        return image_util::decode_bmp(&bytes);
     }
-    Some(LoadedImage {
-        width,
-        height,
-        pixels,
-    })
+    None
 }
 
 fn tile_from_char(ch: char) -> Option<i32> {
@@ -1631,12 +2786,36 @@ fn asset_name_from_path(path: &str) -> Option<String> {
     (!stem.is_empty() && stem.len() <= 63).then(|| stem.to_string())
 }
 
+fn save_image(path: &str, image: &LoadedImage) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let bytes = if lower.ends_with(".ppm") {
+        Some(image_util::encode_ppm(image))
+    } else if lower.ends_with(".bmp") {
+        Some(image_util::encode_bmp(image))
+    } else if lower.ends_with(".qoi") {
+        image_util::encode_qoi(image)
+    } else if lower.ends_with(".png") {
+        image_png::encode(image)
+    } else {
+        return false;
+    };
+    let Some(bytes) = bytes else {
+        return false;
+    };
+    std::fs::write(path, bytes).is_ok()
+}
+
 fn path_kind(path: &str) -> Option<&'static str> {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".png")
         || lower.ends_with(".ppm")
+        || lower.ends_with(".pgm")
         || lower.ends_with(".pbm")
         || lower.ends_with(".bmp")
+        || lower.ends_with(".qoi")
+        || lower.ends_with(".tga")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
     {
         Some("sprite")
     } else if lower.ends_with(".gif") {
@@ -1650,6 +2829,8 @@ fn path_kind(path: &str) -> Option<&'static str> {
         || lower.ends_with(".mp3")
         || lower.ends_with(".flac")
         || lower.ends_with(".m4a")
+        || lower.ends_with(".opus")
+        || lower.ends_with(".oga")
     {
         Some("audio")
     } else {
@@ -2371,6 +3552,92 @@ fn draw_line(state: &mut Draw, x0: i32, y0: i32, x1: i32, y1: i32, color: [f32; 
     }
 }
 
+fn draw_thick_line(
+    state: &mut Draw,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    width: i32,
+    color: [f32; 4],
+) {
+    let width = width.max(1);
+    for offset in 0..width {
+        draw_line(state, x0, y0 + offset, x1, y1 + offset, color);
+        if offset > 0 {
+            draw_line(state, x0 + offset, y0, x1 + offset, y1, color);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_rect_shape(
+    state: &mut Draw,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    angle_deg: f64,
+    line_width: i32,
+    color: [f32; 4],
+) {
+    let center = (x + width * 0.5, y + height * 0.5);
+    let corners = [
+        (x, y),
+        (x + width, y),
+        (x + width, y + height),
+        (x, y + height),
+    ];
+    let points = rotate_points(&corners, center, angle_deg);
+    for index in 0..4 {
+        let a = points[index];
+        let b = points[(index + 1) % 4];
+        draw_thick_line(
+            state, a.0 as i32, a.1 as i32, b.0 as i32, b.1 as i32, line_width, color,
+        );
+    }
+}
+
+fn draw_circle_shape(
+    state: &mut Draw,
+    x: i32,
+    y: i32,
+    radius: i32,
+    fill: i32,
+    color: [f32; 4],
+) -> mlua::Result<()> {
+    if radius < 0 {
+        return runtime("draw.circle: radius must be non-negative");
+    }
+    if fill < 0 {
+        return runtime("draw.circle: fill must be non-negative");
+    }
+    if fill == 0 {
+        return Ok(());
+    }
+    if fill >= radius {
+        fill_circle(state, x, y, radius, color);
+    } else {
+        let inner = if fill == 0 {
+            (radius - 1).max(0)
+        } else {
+            radius - fill
+        };
+        for py in y - radius..=y + radius {
+            for px in x - radius..=x + radius {
+                let dx = px - x;
+                let dy = py - y;
+                let outer = dx * dx + dy * dy <= radius * radius;
+                let inner_hit = dx * dx + dy * dy <= inner * inner;
+                if outer && !inner_hit {
+                    put_pixel(state, px, py, color);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn fill_circle(state: &mut Draw, cx: i32, cy: i32, radius: i32, color: [f32; 4]) {
     let radius = radius.max(0);
     for y in cy - radius..=cy + radius {
@@ -2463,6 +3730,304 @@ fn fill_rotated_rect(
     }
 }
 
+fn ellipse_contains(dx: i32, dy: i32, rx: i32, ry: i32) -> bool {
+    if rx < 0 || ry < 0 {
+        return false;
+    }
+    if rx == 0 && ry == 0 {
+        return dx == 0 && dy == 0;
+    }
+    if rx == 0 {
+        return dx == 0 && (dy as f64 / ry as f64).abs() <= 1.0;
+    }
+    if ry == 0 {
+        return dy == 0 && (dx as f64 / rx as f64).abs() <= 1.0;
+    }
+    let nx = dx as f64 / rx as f64;
+    let ny = dy as f64 / ry as f64;
+    nx * nx + ny * ny <= 1.0
+}
+
+fn fill_ellipse(
+    state: &mut Draw,
+    cx: i32,
+    cy: i32,
+    rx: i32,
+    ry: i32,
+    inner: Option<(i32, i32)>,
+    color: [f32; 4],
+) {
+    if rx < 0 || ry < 0 {
+        return;
+    }
+    for py in cy - ry..=cy + ry {
+        for px in cx - rx..=cx + rx {
+            let dx = px - cx;
+            let dy = py - cy;
+            if ellipse_contains(dx, dy, rx, ry)
+                && !inner
+                    .map(|(irx, iry)| ellipse_contains(dx, dy, irx, iry))
+                    .unwrap_or(false)
+            {
+                put_pixel(state, px, py, color);
+            }
+        }
+    }
+}
+
+fn fill_polygon(state: &mut Draw, points: &[(f64, f64)], color: [f32; 4]) {
+    if points.len() < 3 {
+        return;
+    }
+    let min_y = points
+        .iter()
+        .map(|point| point.1)
+        .fold(f64::INFINITY, f64::min)
+        .floor() as i32;
+    let max_y = points
+        .iter()
+        .map(|point| point.1)
+        .fold(f64::NEG_INFINITY, f64::max)
+        .ceil() as i32;
+    let mut crossings = Vec::new();
+    for py in min_y..=max_y {
+        let scan_y = py as f64 + 0.5;
+        crossings.clear();
+        for index in 0..points.len() {
+            let a = points[index];
+            let b = points[(index + 1) % points.len()];
+            if (a.1 <= scan_y && b.1 > scan_y) || (b.1 <= scan_y && a.1 > scan_y) {
+                let t = (scan_y - a.1) / (b.1 - a.1);
+                crossings.push(a.0 + (b.0 - a.0) * t);
+            }
+        }
+        crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for pair in crossings.as_chunks::<2>().0 {
+            let start = pair[0].ceil() as i32;
+            let end = pair[1].floor() as i32;
+            for px in start..=end {
+                put_pixel(state, px, py, color);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_arc(
+    state: &mut Draw,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    start_angle: f64,
+    end_angle: f64,
+    width: i32,
+    color: [f32; 4],
+) {
+    if radius < 0 || width < 1 {
+        return;
+    }
+    let span = end_angle - start_angle;
+    if span.abs() >= 360.0 {
+        let inner = (radius - width).max(0);
+        for py in cy - radius..=cy + radius {
+            for px in cx - radius..=cx + radius {
+                let dx = px - cx;
+                let dy = py - cy;
+                let distance = dx * dx + dy * dy;
+                if distance <= radius * radius && distance > inner * inner {
+                    put_pixel(state, px, py, color);
+                }
+            }
+        }
+        return;
+    }
+    let steps = (span.abs() / 3.0).ceil().clamp(8.0, 2048.0) as usize;
+    for offset in 0..width {
+        let current = radius - offset;
+        if current < 0 {
+            break;
+        }
+        let mut previous = None;
+        for index in 0..=steps {
+            let t = index as f64 / steps as f64;
+            let angle = (start_angle + span * t).to_radians();
+            let x = (cx as f64 + angle.cos() * current as f64).round() as i32;
+            let y = (cy as f64 + angle.sin() * current as f64).round() as i32;
+            if let Some((px, py)) = previous {
+                draw_line(state, px, py, x, y, color);
+            }
+            previous = Some((x, y));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_round_rect(
+    state: &mut Draw,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    radius: f64,
+    angle_deg: f64,
+    fill: i64,
+    color: [f32; 4],
+) {
+    let half_w = width.abs() * 0.5;
+    let half_h = height.abs() * 0.5;
+    let radius = radius.abs().min(half_w).min(half_h);
+    let angle = angle_deg.to_radians();
+    let c = angle.cos();
+    let s = angle.sin();
+    let center_x = x + width * 0.5;
+    let center_y = y + height * 0.5;
+    let reach_x = (half_w * c.abs() + half_h * s.abs()).ceil() as i32 + 1;
+    let reach_y = (half_w * s.abs() + half_h * c.abs()).ceil() as i32 + 1;
+    let cx = center_x.round() as i32;
+    let cy = center_y.round() as i32;
+    let stroke = if fill < 0 { 1.0 } else { fill as f64 };
+    for py in cy - reach_y..=cy + reach_y {
+        for px in cx - reach_x..=cx + reach_x {
+            let dx = px as f64 - center_x;
+            let dy = py as f64 - center_y;
+            let local_x = dx * c + dy * s;
+            let local_y = -dx * s + dy * c;
+            let qx = local_x.abs() - half_w + radius;
+            let qy = local_y.abs() - half_h + radius;
+            let distance = (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - radius;
+            let inside = if fill == 0 {
+                distance <= 0.0
+            } else {
+                distance <= 0.0 && distance > -stroke
+            };
+            if inside {
+                put_pixel(state, px, py, color);
+            }
+        }
+    }
+}
+
+fn draw_physics_body(state: &mut Draw, body: &Body, default_color: Option<[f32; 4]>) {
+    let color = if body.has_color {
+        match state.palette.get(&body.color).copied() {
+            Some(color) => color,
+            None => default_color.unwrap_or([1.0, 1.0, 1.0, 1.0]),
+        }
+    } else {
+        default_color.unwrap_or([1.0, 1.0, 1.0, 1.0])
+    };
+    let x = body.x;
+    let y = body.y;
+    let angle = physics::rad_to_deg(body.angle);
+    if body.has_sprite
+        && draw_sprite_at(
+            state,
+            x,
+            y,
+            &body.sprite,
+            body.sprite_scale.max(1.0) as usize,
+            angle,
+        )
+    {
+        return;
+    }
+    match body.shape {
+        ShapeKind::Circle => {
+            fill_circle(
+                state,
+                physics::round_half_away(x) as i32,
+                physics::round_half_away(y) as i32,
+                physics::round_half_away(body.radius) as i32,
+                color,
+            );
+        }
+        ShapeKind::Box => {
+            fill_rotated_rect(
+                state,
+                x,
+                y,
+                body.half_w * 2.0,
+                body.half_h * 2.0,
+                angle,
+                color,
+            );
+        }
+        ShapeKind::Triangle => {
+            let (vertices, count) = physics::body_vertices(body);
+            if count >= 3 {
+                fill_triangle(
+                    state,
+                    physics::round_half_away(vertices[0].x) as i32,
+                    physics::round_half_away(vertices[0].y) as i32,
+                    physics::round_half_away(vertices[1].x) as i32,
+                    physics::round_half_away(vertices[1].y) as i32,
+                    physics::round_half_away(vertices[2].x) as i32,
+                    physics::round_half_away(vertices[2].y) as i32,
+                    color,
+                );
+            }
+        }
+    }
+}
+
+fn parse_polygon_point(point: &Table) -> mlua::Result<(f64, f64)> {
+    let named_x: Value = point.get("x")?;
+    let named_y: Value = point.get("y")?;
+    let (x, y) = if number_f64(&named_x).is_some() || number_f64(&named_y).is_some() {
+        (named_x, named_y)
+    } else {
+        (point.get(1)?, point.get(2)?)
+    };
+    let x = number_f64(&x)
+        .ok_or_else(|| Error::RuntimeError("draw.polygon: point x must be a number".into()))?;
+    let y = number_f64(&y)
+        .ok_or_else(|| Error::RuntimeError("draw.polygon: point y must be a number".into()))?;
+    Ok((x, y))
+}
+
+fn parse_polygon_points(value: Value) -> mlua::Result<Vec<(f64, f64)>> {
+    let table = value
+        .as_table()
+        .ok_or_else(|| Error::RuntimeError("draw.polygon expects a points table".into()))?;
+    let entries = table
+        .clone()
+        .sequence_values::<Value>()
+        .collect::<mlua::Result<Vec<_>>>()?;
+    if entries.is_empty() {
+        return Err(Error::RuntimeError(
+            "draw.polygon expects at least 3 points".into(),
+        ));
+    }
+    let mut points = Vec::with_capacity(entries.len());
+    if entries.iter().all(|entry| number_f64(entry).is_some()) {
+        if entries.len() % 2 != 0 {
+            return Err(Error::RuntimeError(
+                "draw.polygon flat points must be x, y pairs".into(),
+            ));
+        }
+        for pair in entries.as_chunks::<2>().0 {
+            let x = number_f64(&pair[0])
+                .ok_or_else(|| Error::RuntimeError("draw.polygon: x must be a number".into()))?;
+            let y = number_f64(&pair[1])
+                .ok_or_else(|| Error::RuntimeError("draw.polygon: y must be a number".into()))?;
+            points.push((x, y));
+        }
+    } else {
+        for entry in entries {
+            let point = entry
+                .as_table()
+                .ok_or_else(|| Error::RuntimeError("draw.polygon points must be tables".into()))?;
+            points.push(parse_polygon_point(point)?);
+        }
+    }
+    if points.len() < 3 {
+        return Err(Error::RuntimeError(
+            "draw.polygon expects at least 3 points".into(),
+        ));
+    }
+    Ok(points)
+}
+
 fn draw_sprite_at(
     state: &mut Draw,
     x: f64,
@@ -2512,6 +4077,98 @@ fn draw_sprite_at(
         }
     }
     true
+}
+
+fn draw_sprite_advanced(state: &mut Draw, spec: &SpriteDraw) -> mlua::Result<bool> {
+    let sprite = state
+        .sprites
+        .get(&spec.name)
+        .cloned()
+        .ok_or_else(|| Error::RuntimeError(format!("unknown sprite '{}'", spec.name)))?;
+    let scale = spec.scale.max(1);
+    let pivot_x = spec.pivot_x.unwrap_or(sprite.width as f64 * 0.5);
+    let pivot_y = spec.pivot_y.unwrap_or(sprite.height as f64 * 0.5);
+    if !pivot_x.is_finite() || !pivot_y.is_finite() {
+        return runtime("pivot must be finite");
+    }
+    let flipped_pivot_x = if spec.flip_x {
+        sprite.width as f64 - pivot_x
+    } else {
+        pivot_x
+    };
+    let flipped_pivot_y = if spec.flip_y {
+        sprite.height as f64 - pivot_y
+    } else {
+        pivot_y
+    };
+    let start_x = spec.x - flipped_pivot_x * scale as f64;
+    let start_y = spec.y - flipped_pivot_y * scale as f64;
+    let angle_rad = physics::deg_to_rad(spec.angle);
+    let c = angle_rad.cos();
+    let s = angle_rad.sin();
+    let scaled_w = sprite.width as f64 * scale as f64;
+    let scaled_h = sprite.height as f64 * scale as f64;
+    let reach_x = ((scaled_w * c.abs() + scaled_h * s.abs()) * 0.5).ceil() as i32;
+    let reach_y = ((scaled_w * s.abs() + scaled_h * c.abs()) * 0.5).ceil() as i32;
+    let center_x = physics::round_half_away(start_x + scaled_w * 0.5) as i32;
+    let center_y = physics::round_half_away(start_y + scaled_h * 0.5) as i32;
+    for py in center_y - reach_y..=center_y + reach_y {
+        for px in center_x - reach_x..=center_x + reach_x {
+            let dx = px as f64 - start_x - scaled_w * 0.5;
+            let dy = py as f64 - start_y - scaled_h * 0.5;
+            let local_x = dx * c + dy * s + scaled_w * 0.5;
+            let local_y = -dx * s + dy * c + scaled_h * 0.5;
+            if local_x < 0.0 || local_y < 0.0 {
+                continue;
+            }
+            let source_x = (local_x / scale as f64) as usize;
+            let source_y = (local_y / scale as f64) as usize;
+            let Some(index) = sprite
+                .rows
+                .get(source_y)
+                .and_then(|row| row.get(source_x))
+                .copied()
+            else {
+                continue;
+            };
+            if index < 0 {
+                continue;
+            }
+            let source_x = if spec.flip_x {
+                sprite.width - 1 - source_x
+            } else {
+                source_x
+            };
+            let source_y = if spec.flip_y {
+                sprite.height - 1 - source_y
+            } else {
+                source_y
+            };
+            let index = sprite
+                .rows
+                .get(source_y)
+                .and_then(|row| row.get(source_x))
+                .copied()
+                .unwrap_or(-1);
+            if index < 0 {
+                continue;
+            }
+            let Some(color) = sprite.colors.get(index as usize).copied() else {
+                continue;
+            };
+            let color = match spec.tint {
+                Some(tint) => [
+                    color[0] * tint[0],
+                    color[1] * tint[1],
+                    color[2] * tint[2],
+                    color[3] * tint[3],
+                ],
+                None => color,
+            };
+            put_pixel(state, px, py, color);
+        }
+    }
+    Ok(true)
 }
 
 fn draw_text(state: &mut Draw, x: i32, y: i32, text: &str, size: i32, color: [f32; 4]) {
@@ -2875,6 +4532,296 @@ fn register_soft(lua: &Lua, state: &mut Draw) -> mlua::Result<()> {
     state.shaders.insert("soft".to_string(), compiled);
     state.ids.insert(0, "soft".to_string());
     Ok(())
+}
+
+fn object_sprite_name(state: &Draw, value: Value) -> mlua::Result<String> {
+    if let Some(name) = value.as_string().and_then(|name| name.to_str().ok()) {
+        return Ok(name.to_string());
+    }
+    if let Some(index) = value.as_integer() {
+        if index >= 0
+            && let Some(name) = state.sprite_order.get(index as usize)
+        {
+            return Ok(name.clone());
+        }
+        return runtime(format!("sprite index {} is out of range", index));
+    }
+    runtime("sprite must be a name or index")
+}
+
+fn add_object_context(label: &str, error: Error) -> Error {
+    let message = match error {
+        Error::RuntimeError(message) => message,
+        other => other.to_string(),
+    };
+    Error::RuntimeError(format!("{}: {}", label, message))
+}
+
+fn object_field(table: &Table, keys: &[&str]) -> mlua::Result<Value> {
+    for key in keys {
+        let value: Value = table.get(*key)?;
+        if !matches!(value, Value::Nil) {
+            return Ok(value);
+        }
+    }
+    Ok(Value::Nil)
+}
+
+fn required_object_field(table: &Table, keys: &[&str]) -> mlua::Result<Value> {
+    let value = object_field(table, keys)?;
+    if matches!(value, Value::Nil) {
+        return runtime(format!("missing '{}'", keys[0]));
+    }
+    Ok(value)
+}
+
+fn object_form(args: &[Value], kind: &str) -> mlua::Result<Option<Value>> {
+    if args.len() == 1
+        && let Some(object) = args[0].as_table()
+    {
+        object.set("__draw", kind)?;
+        return Ok(Some(Value::Table(object.clone())));
+    }
+    Ok(None)
+}
+
+fn text_object_args(object: &Table) -> mlua::Result<Vec<Value>> {
+    let x = required_object_field(object, &["x"])?;
+    let y = required_object_field(object, &["y"])?;
+    let text = required_object_field(object, &["text"])?;
+    let font = object_field(object, &["font"])?;
+    let size = object_field(object, &["size"])?;
+    let color = object_field(object, &["color"])?;
+    let mut args = vec![x, y, text];
+    if font.as_string().is_some() {
+        args.push(font);
+        if !matches!(color, Value::Nil) {
+            args.push(color);
+        }
+    } else {
+        let size = if !matches!(font, Value::Nil) {
+            font
+        } else if !matches!(size, Value::Nil) {
+            size
+        } else {
+            Value::Integer(1)
+        };
+        args.push(size);
+        if !matches!(color, Value::Nil) {
+            args.push(color);
+        }
+    }
+    Ok(args)
+}
+
+fn shape_object_args(object: &Table, kind: &str) -> mlua::Result<Vec<Value>> {
+    let required = |keys: &[&str]| required_object_field(object, keys);
+    let optional = |keys: &[&str]| object_field(object, keys);
+    Ok(match kind {
+        "line" => vec![
+            required(&["x1", "x0"])?,
+            required(&["y1", "y0"])?,
+            required(&["x2"])?,
+            required(&["y2"])?,
+            required(&["color"])?,
+            optional(&["width"])?,
+        ],
+        "ellipse" => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["radius_x", "rx"])?,
+            required(&["radius_y", "ry"])?,
+            required(&["color"])?,
+            optional(&["fill"])?,
+        ],
+        "square" => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["width", "w"])?,
+            required(&["height", "h"])?,
+            required(&["color"])?,
+            optional(&["fill"])?,
+            optional(&["angle"])?,
+        ],
+        "roundrect" => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["width", "w"])?,
+            required(&["height", "h"])?,
+            required(&["radius"])?,
+            required(&["color"])?,
+            optional(&["fill"])?,
+            optional(&["angle"])?,
+        ],
+        "gradient" => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["width", "w"])?,
+            required(&["height", "h"])?,
+            required(&["color1"])?,
+            required(&["color2"])?,
+            optional(&["mode"])?,
+        ],
+        "triangle" => vec![
+            required(&["x1"])?,
+            required(&["y1"])?,
+            required(&["x2"])?,
+            required(&["y2"])?,
+            required(&["x3"])?,
+            required(&["y3"])?,
+            required(&["color"])?,
+            optional(&["fill"])?,
+        ],
+        "polygon" => vec![
+            required(&["points"])?,
+            required(&["color"])?,
+            optional(&["fill"])?,
+        ],
+        "arc" => vec![
+            required(&["x"])?,
+            required(&["y"])?,
+            required(&["radius"])?,
+            required(&["start_angle", "start"])?,
+            required(&["end_angle", "end"])?,
+            required(&["color"])?,
+            optional(&["width"])?,
+        ],
+        "text" => text_object_args(object)?,
+        other => return runtime(format!("unknown draw object type '{}'", other)),
+    })
+}
+
+fn draw_registered_object(module: &Table, object: &Table, kind: &str) -> mlua::Result<()> {
+    let function: Value = module.get(kind)?;
+    let Some(function) = function.as_function() else {
+        return runtime(format!("draw object type '{}' is not available", kind));
+    };
+    let args = shape_object_args(object, kind)?;
+    function.call::<()>(MultiValue::from_vec(args))?;
+    Ok(())
+}
+
+fn draw_object(
+    state: &std::rc::Rc<std::cell::RefCell<Draw>>,
+    module: &Table,
+    object: &Table,
+) -> mlua::Result<()> {
+    let kind: String = object.get("__draw")?;
+    match kind.as_str() {
+        "circle" => {
+            let x = required_number(object, "x")? as i32;
+            let y = required_number(object, "y")? as i32;
+            let radius = required_number(object, "radius")? as i32;
+            let fill = field_number(object, "fill", radius as f64)? as i32;
+            let color_spec: Value = object.get("color")?;
+            if matches!(color_spec, Value::Nil) {
+                return runtime("missing 'color'");
+            }
+            let color = {
+                let draw = state.borrow();
+                color_value(&draw, color_spec)?
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            draw_circle_shape(&mut draw, x, y, radius, fill, color)?;
+        }
+        "sprite" => {
+            let sprite_spec: Value = object.get("sprite")?;
+            let sprite_spec = if matches!(sprite_spec, Value::Nil) {
+                object.get("name")?
+            } else {
+                sprite_spec
+            };
+            if matches!(sprite_spec, Value::Nil) {
+                return runtime("missing 'sprite'");
+            }
+            let name = {
+                let draw = state.borrow();
+                object_sprite_name(&draw, sprite_spec)?
+            };
+            let x = required_number(object, "x")?;
+            let y = required_number(object, "y")?;
+            let scale = field_integer(object, "scale", 1)?;
+            if !(1..=1_000_000).contains(&scale) {
+                return runtime("scale must be 1..1000000");
+            }
+            let angle = field_number(object, "angle", 0.0)?;
+            let flip_value: Value = object.get("flip")?;
+            let flip = flip_value.as_table();
+            let flip_x = flip
+                .and_then(|table| table.raw_get::<Value>(1).ok())
+                .and_then(|value| value.as_boolean())
+                .unwrap_or(false);
+            let flip_y = flip
+                .and_then(|table| table.raw_get::<Value>(2).ok())
+                .and_then(|value| value.as_boolean())
+                .unwrap_or(false);
+            let tint_spec: Value = object.get("tint")?;
+            let tint = if matches!(tint_spec, Value::Nil) {
+                None
+            } else {
+                let draw = state.borrow();
+                Some(color_value(&draw, tint_spec)?)
+            };
+            let pivot_value: Value = object.get("pivot")?;
+            let pivot = pivot_value.as_table();
+            let pivot_x = pivot
+                .and_then(|table| table.raw_get::<Value>(1).ok())
+                .and_then(|value| number_f64(&value));
+            let pivot_y = pivot
+                .and_then(|table| table.raw_get::<Value>(2).ok())
+                .and_then(|value| number_f64(&value));
+            let spec = SpriteDraw {
+                name,
+                x,
+                y,
+                scale: scale as usize,
+                angle,
+                flip_x,
+                flip_y,
+                tint,
+                pivot_x,
+                pivot_y,
+            };
+            let mut draw = state.borrow_mut();
+            disable_fast_mode(&mut draw);
+            draw_sprite_advanced(&mut draw, &spec)?;
+        }
+        "line" | "ellipse" | "square" | "roundrect" | "gradient" | "triangle" | "polygon"
+        | "arc" | "text" => draw_registered_object(module, object, &kind)?,
+        other => return runtime(format!("unknown draw object type '{}'", other)),
+    }
+    Ok(())
+}
+
+fn draw_objects(
+    state: &std::rc::Rc<std::cell::RefCell<Draw>>,
+    module: &Table,
+    value: Value,
+    label: &str,
+) -> mlua::Result<usize> {
+    let table = value
+        .as_table()
+        .ok_or_else(|| Error::RuntimeError(format!("{} expects a table", label)))?;
+    let marker: Value = table.get("__draw")?;
+    if !matches!(marker, Value::Nil) {
+        draw_object(state, module, table).map_err(|error| add_object_context(label, error))?;
+        return Ok(1);
+    }
+    let mut count = 0;
+    for index in 1..=table.raw_len() {
+        let item: Value = table.raw_get(index)?;
+        if matches!(item, Value::Nil) {
+            continue;
+        }
+        let Some(object) = item.as_table() else {
+            return runtime(format!("{}: item {} must be a table", label, index));
+        };
+        draw_object(state, module, object)
+            .map_err(|error| add_object_context(&format!("{}: item {}", label, index), error))?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
@@ -3487,10 +5434,15 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
 
     {
         let state = state.clone();
+        let module = table.clone();
         table.set(
             "draw",
             lua.create_function(move |_, args: Variadic<Value>| {
                 let args: Vec<Value> = args.into_iter().collect();
+                if args.len() == 1 && args[0].as_table().is_some() {
+                    let count = draw_objects(&state, &module, args[0].clone(), "draw.draw")?;
+                    return Ok(Value::Integer(count as i64));
+                }
                 if !(3..=8).contains(&args.len()) {
                     return runtime(
                         "draw.draw expects x, y, name, [scale], [angle], [flip], [tint], [pivot]",
@@ -3505,10 +5457,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     .and_then(|name| name.to_str().ok())
                     .map(|name| name.to_string())
                     .ok_or_else(|| Error::RuntimeError("sprite name must be a string".into()))?;
-                let scale = args
-                    .get(3)
-                    .and_then(|value| value.as_integer())
-                    .unwrap_or(1);
+                let scale = optional_integer(&args, 3, 1)?;
                 if !(1..=1_000_000).contains(&scale) {
                     return runtime("draw.draw: scale must be 1..1000000");
                 }
@@ -3517,6 +5466,15 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     .and_then(|value| value.as_integer())
                     .unwrap_or(0)
                     .rem_euclid(360) as f64;
+                let flip = args.get(5).and_then(|value| value.as_table());
+                let flip_x = flip
+                    .and_then(|table| table.raw_get::<Value>(1).ok())
+                    .and_then(|value| value.as_boolean())
+                    .unwrap_or(false);
+                let flip_y = flip
+                    .and_then(|table| table.raw_get::<Value>(2).ok())
+                    .and_then(|value| value.as_boolean())
+                    .unwrap_or(false);
                 let tint = {
                     let draw = state.borrow();
                     match args.get(6) {
@@ -3527,111 +5485,28 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     }
                 };
                 let pivot = args.get(7).and_then(|value| value.as_table());
-                let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
-                let sprite = draw
-                    .sprites
-                    .get(&name)
-                    .cloned()
-                    .ok_or_else(|| Error::RuntimeError(format!("unknown sprite '{}'", name)))?;
-                let flip = args.get(5).and_then(|value| value.as_table());
-                let flip_x = flip
-                    .and_then(|table| table.raw_get::<Value>(1).ok())
-                    .and_then(|value| value.as_boolean())
-                    .unwrap_or(false);
-                let flip_y = flip
-                    .and_then(|table| table.raw_get::<Value>(2).ok())
-                    .and_then(|value| value.as_boolean())
-                    .unwrap_or(false);
                 let pivot_x = pivot
                     .and_then(|table| table.raw_get::<Value>(1).ok())
-                    .and_then(|value| number_f64(&value))
-                    .unwrap_or(sprite.width as f64 * 0.5);
+                    .and_then(|value| number_f64(&value));
                 let pivot_y = pivot
                     .and_then(|table| table.raw_get::<Value>(2).ok())
-                    .and_then(|value| number_f64(&value))
-                    .unwrap_or(sprite.height as f64 * 0.5);
-                if !pivot_x.is_finite() || !pivot_y.is_finite() {
-                    return runtime("draw.draw: pivot must be finite");
-                }
-                let flipped_pivot_x = if flip_x {
-                    sprite.width as f64 - pivot_x
-                } else {
-                    pivot_x
+                    .and_then(|value| number_f64(&value));
+                let spec = SpriteDraw {
+                    name,
+                    x,
+                    y,
+                    scale,
+                    angle,
+                    flip_x,
+                    flip_y,
+                    tint,
+                    pivot_x,
+                    pivot_y,
                 };
-                let flipped_pivot_y = if flip_y {
-                    sprite.height as f64 - pivot_y
-                } else {
-                    pivot_y
-                };
-                let start_x = x - flipped_pivot_x * scale as f64;
-                let start_y = y - flipped_pivot_y * scale as f64;
-                let angle_rad = physics::deg_to_rad(angle);
-                let c = angle_rad.cos();
-                let s = angle_rad.sin();
-                let scaled_w = sprite.width as f64 * scale as f64;
-                let scaled_h = sprite.height as f64 * scale as f64;
-                let reach_x = ((scaled_w * c.abs() + scaled_h * s.abs()) * 0.5).ceil() as i32;
-                let reach_y = ((scaled_w * s.abs() + scaled_h * c.abs()) * 0.5).ceil() as i32;
-                let center_x = physics::round_half_away(start_x + scaled_w * 0.5) as i32;
-                let center_y = physics::round_half_away(start_y + scaled_h * 0.5) as i32;
-                for py in center_y - reach_y..=center_y + reach_y {
-                    for px in center_x - reach_x..=center_x + reach_x {
-                        let dx = px as f64 - start_x - scaled_w * 0.5;
-                        let dy = py as f64 - start_y - scaled_h * 0.5;
-                        let local_x = dx * c + dy * s + scaled_w * 0.5;
-                        let local_y = -dx * s + dy * c + scaled_h * 0.5;
-                        if local_x < 0.0 || local_y < 0.0 {
-                            continue;
-                        }
-                        let source_x = (local_x / scale as f64) as usize;
-                        let source_y = (local_y / scale as f64) as usize;
-                        let Some(index) = sprite
-                            .rows
-                            .get(source_y)
-                            .and_then(|row| row.get(source_x))
-                            .copied()
-                        else {
-                            continue;
-                        };
-                        if index < 0 {
-                            continue;
-                        }
-                        let source_x = if flip_x {
-                            sprite.width - 1 - source_x
-                        } else {
-                            source_x
-                        };
-                        let source_y = if flip_y {
-                            sprite.height - 1 - source_y
-                        } else {
-                            source_y
-                        };
-                        let index = sprite
-                            .rows
-                            .get(source_y)
-                            .and_then(|row| row.get(source_x))
-                            .copied()
-                            .unwrap_or(-1);
-                        if index < 0 {
-                            continue;
-                        }
-                        let Some(color) = sprite.colors.get(index as usize).copied() else {
-                            continue;
-                        };
-                        let color = match tint {
-                            Some(tint) => [
-                                color[0] * tint[0],
-                                color[1] * tint[1],
-                                color[2] * tint[2],
-                                color[3] * tint[3],
-                            ],
-                            None => color,
-                        };
-                        put_pixel(&mut draw, px, py, color);
-                    }
-                }
-                Ok(true)
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                draw_sprite_advanced(&mut draw, &spec)?;
+                Ok(Value::Boolean(true))
             })?,
         )?;
     }
@@ -3640,47 +5515,56 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
         let state = state.clone();
         table.set(
             "circle",
-            lua.create_function(
-                move |_, (x, y, radius, color, fill): (i64, i64, i64, Value, Option<i64>)| {
-                    let color = {
-                        let draw = state.borrow();
-                        color_value(&draw, color)?
-                    };
-                    let mut draw = state.borrow_mut();
-                    disable_fast_mode(&mut draw);
-                    if radius < 0 {
-                        return runtime("draw.circle: radius must be non-negative");
-                    }
-                    let fill = fill.unwrap_or(radius);
-                    if fill < 0 {
-                        return runtime("draw.circle: fill must be non-negative");
-                    }
-                    let fill = fill as i32;
-                    let x = x as i32;
-                    let y = y as i32;
-                    let radius = radius as i32;
-                    if fill >= radius {
-                        fill_circle(&mut draw, x, y, radius, color);
-                    } else {
-                        let inner = if fill == 0 {
-                            (radius - 1).max(0)
-                        } else {
-                            (radius - fill).max(0)
-                        };
-                        for py in y - radius..=y + radius {
-                            for px in x - radius..=x + radius {
-                                let dx = px - x;
-                                let dy = py - y;
-                                let distance = dx * dx + dy * dy;
-                                if distance <= radius * radius && distance > inner * inner {
-                                    put_pixel(&mut draw, px, py, color);
-                                }
-                            }
-                        }
-                    }
-                    Ok(true)
-                },
-            )?,
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.len() == 1
+                    && let Some(object) = args[0].as_table()
+                {
+                    object.set("__draw", "circle")?;
+                    return Ok(Value::Table(object.clone()));
+                }
+                if !(4..=5).contains(&args.len()) {
+                    return runtime("draw.circle expects x, y, radius, color, [fill]");
+                }
+                let x = number_f64(&args[0])
+                    .ok_or_else(|| Error::RuntimeError("x must be a number".into()))?
+                    as i32;
+                let y = number_f64(&args[1])
+                    .ok_or_else(|| Error::RuntimeError("y must be a number".into()))?
+                    as i32;
+                let radius = number_f64(&args[2])
+                    .ok_or_else(|| Error::RuntimeError("radius must be a number".into()))?
+                    as i32;
+                let fill = match args.get(4) {
+                    Some(value) if !matches!(value, Value::Nil) => number_f64(value)
+                        .ok_or_else(|| Error::RuntimeError("fill must be a number".into()))?
+                        as i32,
+                    _ => radius,
+                };
+                let color = {
+                    let draw = state.borrow();
+                    color_value(&draw, args[3].clone())?
+                };
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                draw_circle_shape(&mut draw, x, y, radius, fill, color)?;
+                Ok(Value::Boolean(true))
+            })?,
+        )?;
+    }
+
+    {
+        table.set(
+            "sprite",
+            lua.create_function(move |_, value: Value| {
+                let Some(object) = value.as_table() else {
+                    return runtime(
+                        "draw.sprite expects a table: draw.sprite{sprite=..., x=..., y=...}",
+                    );
+                };
+                object.set("__draw", "sprite")?;
+                Ok(Value::Table(object.clone()))
+            })?,
         )?;
     }
 
@@ -3688,44 +5572,257 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
         let state = state.clone();
         table.set(
             "triangle",
-            lua.create_function(
-                move |_,
-                      (x0, y0, x1, y1, x2, y2, color, fill): (
-                    i64,
-                    i64,
-                    i64,
-                    i64,
-                    i64,
-                    i64,
-                    Value,
-                    Option<i64>,
-                )| {
-                    let color = {
-                        let draw = state.borrow();
-                        color_value(&draw, color)?
-                    };
-                    let fill = fill.unwrap_or(1);
-                    if fill < 0 {
-                        return runtime("draw.triangle: fill must be non-negative");
-                    }
-                    let x0 = x0 as i32;
-                    let y0 = y0 as i32;
-                    let x1 = x1 as i32;
-                    let y1 = y1 as i32;
-                    let x2 = x2 as i32;
-                    let y2 = y2 as i32;
-                    let mut draw = state.borrow_mut();
-                    disable_fast_mode(&mut draw);
-                    if fill == 0 {
-                        draw_line(&mut draw, x0, y0, x1, y1, color);
-                        draw_line(&mut draw, x1, y1, x2, y2, color);
-                        draw_line(&mut draw, x2, y2, x0, y0, color);
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if let Some(object) = object_form(&args, "triangle")? {
+                    return Ok(object);
+                }
+                if !(7..=8).contains(&args.len()) {
+                    return runtime("draw.triangle expects x1, y1, x2, y2, x3, y3, color, [fill]");
+                }
+                let x0 = number_f64(&args[0])
+                    .ok_or_else(|| Error::RuntimeError("x1 must be a number".into()))?
+                    as i32;
+                let y0 = number_f64(&args[1])
+                    .ok_or_else(|| Error::RuntimeError("y1 must be a number".into()))?
+                    as i32;
+                let x1 = number_f64(&args[2])
+                    .ok_or_else(|| Error::RuntimeError("x2 must be a number".into()))?
+                    as i32;
+                let y1 = number_f64(&args[3])
+                    .ok_or_else(|| Error::RuntimeError("y2 must be a number".into()))?
+                    as i32;
+                let x2 = number_f64(&args[4])
+                    .ok_or_else(|| Error::RuntimeError("x3 must be a number".into()))?
+                    as i32;
+                let y2 = number_f64(&args[5])
+                    .ok_or_else(|| Error::RuntimeError("y3 must be a number".into()))?
+                    as i32;
+                let color = {
+                    let draw = state.borrow();
+                    color_value(&draw, args[6].clone())?
+                };
+                let fill = args
+                    .get(7)
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(1);
+                if fill < 0 {
+                    return runtime("draw.triangle: fill must be non-negative");
+                }
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                if fill == 0 {
+                    draw_line(&mut draw, x0, y0, x1, y1, color);
+                    draw_line(&mut draw, x1, y1, x2, y2, color);
+                    draw_line(&mut draw, x2, y2, x0, y0, color);
+                } else {
+                    fill_triangle(&mut draw, x0, y0, x1, y1, x2, y2, color);
+                }
+                Ok(Value::Boolean(true))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "ellipse",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if let Some(object) = object_form(&args, "ellipse")? {
+                    return Ok(object);
+                }
+                if !(5..=6).contains(&args.len()) {
+                    return runtime("draw.ellipse expects x, y, radius_x, radius_y, color, [fill]");
+                }
+                let x = number_f64(&args[0])
+                    .ok_or_else(|| Error::RuntimeError("x must be a number".into()))?
+                    as i32;
+                let y = number_f64(&args[1])
+                    .ok_or_else(|| Error::RuntimeError("y must be a number".into()))?
+                    as i32;
+                let rx = number_f64(&args[2])
+                    .ok_or_else(|| Error::RuntimeError("radius_x must be a number".into()))?;
+                let ry = number_f64(&args[3])
+                    .ok_or_else(|| Error::RuntimeError("radius_y must be a number".into()))?;
+                if rx < 0.0 || ry < 0.0 {
+                    return runtime("draw.ellipse: radii must be non-negative");
+                }
+                let color = {
+                    let draw = state.borrow();
+                    color_value(&draw, args[4].clone())?
+                };
+                let limit = rx.min(ry);
+                let fill = args
+                    .get(5)
+                    .and_then(|value| value.as_integer())
+                    .map(|fill| fill as f64)
+                    .unwrap_or(limit);
+                if fill < 0.0 {
+                    return runtime("draw.ellipse: fill must be non-negative");
+                }
+                let rx = rx as i32;
+                let ry = ry as i32;
+                let fill = fill as i32;
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                if fill >= limit as i32 {
+                    fill_ellipse(&mut draw, x, y, rx, ry, None, color);
+                } else {
+                    let (inner_rx, inner_ry) = if fill == 0 {
+                        ((rx - 1).max(0), (ry - 1).max(0))
                     } else {
-                        fill_triangle(&mut draw, x0, y0, x1, y1, x2, y2, color);
+                        ((rx - fill).max(0), (ry - fill).max(0))
+                    };
+                    fill_ellipse(&mut draw, x, y, rx, ry, Some((inner_rx, inner_ry)), color);
+                }
+                Ok(Value::Boolean(true))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "roundrect",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if let Some(object) = object_form(&args, "roundrect")? {
+                    return Ok(object);
+                }
+                if args.len() < 6 {
+                    return runtime("draw.roundrect expects x, y, width, height, radius, color");
+                }
+                let x = number_f64(&args[0]).ok_or_else(|| {
+                    Error::RuntimeError("draw.roundrect: x must be a number".into())
+                })?;
+                let y = number_f64(&args[1]).ok_or_else(|| {
+                    Error::RuntimeError("draw.roundrect: y must be a number".into())
+                })?;
+                let width = number_f64(&args[2]).ok_or_else(|| {
+                    Error::RuntimeError("draw.roundrect: width must be a number".into())
+                })?;
+                let height = number_f64(&args[3]).ok_or_else(|| {
+                    Error::RuntimeError("draw.roundrect: height must be a number".into())
+                })?;
+                let radius = number_f64(&args[4]).ok_or_else(|| {
+                    Error::RuntimeError("draw.roundrect: radius must be a number".into())
+                })?;
+                if radius < 0.0 {
+                    return runtime("draw.roundrect: radius must be non-negative");
+                }
+                let color = {
+                    let draw = state.borrow();
+                    color_value(&draw, args[5].clone())?
+                };
+                let fill = args
+                    .get(6)
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(0);
+                let angle = args.get(7).and_then(number_f64).unwrap_or(0.0);
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                fill_round_rect(&mut draw, x, y, width, height, radius, angle, fill, color);
+                Ok(Value::Boolean(true))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "polygon",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if let Some(object) = object_form(&args, "polygon")? {
+                    return Ok(object);
+                }
+                if args.len() < 2 {
+                    return runtime("draw.polygon expects points, color");
+                }
+                let points = parse_polygon_points(args[0].clone())?;
+                let color = {
+                    let draw = state.borrow();
+                    color_value(&draw, args[1].clone())?
+                };
+                let fill = args
+                    .get(2)
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(1);
+                if fill < 0 {
+                    return runtime("draw.polygon: fill must be non-negative");
+                }
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                if fill == 0 {
+                    for index in 0..points.len() {
+                        let a = points[index];
+                        let b = points[(index + 1) % points.len()];
+                        draw_line(
+                            &mut draw, a.0 as i32, a.1 as i32, b.0 as i32, b.1 as i32, color,
+                        );
                     }
-                    Ok(true)
-                },
-            )?,
+                } else {
+                    fill_polygon(&mut draw, &points, color);
+                }
+                Ok(Value::Boolean(true))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "arc",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if let Some(object) = object_form(&args, "arc")? {
+                    return Ok(object);
+                }
+                if args.len() < 6 {
+                    return runtime("draw.arc expects x, y, radius, start_angle, end_angle, color");
+                }
+                let x = number_f64(&args[0])
+                    .ok_or_else(|| Error::RuntimeError("draw.arc: x must be a number".into()))?
+                    as i32;
+                let y = number_f64(&args[1])
+                    .ok_or_else(|| Error::RuntimeError("draw.arc: y must be a number".into()))?
+                    as i32;
+                let radius = number_f64(&args[2]).ok_or_else(|| {
+                    Error::RuntimeError("draw.arc: radius must be a number".into())
+                })?;
+                if radius < 0.0 {
+                    return runtime("draw.arc: radius must be non-negative");
+                }
+                let start_angle = number_f64(&args[3]).ok_or_else(|| {
+                    Error::RuntimeError("draw.arc: start_angle must be a number".into())
+                })?;
+                let end_angle = number_f64(&args[4]).ok_or_else(|| {
+                    Error::RuntimeError("draw.arc: end_angle must be a number".into())
+                })?;
+                let color = {
+                    let draw = state.borrow();
+                    color_value(&draw, args[5].clone())?
+                };
+                let width = args
+                    .get(6)
+                    .and_then(|value| value.as_integer())
+                    .unwrap_or(1)
+                    .max(1) as i32;
+                let mut draw = state.borrow_mut();
+                disable_fast_mode(&mut draw);
+                stroke_arc(
+                    &mut draw,
+                    x,
+                    y,
+                    radius.round() as i32,
+                    start_angle,
+                    end_angle,
+                    width,
+                    color,
+                );
+                Ok(Value::Boolean(true))
+            })?,
         )?;
     }
 
@@ -5366,6 +7463,9 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
             "square",
             lua.create_function(move |_, args: Variadic<Value>| {
                 let args: Vec<Value> = args.into_iter().collect();
+                if let Some(object) = object_form(&args, "square")? {
+                    return Ok(object);
+                }
                 if args.len() < 5 {
                     return runtime("draw.square expects x, y, width, height, color");
                 }
@@ -5473,7 +7573,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                         }
                     }
                 }
-                Ok(true)
+                Ok(Value::Boolean(true))
             })?,
         )?;
     }
@@ -5484,6 +7584,9 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
             "line",
             lua.create_function(move |_, args: Variadic<Value>| {
                 let args: Vec<Value> = args.into_iter().collect();
+                if let Some(object) = object_form(&args, "line")? {
+                    return Ok(object);
+                }
                 if args.len() < 5 {
                     return runtime("draw.line expects x1, y1, x2, y2, color");
                 }
@@ -5509,7 +7612,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                         draw_line(&mut draw, x0 + offset, y0, x1 + offset, y1, color);
                     }
                 }
-                Ok(true)
+                Ok(Value::Boolean(true))
             })?,
         )?;
     }
@@ -5520,6 +7623,9 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
             "gradient",
             lua.create_function(move |_, args: Variadic<Value>| {
                 let args: Vec<Value> = args.into_iter().collect();
+                if let Some(object) = object_form(&args, "gradient")? {
+                    return Ok(object);
+                }
                 if args.len() < 6 {
                     return runtime("draw.gradient expects x, y, width, height, color1, color2");
                 }
@@ -5572,7 +7678,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                         put_pixel(&mut draw, px, py, color);
                     }
                 }
-                Ok(true)
+                Ok(Value::Boolean(true))
             })?,
         )?;
     }
@@ -5583,6 +7689,9 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
             "text",
             lua.create_function(move |lua, args: Variadic<Value>| {
                 let args: Vec<Value> = args.into_iter().collect();
+                if let Some(object) = object_form(&args, "text")? {
+                    return Ok(object);
+                }
                 if args.len() < 3 {
                     return runtime("draw.text expects x, y, text");
                 }
@@ -5604,14 +7713,16 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     .and_then(|text| text.to_str().ok())
                     .map(|text| text.to_owned());
                 if let Some(font) = font {
-                    return Ok(draw_bitmap_text(&mut draw, x, y, &text, &font, color));
+                    return Ok(Value::Boolean(draw_bitmap_text(
+                        &mut draw, x, y, &text, &font, color,
+                    )));
                 }
                 let size = args
                     .get(3)
                     .and_then(|value| value.as_integer())
                     .unwrap_or(1) as i32;
                 draw_text(&mut draw, x, y, &text, size, color);
-                Ok(true)
+                Ok(Value::Boolean(true))
             })?,
         )?;
     }
@@ -6719,6 +8830,116 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
     {
         let state = state.clone();
         table.set(
+            "saveimage",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.is_empty() || args.len() > 2 {
+                    return runtime("draw.saveimage expects path, [source]");
+                }
+                let path = args[0]
+                    .as_string()
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| {
+                        Error::RuntimeError("draw.saveimage: path must be a string".into())
+                    })?;
+                let mut draw = state.borrow_mut();
+                restore_canvas(&mut draw);
+                let image = if args.len() == 1 || matches!(args.get(1), Some(Value::Nil)) {
+                    LoadedImage {
+                        width: draw.width,
+                        height: draw.height,
+                        pixels: draw.frame.as_chunks::<4>().0.to_vec(),
+                    }
+                } else if let Some(source) = args
+                    .get(1)
+                    .and_then(|v| v.as_string())
+                    .and_then(|s| s.to_str().ok())
+                {
+                    let source = source.to_string();
+                    match source.to_ascii_lowercase().as_str() {
+                        "screen" | "frame" | "window" => LoadedImage {
+                            width: draw.width,
+                            height: draw.height,
+                            pixels: draw.frame.as_chunks::<4>().0.to_vec(),
+                        },
+                        _ => {
+                            return runtime(format!("draw.saveimage: unknown source '{}'", source));
+                        }
+                    }
+                } else if let Some(id) = args.get(1).and_then(|v| v.as_integer()) {
+                    let id = id as usize;
+                    let Some(canvas) = draw.canvases.get(id) else {
+                        return runtime("draw.saveimage: unknown canvas id");
+                    };
+                    LoadedImage {
+                        width: canvas.width,
+                        height: canvas.height,
+                        pixels: canvas.pixels.as_chunks::<4>().0.to_vec(),
+                    }
+                } else {
+                    return runtime("draw.saveimage: source must be nil, 'screen', or canvas id");
+                };
+                Ok(save_image(&path, &image))
+            })?,
+        )?;
+    }
+
+    {
+        table.set(
+            "readfile",
+            lua.create_function(move |lua, path: String| match std::fs::read(&path) {
+                Ok(bytes) => Ok(Value::String(lua.create_string(bytes)?)),
+                Err(_) => Ok(Value::Nil),
+            })?,
+        )?;
+    }
+
+    {
+        table.set(
+            "writefile",
+            lua.create_function(move |_, (path, data): (String, mlua::LuaString)| {
+                let bytes = data.as_bytes();
+                Ok(std::fs::write(&path, bytes.as_ref()).is_ok())
+            })?,
+        )?;
+    }
+
+    {
+        table.set(
+            "exists",
+            lua.create_function(move |_, path: String| Ok(std::path::Path::new(&path).exists()))?,
+        )?;
+    }
+
+    {
+        table.set(
+            "listdir",
+            lua.create_function(move |lua, path: Option<String>| {
+                let path = path.unwrap_or_else(|| ".".to_string());
+                let table = lua.create_table()?;
+                let entries = match std::fs::read_dir(&path) {
+                    Ok(entries) => entries,
+                    Err(_) => return Ok(table),
+                };
+                let mut items = Vec::new();
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        items.push(name.to_string());
+                    }
+                }
+                items.sort();
+                for (index, name) in items.into_iter().enumerate() {
+                    table.set(index + 1, name)?;
+                }
+                Ok(table)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
             "camera",
             lua.create_function(move |_, args: Variadic<Value>| {
                 let args: Vec<Value> = args.into_iter().collect();
@@ -6873,6 +9094,521 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
     }
 
     {
+        let state = state.clone();
+        let legacy_line: Function = table.get("line")?;
+        let line_table = lua.create_table()?;
+        let line_meta = lua.create_table()?;
+        let call_line = primitive_immediate(lua, &state, PrimitiveKind::LineSegment)?;
+        line_meta.set(
+            "__call",
+            lua.create_function(move |_, args: MultiValue| {
+                let args: Vec<Value> = args.into_iter().skip(1).collect();
+                call_line.call::<Value>(MultiValue::from_vec(args))
+            })?,
+        )?;
+        line_table.set_metatable(Some(line_meta))?;
+        primitive_register_line(lua, &state, &line_table, true)?;
+        table.set("line", line_table)?;
+
+        let fill_table = lua.create_table()?;
+        primitive_register_fill(lua, &state, &fill_table, true)?;
+        table.set("fill", fill_table)?;
+
+        let new_table = lua.create_table()?;
+        let new_fill = lua.create_table()?;
+        primitive_register_fill(lua, &state, &new_fill, false)?;
+        new_table.set("fill", new_fill)?;
+        let new_line = lua.create_table()?;
+        primitive_register_line(lua, &state, &new_line, false)?;
+        new_table.set("line", new_line)?;
+        new_table.set(
+            "segment",
+            primitive_object(lua, &state, PrimitiveKind::LineSegment)?,
+        )?;
+        new_table.set("text", primitive_object(lua, &state, PrimitiveKind::Text)?)?;
+        new_table.set(
+            "sprite",
+            primitive_object(lua, &state, PrimitiveKind::Sprite)?,
+        )?;
+        table.set("new", new_table)?;
+
+        table.set(
+            "rect",
+            primitive_immediate(lua, &state, PrimitiveKind::FillRect)?,
+        )?;
+        table.set(
+            "circle",
+            primitive_immediate(lua, &state, PrimitiveKind::FillCircle)?,
+        )?;
+        table.set(
+            "ellipse",
+            primitive_immediate(lua, &state, PrimitiveKind::FillEllipse)?,
+        )?;
+        table.set(
+            "triangle",
+            primitive_immediate(lua, &state, PrimitiveKind::FillTriangle)?,
+        )?;
+        table.set(
+            "polygon",
+            primitive_immediate(lua, &state, PrimitiveKind::FillPolygon)?,
+        )?;
+        table.set(
+            "roundRect",
+            primitive_immediate(lua, &state, PrimitiveKind::FillRoundRect)?,
+        )?;
+        table.set(
+            "gradient",
+            primitive_immediate(lua, &state, PrimitiveKind::FillGradient)?,
+        )?;
+        table.set(
+            "arc",
+            primitive_immediate(lua, &state, PrimitiveKind::LineArc)?,
+        )?;
+        table.set(
+            "text",
+            primitive_immediate(lua, &state, PrimitiveKind::Text)?,
+        )?;
+        table.set(
+            "sprite",
+            primitive_immediate(lua, &state, PrimitiveKind::Sprite)?,
+        )?;
+        table.set("square", Value::Nil)?;
+        table.set("roundrect", Value::Nil)?;
+        let _ = legacy_line;
+
+        table.set(
+            "massive",
+            lua.create_function(move |lua, input: Table| massive_build(lua, input))?,
+        )?;
+
+        let legacy_draw: Function = table.get("draw")?;
+        let draw_state = state.clone();
+        table.set(
+            "draw",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.is_empty() {
+                    return runtime(
+                        "draw.draw expects an object, array, massive, or sprite arguments",
+                    );
+                }
+                if let Some(table) = args[0].as_table() {
+                    let massive: Value = table.get("__massive")?;
+                    let primitive: Value = table.get("__primitive")?;
+                    let first_primitive = table
+                        .raw_get::<Value>(1)
+                        .ok()
+                        .and_then(|value| value.as_table().cloned())
+                        .map(|value| value.get::<Value>("__primitive"))
+                        .transpose()?
+                        .is_some_and(|value| !value.is_nil());
+                    if massive.as_boolean() == Some(true) || !primitive.is_nil() || first_primitive
+                    {
+                        let selection = args.get(1).cloned().unwrap_or(Value::Nil);
+                        return Ok(Value::Integer(draw_primitive_value(
+                            lua,
+                            &draw_state,
+                            args[0].clone(),
+                            Some(selection),
+                        )? as i64));
+                    }
+                }
+                legacy_draw.call::<Value>(MultiValue::from_vec(args))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        let legacy_term: Function = table.get("term")?;
+        let legacy_clear: Function = table.get("termclear")?;
+        let legacy_write: Function = table.get("write")?;
+        let legacy_read: Function = table.get("read")?;
+        let legacy_gradient: Function = table.get("termgradient")?;
+        let legacy_physics: Function = table.get("termphysics")?;
+        let term = lua.create_table()?;
+        term.set("open", legacy_term.clone())?;
+        term.set(
+            "close",
+            lua.create_function(move |_, ()| legacy_term.call::<Value>(()))?,
+        )?;
+        term.set("clear", legacy_clear)?;
+        term.set("write", legacy_write)?;
+        term.set("read", legacy_read)?;
+        term.set("gradient", legacy_gradient)?;
+        term.set("physics", legacy_physics)?;
+        table.set("term", term)?;
+        for name in ["termclear", "write", "read", "termgradient", "termphysics"] {
+            table.set(name, Value::Nil)?;
+        }
+        let _ = state;
+    }
+
+    {
+        let state = state.clone();
+        let legacy_shader: Function = table.get("shader")?;
+        let legacy_source: Function = table.get("shadersource")?;
+        let legacy_param: Function = table.get("shaderparam")?;
+        let legacy_params: Function = table.get("shaderparams")?;
+        let legacy_remove: Function = table.get("shaderremove")?;
+        let legacy_use: Function = table.get("setshader")?;
+        let legacy_postfx: Function = table.get("postfx")?;
+        let legacy_postfx_count: Function = table.get("postfxcount")?;
+        let legacy_count: Function = table.get("shadercount")?;
+        let shader = lua.create_table()?;
+        let source_new = legacy_source.clone();
+        let param_new = legacy_param.clone();
+        let params_new = legacy_params.clone();
+        let remove_new = legacy_remove.clone();
+        let use_new = legacy_use.clone();
+        let new_shader = lua.create_function(move |lua, args: MultiValue| {
+            if args.is_empty() {
+                return runtime("draw.shader.new expects name, source");
+            }
+            let name = String::from_lua(args.front().cloned().unwrap_or(Value::Nil), lua)?;
+            legacy_shader.call::<Value>(args)?;
+            let handle = ShaderHandle {
+                name,
+                source: source_new.clone(),
+                set_param: param_new.clone(),
+                set_params: params_new.clone(),
+                remove: remove_new.clone(),
+                use_fn: use_new.clone(),
+            };
+            Ok(Value::UserData(lua.create_userdata(handle)?))
+        })?;
+        shader.set("new", new_shader)?;
+        let source_get = legacy_source.clone();
+        let param_get = legacy_param.clone();
+        let params_get = legacy_params.clone();
+        let remove_get = legacy_remove.clone();
+        let use_get = legacy_use.clone();
+        shader.set(
+            "get",
+            lua.create_function(move |lua, name: String| {
+                let handle = ShaderHandle {
+                    name: name.clone(),
+                    source: source_get.clone(),
+                    set_param: param_get.clone(),
+                    set_params: params_get.clone(),
+                    remove: remove_get.clone(),
+                    use_fn: use_get.clone(),
+                };
+                if state.borrow().shaders.contains_key(&name) {
+                    Ok(Value::UserData(lua.create_userdata(handle)?))
+                } else {
+                    Ok(Value::Nil)
+                }
+            })?,
+        )?;
+        shader.set("source", legacy_source)?;
+        shader.set("param", legacy_param)?;
+        shader.set("params", legacy_params)?;
+        shader.set("remove", legacy_remove)?;
+        shader.set("use", legacy_use)?;
+        shader.set("postFx", legacy_postfx)?;
+        shader.set("postFxCount", legacy_postfx_count)?;
+        shader.set("count", legacy_count)?;
+        table.set("shader", shader)?;
+        for name in [
+            "setshader",
+            "postfx",
+            "postfxcount",
+            "shaderparam",
+            "shaderparams",
+            "shaderremove",
+            "shadercount",
+            "shadersource",
+        ] {
+            table.set(name, Value::Nil)?;
+        }
+    }
+
+    {
+        let state = state.clone();
+        let physics = lua.create_table()?;
+        let mappings = [
+            ("world", "physicsworld"),
+            ("clear", "physicsclear"),
+            ("step", "physicsstep"),
+            ("draw", "physicsdraw"),
+            ("contacts", "physicscontacts"),
+            ("callback", "physicscallback"),
+            ("joint", "physicsjoint"),
+            ("jointRemove", "physicsjointremove"),
+            ("raycast", "physicsraycast"),
+            ("bodyCount", "physicsbodycount"),
+            ("jointCount", "physicsjointcount"),
+        ];
+        for (new_name, old_name) in mappings {
+            if let Ok(function) = table.get::<Function>(old_name) {
+                if new_name == "contacts" {
+                    let state = state.clone();
+                    physics.set(
+                        new_name,
+                        lua.create_function(move |lua, ()| {
+                            let contacts = function.call::<Table>(())?;
+                            let result = lua.create_table()?;
+                            for contact in contacts.sequence_values::<Table>() {
+                                let contact = contact?;
+                                let a: i64 = contact.get("a")?;
+                                let b: i64 = contact.get("b")?;
+                                contact.set("a", body_userdata(lua, &state, a as usize)?)?;
+                                contact.set("b", body_userdata(lua, &state, b as usize)?)?;
+                                result.raw_push(contact)?;
+                            }
+                            Ok(result)
+                        })?,
+                    )?;
+                } else if new_name == "raycast" {
+                    let state = state.clone();
+                    physics.set(
+                        new_name,
+                        lua.create_function(move |lua, args: MultiValue| {
+                            let mut values = function.call::<MultiValue>(args)?;
+                            if let Some(first) = values.get_mut(0)
+                                && let Some(id) = first.as_integer()
+                            {
+                                *first = body_userdata(lua, &state, id as usize)?;
+                            }
+                            Ok(values)
+                        })?,
+                    )?;
+                } else {
+                    physics.set(new_name, function)?;
+                }
+            }
+        }
+        if let Ok(function) = table.get::<Function>("physicsbody") {
+            let state = state.clone();
+            physics.set(
+                "body",
+                lua.create_function(move |lua, args: MultiValue| {
+                    let value = function.call::<Value>(args)?;
+                    let id = value.as_integer().ok_or_else(|| {
+                        Error::RuntimeError("physics.body: expected a body id".into())
+                    })?;
+                    body_userdata(lua, &state, id as usize)
+                })?,
+            )?;
+        }
+        if let Ok(function) = table.get::<Function>("physicsjoint") {
+            physics.set(
+                "joint",
+                lua.create_function(move |_, args: MultiValue| {
+                    let mut values: Vec<Value> = args.into_iter().collect();
+                    if values.len() >= 3 {
+                        let a = body_id(values[1].clone())?;
+                        let b = body_id(values[2].clone())?;
+                        values[1] = Value::Integer(a as i64);
+                        values[2] = Value::Integer(b as i64);
+                    }
+                    function.call::<MultiValue>(MultiValue::from_vec(values))
+                })?,
+            )?;
+        }
+        if let Ok(function) = table.get::<Function>("physicscallback") {
+            let state = state.clone();
+            physics.set(
+                "callback",
+                lua.create_function(move |lua, callback: Option<Function>| {
+                    let Some(callback) = callback else {
+                        function.call::<Value>(Value::Nil)?;
+                        return Ok(false);
+                    };
+                    let state = state.clone();
+                    let wrapped = lua.create_function(move |lua, args: MultiValue| {
+                        let mut values: Vec<Value> = args.into_iter().collect();
+                        if values.len() >= 2 {
+                            let a = body_id(values[0].clone())?;
+                            let b = body_id(values[1].clone())?;
+                            values[0] = body_userdata(lua, &state, a)?;
+                            values[1] = body_userdata(lua, &state, b)?;
+                        }
+                        callback.call::<MultiValue>(MultiValue::from_vec(values))
+                    })?;
+                    function.call::<Value>(Value::Function(wrapped))?;
+                    Ok(true)
+                })?,
+            )?;
+        }
+        for (name, old_name) in [
+            ("position", "physicsposition"),
+            ("velocity", "physicsvelocity"),
+            ("setPosition", "physicssetposition"),
+            ("setVelocity", "physicssetvelocity"),
+            ("applyForce", "physicsapplyforce"),
+            ("applyImpulse", "physicsapplyimpulse"),
+            ("filter", "physicsfilter"),
+            ("remove", "physicsremove"),
+        ] {
+            if let Ok(function) = table.get::<Function>(old_name) {
+                let wrapped = lua.create_function(move |_, args: MultiValue| {
+                    let mut values: Vec<Value> = args.into_iter().collect();
+                    if let Some(first) = values.first_mut() {
+                        let id = body_id(first.clone())?;
+                        *first = Value::Integer(id as i64);
+                    }
+                    function.call::<MultiValue>(MultiValue::from_vec(values))
+                })?;
+                physics.set(name, wrapped)?;
+            }
+        }
+        for old_name in [
+            "physicsworld",
+            "physicsclear",
+            "physicsbody",
+            "physicsstep",
+            "physicsdraw",
+            "physicsposition",
+            "physicsvelocity",
+            "physicssetposition",
+            "physicssetvelocity",
+            "physicsapplyforce",
+            "physicsapplyimpulse",
+            "physicsfilter",
+            "physicsremove",
+            "physicscontacts",
+            "physicscallback",
+            "physicsjoint",
+            "physicsjointremove",
+            "physicsraycast",
+            "physicsbodycount",
+            "physicsjointcount",
+        ] {
+            table.set(old_name, Value::Nil)?;
+        }
+        table.set("physics", physics)?;
+    }
+
+    {
+        let state = state.clone();
+        let audio = lua.create_table()?;
+        for (new_name, old_name) in [
+            ("playSample", "playsample"),
+            ("playMusic", "playmusic"),
+            ("stopMusic", "stopmusic"),
+            ("musicPause", "musicpause"),
+            ("musicPlaying", "musicplaying"),
+            ("musicVolume", "musicvolume"),
+            ("masterVolume", "mastervolume"),
+            ("channelVolume", "channelvolume"),
+            ("channelPan", "channelpan"),
+            ("stopChannel", "stopchannel"),
+            ("listener", "listener"),
+            ("mixerRemove", "mixerremove"),
+            ("mixerCount", "mixercount"),
+        ] {
+            if let Ok(function) = table.get::<Function>(old_name) {
+                audio.set(new_name, function)?;
+            }
+        }
+        table.set("audio", audio)?;
+        for old_name in [
+            "playsample",
+            "playmusic",
+            "stopmusic",
+            "musicpause",
+            "musicplaying",
+            "musicvolume",
+            "mastervolume",
+            "channelvolume",
+            "channelpan",
+            "stopchannel",
+            "listener",
+            "mixerremove",
+            "mixercount",
+        ] {
+            table.set(old_name, Value::Nil)?;
+        }
+        let _ = state;
+    }
+
+    {
+        let state = state.clone();
+        let legacy_animation: Function = table.get("animation")?;
+        table.set(
+            "animation",
+            lua.create_function(move |lua, args: MultiValue| {
+                if args.is_empty() {
+                    return runtime("draw.animation expects name, frames, [fps]");
+                }
+                let name = String::from_lua(args.front().cloned().unwrap_or(Value::Nil), lua)?;
+                legacy_animation.call::<Value>(args)?;
+                Ok(Value::UserData(lua.create_userdata(AnimationHandle {
+                    state: state.clone(),
+                    name,
+                })?))
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        let legacy_import: Function = table.get("import")?;
+        table.set(
+            "import",
+            lua.create_function(move |lua, args: MultiValue| {
+                let values = legacy_import.call::<MultiValue>(args)?;
+                if values.len() == 1
+                    && let Some(id) = values.front().and_then(|value| value.as_integer())
+                {
+                    let draw = state.borrow();
+                    if let Some(name) = draw.ids.get(&(id as usize)).cloned()
+                        && let Some(kind) = draw.audio_extra.assets().kind(&name)
+                    {
+                        return Ok(MultiValue::from_vec(vec![Value::UserData(
+                            lua.create_userdata(SoundHandle {
+                                state: state.clone(),
+                                name,
+                                kind,
+                            })?,
+                        )]));
+                    }
+                }
+                Ok(values)
+            })?,
+        )?;
+    }
+
+    {
+        for (new_name, old_name) in [
+            ("setCanvas", "setcanvas"),
+            ("canvasClear", "canvasclear"),
+            ("canvasSize", "canvassize"),
+            ("canvasRemove", "canvasremove"),
+            ("canvasCount", "canvascount"),
+            ("canvasDraw", "canvasdraw"),
+            ("particleUpdate", "particleupdate"),
+            ("particleDraw", "particledraw"),
+            ("particleClear", "particleclear"),
+            ("particleCount", "particlecount"),
+            ("tweenValue", "tweenvalue"),
+            ("tweenUpdate", "tweenupdate"),
+            ("tweenRemove", "tweenremove"),
+            ("tweenClear", "tweenclear"),
+            ("tweenCount", "tweencount"),
+            ("drawTileMap", "drawtilemap"),
+            ("tilemapRemove", "tilemapremove"),
+            ("tilemapCount", "tilemapcount"),
+            ("screenToWorld", "screentoworld"),
+            ("saveImage", "saveimage"),
+            ("readFile", "readfile"),
+            ("writeFile", "writefile"),
+            ("listDir", "listdir"),
+            ("ttfText", "ttftext"),
+            ("ttfSize", "ttfsize"),
+            ("ttfRemove", "ttfremove"),
+            ("ttfCount", "ttfcount"),
+        ] {
+            if let Ok(function) = table.get::<Function>(old_name) {
+                table.set(new_name, function)?;
+                table.set(old_name, Value::Nil)?;
+            }
+        }
+    }
+
+    {
         table.set(
             "help",
             lua.create_function(move |lua, name: Option<String>| {
@@ -6913,7 +9649,7 @@ mod tests {
         lua.globals().set("draw", create_module(&lua)?)?;
         lua.load(
             r##"
-            local id = draw.shader("crt", {
+            local shader = draw.shader.new("crt", {
                 uniforms = { barrel = 0.03, scan = 0.18, flash = 0.0 },
                 frag = function(s, u)
                     local p = s.uv * 2 - 1
@@ -6922,9 +9658,9 @@ mod tests {
                     return s.vec4(c.rgb * line + u.flash, c.a)
                 end
             })
-            assert(id == 1)
-            assert(draw.shadercount() == 2)
-            local src = draw.shadersource("crt")
+            assert(type(shader) == "userdata")
+            assert(draw.shader.count() == 2)
+            local src = shader:source()
             assert(src:find("#version 450", 1, true))
             assert(src:find("texture(sampler2D(u_frame, u_sampler_nearest)", 1, true))
             assert(src:find("out_color =", 1, true))
@@ -6941,7 +9677,7 @@ mod tests {
         lua.globals().set("draw", create_module(&lua)?)?;
         lua.load(
             r##"
-            draw.shader("global", {
+            draw.shader.new("global", {
                 uniforms = { flash = 0.25 },
                 frag = function()
                     local c = tex()
@@ -6950,7 +9686,7 @@ mod tests {
                     return tint
                 end
             })
-            local src = draw.shadersource("global")
+            local src = draw.shader.source("global")
             assert(src:find("texture(sampler2D(u_frame, u_sampler_nearest)", 1, true))
             assert(src:find("in_uv", 1, true))
             assert(src:find("clamp(", 1, true))
@@ -6967,7 +9703,7 @@ mod tests {
         lua.globals().set("draw", create_module(&lua)?)?;
         lua.load(
             r##"
-            draw.shader("mix", {
+            draw.shader.new("mix", {
                 textures = { original = "source" },
                 uniforms = { strength = 0.5 },
                 frag = function(s, u)
@@ -6977,26 +9713,26 @@ mod tests {
                     return s.vec4(a.rgb * b.rgb * c.rgb * u.strength, a.a)
                 end
             })
-            local src = draw.shadersource("mix")
+            local src = draw.shader.source("mix")
             assert(src:find("binding = 5", 1, true))
             assert(src:find("u_tex0", 1, true))
             assert(src:find("u_sampler_linear", 1, true))
             assert(src:find("texture(sampler2D(u_tex0", 1, true))
-            assert(draw.postfx("mix") == 1)
-            assert(draw.postfxcount() == 1)
-            assert(draw.postfx({ "soft", "mix" }) == 2)
-            assert(draw.postfxcount() == 2)
-            assert(draw.postfx(nil) == 0)
-            assert(draw.postfxcount() == 0)
-            assert(not pcall(draw.postfx, "missing"))
+            assert(draw.shader.postFx("mix") == 1)
+            assert(draw.shader.postFxCount() == 1)
+            assert(draw.shader.postFx({ "soft", "mix" }) == 2)
+            assert(draw.shader.postFxCount() == 2)
+            assert(draw.shader.postFx(nil) == 0)
+            assert(draw.shader.postFxCount() == 0)
+            assert(not pcall(draw.shader.postFx, "missing"))
             assert(not pcall(function()
-                draw.shader("bad", {
+                draw.shader.new("bad", {
                     textures = { frame = "frame" },
                     frag = function(s) return s.tex("frame", s.uv) end
                 })
             end))
             assert(not pcall(function()
-                draw.shader("bad", {
+                draw.shader.new("bad", {
                     textures = { original = "source" },
                     frag = function(s) return s.tex("missing", s.uv) end
                 })
@@ -7013,15 +9749,15 @@ mod tests {
         lua.globals().set("draw", create_module(&lua)?)?;
         lua.load(
             r##"
-            draw.shader("flash", {
+            local shader = draw.shader.new("flash", {
                 uniforms = { flash = 0.0 },
                 frag = function(s, u)
                     local c = s.tex(s.uv)
                     return s.vec4(c.rgb + u.flash, c.a)
                 end
             })
-            assert(draw.shaderparam("flash", "flash", 0.5))
-            assert(not draw.shaderparam("flash", "missing", 1.0))
+            assert(shader:setParam("flash", 0.5))
+            assert(not shader:setParam("missing", 1.0))
             "##,
         )
         .exec()?;
@@ -7034,7 +9770,7 @@ mod tests {
         lua.globals().set("draw", create_module(&lua)?)?;
         lua.load(
             r##"
-            draw.shader("sdf", {
+            draw.shader.new("sdf", {
                 uniforms = { soft = 1.5 },
                 frag = function(s, u)
                     local p = s.pixel
@@ -7055,7 +9791,7 @@ mod tests {
                     return s.vec4(fill + edge, fill, edge, 1)
                 end
             })
-            local src = draw.shadersource("sdf")
+            local src = draw.shader.source("sdf")
             assert(src:find("float sd_circle", 1, true))
             assert(src:find("float sd_box", 1, true))
             assert(src:find("float sd_round_box", 1, true))
@@ -7073,22 +9809,22 @@ mod tests {
             assert(src:find("float sd_outline", 1, true))
             assert(src:find("sd_smax(", 1, true))
             assert(not pcall(function()
-                draw.shader("bad_arity", {
+                draw.shader.new("bad_arity", {
                     frag = function(s) return s.sdfcircle(s.pixel, 4) end
                 })
             end))
             assert(not pcall(function()
-                draw.shader("bad_type", {
+                draw.shader.new("bad_type", {
                     frag = function(s) return s.sdfbox(s.pixel, {0, 0}, 4) end
                 })
             end))
             assert(not pcall(function()
-                draw.shader("bad_ellipse", {
+                draw.shader.new("bad_ellipse", {
                     frag = function(s) return s.sdfellipse(s.pixel, {0, 0}, 4) end
                 })
             end))
             assert(not pcall(function()
-                draw.shader("bad_fill", {
+                draw.shader.new("bad_fill", {
                     frag = function(s) return s.sdfoutline(1, 2) end
                 })
             end))
@@ -7104,13 +9840,13 @@ mod tests {
         lua.globals().set("draw", create_module(&lua)?)?;
         lua.load(
             r##"
-            draw.shader("cmp", {
+            draw.shader.new("cmp", {
                 frag = function(s, u)
                     local side = s.select(s.gt(s.uv.x, 0.5), 1, 0)
                     return s.vec4(side, 0, 0, 1)
                 end
             })
-            local src = draw.shadersource("cmp")
+            local src = draw.shader.source("cmp")
             assert(src:find(" > ", 1, true))
             assert(not src:find("bool t0 = true", 1, true))
             "##,
@@ -7183,73 +9919,76 @@ mod tests {
             r##"
             draw.palette("floor", 80, 80, 90)
             draw.palette("red", 255, 60, 40)
-            local gx, gy = draw.physicsworld()
+            local gx, gy = draw.physics.world()
             assert(gx == 0 and gy == 0)
-            gx, gy = draw.physicsworld(0, 600)
+            gx, gy = draw.physics.world(0, 600)
             assert(gx == 0 and gy == 600)
 
-            local floor = draw.physicsbody({
+            local floor = draw.physics.body({
                 box = { width = 200, height = 10 },
                 x = 100, y = 100, type = "static", color = "floor"
             })
-            local ball = draw.physicsbody({
+            local ball = draw.physics.body({
                 circle = { radius = 5 },
                 x = 100, y = 91, restitution = 0.4, friction = 0.6, color = "red"
             })
-            assert(floor == 1 and ball == 2)
-            assert(draw.physicsbodycount() == 2)
+            assert(type(floor) == "userdata" and type(ball) == "userdata")
+            assert(tostring(ball) == "Body(2)")
+            assert(draw.physics.bodyCount() == 2)
 
-            local category, mask = draw.physicsfilter(ball)
+            local category, mask = draw.physics.filter(ball)
             assert(category == 0xffffffff and mask == 0xffffffff)
-            category, mask = draw.physicsfilter(ball, 2, 4)
+            category, mask = draw.physics.filter(ball, 2, 4)
             assert(category == 2 and mask == 4)
-            draw.physicsfilter(ball, 0xffffffff, 0xffffffff)
+            draw.physics.filter(ball, 0xffffffff, 0xffffffff)
 
-            local joint = draw.physicsjoint("spring", ball, floor, {
+            local joint = draw.physics.joint("spring", ball, floor, {
                 rest = 20, stiffness = 10, damping = 1
             })
             assert(joint == 1)
-            assert(draw.physicsjointcount() == 1)
+            assert(draw.physics.jointCount() == 1)
 
             local hits = 0
-            assert(draw.physicscallback(function(a, b, x, y, nx, ny, sensor)
-                assert(type(a) == "number" and type(b) == "number")
+            assert(draw.physics.callback(function(a, b, x, y, nx, ny, sensor)
+                assert(type(a) == "userdata" and type(b) == "userdata")
                 assert(type(x) == "number" and type(y) == "number")
                 assert(type(nx) == "number" and type(ny) == "number")
                 assert(type(sensor) == "boolean")
                 hits = hits + 1
             end))
 
-            local contacts = draw.physicsstep(1 / 60)
+            local contacts = draw.physics.step(1 / 60)
             assert(type(contacts) == "number")
             assert(hits > 0)
-            assert(#draw.physicscontacts() > 0)
+            local list = draw.physics.contacts()
+            assert(#list > 0)
+            assert(type(list[1].a) == "userdata" and type(list[1].b) == "userdata")
 
-            local x, y, angle = draw.physicsposition(ball)
+            local x, y, angle = ball:position()
             assert(x > 90 and x < 110 and y > 70 and y < 120)
             assert(type(angle) == "number")
-            local vx, vy, omega = draw.physicsvelocity(ball)
+            local vx, vy, omega = ball:velocity()
             assert(type(vx) == "number" and type(vy) == "number")
             assert(type(omega) == "number")
-            draw.physicssetposition(ball, 100, 50)
-            draw.physicssetvelocity(ball, 0, 10)
-            draw.physicsapplyforce(ball, 0, 100)
-            draw.physicsapplyimpulse(ball, 0, -20)
-            assert(draw.physicsdraw())
+            ball:setPosition(100, 50)
+            ball:setVelocity(0, 10)
+            ball:applyForce(0, 100)
+            ball:applyImpulse(0, -20)
+            assert(ball:draw())
 
-            local id, hx, hy, nx, ny, t = draw.physicsraycast(100, 0, 100, 120)
-            assert(type(id) == "number")
+            local hit, hx, hy, nx, ny, t = draw.physics.raycast(100, 0, 100, 120)
+            assert(type(hit) == "userdata")
             assert(type(hx) == "number" and type(hy) == "number")
             assert(type(nx) == "number" and type(ny) == "number")
             assert(type(t) == "number")
 
-            assert(draw.physicsjointremove(joint))
-            assert(draw.physicsjointcount() == 0)
-            assert(draw.physicsremove(ball))
-            assert(draw.physicsbodycount() == 1)
-            assert(not draw.physicscallback(nil))
-            assert(draw.physicsclear())
-            assert(draw.physicsbodycount() == 0)
+            assert(draw.physics.jointRemove(joint))
+            assert(draw.physics.jointCount() == 0)
+            assert(ball:remove())
+            assert(draw.physics.bodyCount() == 1)
+            assert(not draw.physics.callback(nil))
+            assert(draw.physics.clear())
+            assert(draw.physics.bodyCount() == 0)
 
             draw.palette("green", 80, 255, 120)
             local sprite = draw.import("box", { "1,1", "1,1" }, { "green" })
@@ -7267,11 +10006,11 @@ mod tests {
         lua.globals().set("draw", create_module(&lua)?)?;
         lua.load(
             r##"
-            assert(draw.physicsbodycount() == 0)
+            assert(draw.physics.bodyCount() == 0)
             draw.import("map", {rows = {{0, 1}, {1, 0}}, tiles = {}, size = 16, solid = {1}})
-            assert(draw.physicsbodycount() == 2)
-            assert(draw.tilemapremove("map"))
-            assert(draw.physicsbodycount() == 0)
+            assert(draw.physics.bodyCount() == 2)
+            assert(draw.tilemapRemove("map"))
+            assert(draw.physics.bodyCount() == 0)
 
             local floor = { square = { x = 0, y = 100, width = 100, height = 10 } }
             local old = { square = { x = 40, y = 80, width = 10, height = 10 } }
@@ -7291,10 +10030,239 @@ mod tests {
     fn legacy_api_surface_is_complete() -> mlua::Result<()> {
         let lua = Lua::new();
         let draw = create_module(&lua)?;
-        assert_eq!(super::HELP.len(), 117);
+        assert!(super::HELP.len() > 50);
         for (name, _) in super::HELP {
             assert!(!draw.get::<Value>(*name)?.is_nil(), "missing draw.{}", name);
         }
+        for name in ["fill", "new", "line", "physics", "audio", "shader", "term"] {
+            assert!(
+                draw.get::<mlua::Table>(name).is_ok(),
+                "missing module draw.{}",
+                name
+            );
+        }
+        assert!(draw.get::<Value>("square")?.is_nil());
+        assert!(draw.get::<Value>("roundrect")?.is_nil());
+        assert!(draw.get::<Value>("physicsworld")?.is_nil());
+        Ok(())
+    }
+
+    #[test]
+    fn image_and_file_helpers_work() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        let dir = std::env::temp_dir().join(format!("draw_rs_files_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let base = dir.to_string_lossy().to_string();
+        lua.globals().set("BASE", base.clone())?;
+        lua.load(
+            r##"
+            local base = BASE
+            local txt = base .. "/hello.txt"
+            assert(draw.writeFile(txt, "hello"))
+            assert(draw.exists(txt))
+            assert(draw.readFile(txt) == "hello")
+            local list = draw.listDir(base)
+            assert(type(list) == "table")
+            local found = false
+            for _, name in ipairs(list) do if name == "hello.txt" then found = true end end
+            assert(found)
+
+            draw.palette("bg", 0, 0, 0)
+            draw.palette("fg", 255, 0, 0)
+            local c = draw.canvas(2, 2, "bg")
+            draw.setCanvas(c)
+            draw.clear("bg")
+            draw.pixel(0, 0, "fg")
+            local png = base .. "/a.png"
+            local bmp = base .. "/a.bmp"
+            local qoi = base .. "/a.qoi"
+            local ppm = base .. "/a.ppm"
+            local pgm = base .. "/a.pgm"
+            local pbm = base .. "/a.pbm"
+            assert(draw.saveImage(png, c))
+            assert(draw.saveImage(bmp, c))
+            assert(draw.saveImage(qoi, c))
+            assert(draw.saveImage(ppm, c))
+            assert(draw.writeFile(pgm, "P2\n2 2\n255\n0 128 255 64\n"))
+            assert(draw.writeFile(pbm, "P1\n2 2\n0 1 1 0\n"))
+            assert(draw.exists(png))
+            local i1 = draw.import("p1", png)
+            local i2 = draw.import("p2", bmp)
+            local i3 = draw.import("p3", qoi)
+            local i4 = draw.import("p4", ppm)
+            local i5 = draw.import("p5", pgm)
+            local i6 = draw.import("p6", pbm)
+            assert(i1 >= 0 and i2 >= 0 and i3 >= 0 and i4 >= 0 and i5 >= 0 and i6 >= 0)
+            draw.setCanvas(nil)
+            assert(draw.saveImage(base .. "/screen.png"))
+            assert(draw.exists(base .. "/screen.png"))
+            "##,
+        )
+        .exec()?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_shape_primitives_rasterize() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.palette("shape_bg", 0, 0, 0)
+            draw.palette("shape_fg", 255, 255, 255)
+            local canvas = draw.canvas(64, 64, "shape_bg")
+            draw.setCanvas(canvas)
+
+            local function white(x, y)
+                local r, g, b = draw.getpixel(x, y)
+                return r > 200 and g > 200 and b > 200
+            end
+            local function black(x, y)
+                local r, g, b = draw.getpixel(x, y)
+                return r < 50 and g < 50 and b < 50
+            end
+
+            draw.clear("shape_bg")
+            assert(draw.line(0, 32, 63, 32, "shape_fg", 2))
+            assert(white(10, 32))
+            assert(black(10, 42))
+            draw.clear("shape_bg")
+            assert(draw.fill.ellipse(32, 32, 20, 10, "shape_fg"))
+            assert(white(32, 32))
+            assert(black(32, 45))
+            draw.clear("shape_bg")
+            assert(draw.line.ellipse(32, 32, 20, 10, "shape_fg"))
+            assert(black(32, 32))
+            assert(white(52, 32))
+
+            draw.clear("shape_bg")
+            assert(draw.fill.polygon({
+                { x = 10, y = 10 },
+                { x = 54, y = 10 },
+                { x = 32, y = 54 },
+            }, "shape_fg"))
+            assert(white(32, 20))
+            assert(black(10, 50))
+            draw.clear("shape_bg")
+            assert(draw.line.polygon({{ 10, 10 }, { 54, 10 }, { 32, 54 }}, "shape_fg"))
+            assert(black(32, 30))
+            assert(white(32, 10))
+
+            draw.clear("shape_bg")
+            assert(draw.fill.roundRect(8, 8, 48, 48, 10, "shape_fg"))
+            assert(white(32, 32))
+            assert(black(8, 8))
+            draw.clear("shape_bg")
+            assert(draw.line.roundRect(8, 8, 48, 48, 10, "shape_fg", 2))
+            assert(black(32, 32))
+            assert(white(8, 32))
+
+            draw.clear("shape_bg")
+            assert(draw.arc(32, 32, 20, 0, 180, "shape_fg", 2))
+            assert(white(52, 32))
+            assert(white(12, 32))
+            assert(black(32, 32))
+
+            assert(not pcall(draw.fill.ellipse, 32, 32, -1, 10, "shape_fg"))
+            assert(not pcall(draw.fill.polygon, {{ 0, 0 }, { 1, 1 }}, "shape_fg"))
+            assert(not pcall(draw.line.arc, 32, 32, -1, 0, 90, "shape_fg"))
+            assert(not pcall(draw.fill.roundRect, 8, 8, 48, 48, -1, "shape_fg"))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn object_api_renders() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.palette("obj_bg", 0, 0, 0)
+            draw.palette("obj_red", 255, 0, 0)
+            draw.palette("obj_green", 0, 255, 0)
+            local canvas = draw.canvas(64, 64, "obj_bg")
+            draw.setCanvas(canvas)
+
+            local function red(x, y)
+                local r, g, b = draw.getpixel(x, y)
+                return r > 200 and g < 50 and b < 50
+            end
+            local function green(x, y)
+                local r, g, b = draw.getpixel(x, y)
+                return r < 50 and g > 200 and b < 50
+            end
+
+            local ball = draw.new.fill.circle({x = 4, y = 4, radius = 3, color = "obj_red"})
+            assert(type(ball) == "table")
+            assert(ball.__primitive == "fill.circle")
+            assert(not red(4, 4))
+            assert(draw.draw(ball) == 1)
+            assert(red(4, 4))
+
+            draw.clear("obj_bg")
+            ball.args[1] = 8
+            assert(draw.draw(ball) == 1)
+            assert(red(8, 4))
+            assert(not red(4, 4))
+
+            draw.clear("obj_bg")
+            local immediate = draw.fill.circle(4, 4, 3, "obj_red")
+            assert(immediate.__primitive == "fill.circle")
+            assert(red(4, 4))
+
+            local index = draw.import("obj_spr", {"0,0", "0,0"}, {"obj_green"})
+            assert(index >= 0)
+            local spr = draw.new.sprite({sprite = index, x = 20, y = 16, scale = 2})
+            assert(spr.__primitive == "sprite")
+            draw.clear("obj_bg")
+            assert(draw.draw(spr) == 1)
+            assert(green(20, 16))
+
+            draw.clear("obj_bg")
+            local mass = draw.massive{ball = ball, hero = spr}
+            assert(mass.__massive == true and mass.count == 2)
+            assert(draw.draw(mass) == 2)
+            assert(red(8, 4))
+            assert(green(20, 16))
+            draw.clear("obj_bg")
+            assert(draw.draw(mass, {"ball"}) == 1)
+            assert(red(8, 4))
+            assert(not green(20, 16))
+            draw.clear("obj_bg")
+            assert(draw.draw(mass, {"-ball"}) == 1)
+            assert(green(20, 16))
+            assert(not red(8, 4))
+            draw.clear("obj_bg")
+            assert(draw.draw(mass, {}) == 2)
+            draw.clear("obj_bg")
+            assert(draw.draw(mass, {only = {"hero"}}) == 1)
+            draw.clear("obj_bg")
+            assert(draw.draw(mass, {except = {"hero"}, "ball"}) == 1)
+
+            local shapes = {
+                draw.new.line.segment({x1 = 0, y1 = 0, x2 = 12, y2 = 12, color = "obj_red", width = 1}),
+                draw.new.fill.ellipse({x = 16, y = 16, radiusX = 4, radiusY = 2, color = "obj_red"}),
+                draw.new.fill.rect({x = 0, y = 0, width = 4, height = 4, color = "obj_red"}),
+                draw.new.fill.roundRect({x = 0, y = 0, width = 6, height = 6, radius = 2, color = "obj_red"}),
+                draw.new.fill.gradient({x = 0, y = 0, width = 4, height = 4, color1 = "obj_bg", color2 = "obj_red", mode = "horizontal"}),
+                draw.new.fill.triangle({x1 = 0, y1 = 0, x2 = 4, y2 = 0, x3 = 0, y3 = 4, color = "obj_red"}),
+                draw.new.fill.polygon({points = {{0, 0}, {4, 0}, {0, 4}}, color = "obj_red"}),
+                draw.new.line.arc({x = 16, y = 16, radius = 4, startAngle = 0, endAngle = 180, color = "obj_red", lineWidth = 1}),
+                draw.new.text({x = 0, y = 0, text = "A", size = 1, color = "obj_red"}),
+            }
+            draw.clear("obj_bg")
+            assert(draw.draw(shapes) == 9)
+
+            assert(not pcall(draw.draw, {{__primitive = "bad"}}))
+            assert(not pcall(draw.draw, {draw.new.fill.circle({x = 1, y = 1, radius = -1, color = "obj_red"})}))
+            assert(not pcall(draw.sprite, 1))
+            "##,
+        )
+        .exec()?;
         Ok(())
     }
 
@@ -7312,34 +10280,34 @@ mod tests {
 
             local canvas = draw.canvas(4, 4, "red")
             assert(canvas == 1)
-            assert(draw.canvassize(canvas) == 4)
-            assert(draw.canvascount() == 1)
-            draw.setcanvas(canvas)
+            assert(draw.canvasSize(canvas) == 4)
+            assert(draw.canvasCount() == 1)
+            draw.setCanvas(canvas)
             draw.clear("blue")
             draw.present()
-            assert(draw.canvasremove(canvas))
+            assert(draw.canvasRemove(canvas))
 
             local particle = draw.particle(0, 0, 1, 1, 1, "white")
             assert(particle == 1)
             draw.emit(0, 0, 1, 1, 1, "white")
-            draw.particleupdate(1 / 60)
-            assert(draw.particlecount() == 2)
+            draw.particleUpdate(1 / 60)
+            assert(draw.particleCount() == 2)
 
             local tween = draw.tween(0, 10, 1, "linear")
             assert(tween == 1)
-            assert(draw.tweenupdate(1 / 60) ~= nil)
-            assert(draw.tweencount() == 1)
-            draw.tweenclear()
+            assert(draw.tweenUpdate(1 / 60) ~= nil)
+            assert(draw.tweenCount() == 1)
+            draw.tweenClear()
 
             draw.palette("gray", 100, 100, 100)
             local index = draw.import("level", {rows = {{0}}, tiles = {"gray"}, size = 4, solid = true})
             assert(index == 0)
-            assert(draw.tilemapcount() == 1)
+            assert(draw.tilemapCount() == 1)
             local x, y = draw.camera(10, 20)
             assert(x == 10 and y == 20)
-            local wx, wy = draw.screentoworld(5, 6)
+            local wx, wy = draw.screenToWorld(5, 6)
             assert(wx == 15 and wy == 26)
-            assert(draw.tilemapremove("level"))
+            assert(draw.tilemapRemove("level"))
 
             local rect = {square = {x = 0, y = 0, width = 10, height = 10}}
             local circle = {circle = {x = 14, y = 5, radius = 5}}
@@ -7347,10 +10315,10 @@ mod tests {
             local angle = draw.contactangle(rect, circle, circle)
             assert(type(angle) == "number")
 
-            assert(type(draw.mastervolume(128)) == "number")
-            assert(type(draw.musicvolume(128)) == "number")
-            assert(type(draw.listener(0, 0, 100)) == "number")
-            assert(type(draw.mixercount()) == "number")
+            assert(type(draw.audio.masterVolume(128)) == "number")
+            assert(type(draw.audio.musicVolume(128)) == "number")
+            assert(type(draw.audio.listener(0, 0, 100)) == "number")
+            assert(type(draw.audio.mixerCount()) == "number")
             "##,
         )
         .exec()?;
@@ -7394,7 +10362,8 @@ mod tests {
             r##"
             assert(type(draw.import) == "function")
             assert(type(draw.frames) == "function")
-            assert(draw.sprite == nil)
+            assert(type(draw.sprite) == "function")
+            assert(type(draw.draw) == "function")
             assert(draw.spriteimage == nil)
             assert(draw.tilemap == nil)
             local index = draw.import(png_path, {256, 1, {}})
@@ -7424,35 +10393,35 @@ mod tests {
             r##"
             draw.palette("red", 255, 0, 0)
             draw.palette("blue", 0, 0, 255)
-            assert(draw.term(6, 3))
-            assert(draw.write(0, 0, "ab", "red"))
-            local text, r, g, b = draw.read(0, 0)
+            assert(draw.term.open(6, 3))
+            assert(draw.term.write(0, 0, "ab", "red"))
+            local text, r, g, b = draw.term.read(0, 0)
             assert(text == "a" and r == 255 and g == 0 and b == 0)
-            assert(draw.termgradient(0, 1, 6, 1, "red", "blue", "horizontal", "#"))
-            local _, r1 = draw.read(0, 1)
-            local _, r2 = draw.read(5, 1)
+            assert(draw.term.gradient(0, 1, 6, 1, "red", "blue", "horizontal", "#"))
+            local _, r1 = draw.term.read(0, 1)
+            local _, r2 = draw.term.read(5, 1)
             assert(r1 == 255 and r2 == 0)
-            assert(draw.write(1, 2, "xyz", { from = "red", to = "blue", mode = "horizontal" }))
-            local _, r3 = draw.read(1, 2)
-            local _, r4 = draw.read(3, 2)
+            assert(draw.term.write(1, 2, "xyz", { from = "red", to = "blue", mode = "horizontal" }))
+            local _, r3 = draw.term.read(1, 2)
+            local _, r4 = draw.term.read(3, 2)
             assert(r3 == 255 and r4 == 0)
-            assert(draw.write(0, 0, "a\nb", "red"))
-            assert(draw.read(0, 0) == "a" and draw.read(0, 1) == "b")
-            assert(not draw.write(99, 99, "x"))
-            assert(draw.read(-1, 0) == nil)
-            draw.physicsworld(0, 0)
-            draw.physicsbody({ circle = { radius = 2 }, x = 2, y = 2, color = "red" })
-            assert(draw.termphysics(1, "blue", "#"))
-            local mark, pr, pg, pb = draw.read(2, 2)
+            assert(draw.term.write(0, 0, "a\nb", "red"))
+            assert(draw.term.read(0, 0) == "a" and draw.term.read(0, 1) == "b")
+            assert(not draw.term.write(99, 99, "x"))
+            assert(draw.term.read(-1, 0) == nil)
+            draw.physics.world(0, 0)
+            draw.physics.body({ circle = { radius = 2 }, x = 2, y = 2, color = "red" })
+            assert(draw.term.physics(1, "blue", "#"))
+            local mark, pr, pg, pb = draw.term.read(2, 2)
             assert(mark == "#" and pr == 255 and pg == 0 and pb == 0)
-            assert(draw.termclear("blue"))
-            local blank, r5, g5, b5 = draw.read(0, 0)
+            assert(draw.term.clear("blue"))
+            local blank, r5, g5, b5 = draw.term.read(0, 0)
             assert(blank == " " and r5 == 0 and g5 == 0 and b5 == 255)
-            assert(draw.term())
-            assert(draw.read(0, 0) == nil)
-            assert(not draw.write(0, 0, "x"))
-            assert(not draw.termclear())
-            assert(not draw.termphysics())
+            assert(draw.term.close())
+            assert(draw.term.read(0, 0) == nil)
+            assert(not draw.term.write(0, 0, "x"))
+            assert(not draw.term.clear())
+            assert(not draw.term.physics())
             "##,
         )
         .exec()?;

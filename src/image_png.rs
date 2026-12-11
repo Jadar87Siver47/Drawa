@@ -11,6 +11,14 @@ unsafe extern "C" {
         source: *const u8,
         source_len: c_ulong,
     ) -> i32;
+    fn compressBound(source_len: c_ulong) -> c_ulong;
+    fn compress(
+        dest: *mut u8,
+        dest_len: *mut c_ulong,
+        source: *const u8,
+        source_len: c_ulong,
+    ) -> i32;
+    fn crc32(crc: c_ulong, buf: *const u8, len: u32) -> c_ulong;
 }
 
 fn sample_raw(row: &[u8], x: usize, channel: usize, channels: usize, bit_depth: u8) -> Option<u16> {
@@ -262,4 +270,59 @@ pub fn decode(bytes: &[u8]) -> Option<LoadedImage> {
         height,
         pixels,
     })
+}
+
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + data.len());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(kind);
+    crc_input.extend_from_slice(data);
+    let crc = unsafe { crc32(0, crc_input.as_ptr(), crc_input.len() as u32) } as u32;
+    out.extend_from_slice(&crc.to_be_bytes());
+    out
+}
+
+pub fn encode(image: &LoadedImage) -> Option<Vec<u8>> {
+    let mut raw = Vec::with_capacity(image.height * (1 + image.width * 4));
+    for y in 0..image.height {
+        raw.push(0);
+        for x in 0..image.width {
+            let px = image.pixels.get(y.checked_mul(image.width)? + x)?;
+            raw.extend_from_slice(px);
+        }
+    }
+    let bound = unsafe { compressBound(raw.len() as c_ulong) } as usize;
+    let mut compressed = vec![0u8; bound];
+    let mut dest_len = bound as c_ulong;
+    let status = unsafe {
+        compress(
+            compressed.as_mut_ptr(),
+            &mut dest_len,
+            raw.as_ptr(),
+            raw.len() as c_ulong,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    compressed.truncate(dest_len as usize);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&(image.width as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(image.height as u32).to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&SIGNATURE);
+    out.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+    out.extend_from_slice(&png_chunk(b"IDAT", &compressed));
+    out.extend_from_slice(&png_chunk(b"IEND", &[]));
+    Some(out)
 }
