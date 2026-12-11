@@ -1,69 +1,89 @@
 # Drawa
 
-**Drawa** — Lua-модуль на Rust для небольших 2D-программ и игр. Он предоставляет окно и графический вывод, ввод с клавиатуры/мыши/геймпада, звук, спрайты, шейдеры и простую физику. Для эффектов можно описывать fragment shader на Lua DSL: Drawa проверяет выражения и генерирует GLSL 450 для `wgpu`.
+**Drawa** — Lua-модуль на Rust для небольших 2D-программ, демо и игр. Он открывает окно,
+рисует пиксели, линии, фигуры, текст и спрайты, принимает ввод с клавиатуры, мыши и геймпада,
+проигрывает звук и музыку, содержит встроенную физику, canvas, tilemap, частицы и tween-анимации.
+Постобработка описывается fragment shader'ом на Lua DSL: Drawa проверяет типы выражений и
+генерирует GLSL 450 для `wgpu`.
 
-> Проект находится в активной разработке. API расширяется; актуальный список команд доступен прямо из Lua через `draw.help()`.
+> Проект в активной разработке: API расширяется. Всегда актуальный список команд доступен из
+> Lua через `draw.help()`, а справку по модулю — через `draw.help("physics")`, `draw.help("shader")`,
+> `draw.help("audio")`, `draw.help("term")`, `draw.help("fill")`, `draw.help("line")` и
+> `draw.help("new")`.
 
 ## Содержание
 
 - [Возможности](#возможности)
 - [Сборка и запуск](#сборка-и-запуск)
 - [Быстрый старт](#быстрый-старт)
+- [Цвет и палитра](#цвет-и-палитра)
 - [Основной цикл и ввод](#основной-цикл-и-ввод)
-- [Примитивы и объекты](#примитивы-и-объекты)
+- [Окно и кадр](#окно-и-кадр)
+- [Текст и шрифты](#текст-и-шрифты)
+- [Примитивы](#примитивы)
+- [Отложенные объекты и группы](#отложенные-объекты-и-группы)
+- [Спрайты, анимации и tilemap](#спрайты-анимации-и-tilemap)
+- [Canvas](#canvas)
+- [Частицы и tween](#частицы-и-tween)
 - [Шейдеры и постобработка](#шейдеры-и-постобработка)
 - [Терминальный режим](#терминальный-режим)
 - [Физика](#физика)
 - [Звук](#звук)
-- [Справочник команд](#справочник-команд)
+- [Справочник API](#справочник-api)
+- [Ограничения](#ограничения)
+- [Старые имена и миграция](#старые-имена-и-миграция)
 - [Проверки проекта](#проверки-проекта)
 
 ## Возможности
 
-- Оконный рендеринг на `wgpu`: пиксели, линии, фигуры, текст, спрайты и canvas.
-- Палитра цветов, анимации, tilemap, камера, частицы и tween-анимации.
-- Ввод с клавиатуры, мыши и геймпада, Unicode-текст и IME.
-- Управление окном: изменение размера, fullscreen, resizable и курсоры.
-- Воспроизведение звуковых файлов, музыки и процедурных мелодий.
-- Физический мир с телами, контактами, фильтрами столкновений, соединениями и raycast. Физика реализована внутри Drawa, внешняя физическая библиотека не используется.
-- Терминальный буфер с цветом 24-bit ANSI, градиентами и визуализацией физики.
-- Шейдеры на Lua DSL или GLSL, uniform-параметры и цепочки post-processing.
-- Импорт PNG, BMP, PPM, PGM, PBM, TGA, QOI и JPEG; экспорт PNG, BMP, PPM и QOI.
-
-Старые слитные имена (`draw.physicsbody`, `draw.musicvolume`, `draw.termclear`,
-`draw.setcanvas` и т.п.) удалены: используйте подмодули и camelCase.
+- Оконный рендеринг через `winit` + `wgpu`: пиксели, линии, заливки, текст, спрайты и canvas.
+- Два режима вывода: `compatible` (пиксельный framebuffer) и `fast` (GPU-батч простых заливок).
+- Цветовая палитра, глобальная прозрачность, камера, анимации, tilemap, частицы и tween.
+- Ввод с клавиатуры, мыши и геймпада; Unicode-ввод и IME; изменение размера окна, fullscreen,
+  курсоры.
+- Звук: WAV/OGG/MP3/FLAC/M4A/Opus, музыка, микшер, панорама и listener; процедурные мелодии из нот.
+- Физика внутри Drawa (без внешней библиотеки): тела, контакты, фильтры, соединения и raycast.
+- Терминальный буфер с 24-bit ANSI-цветом, градиентами, alternate screen и визуализацией физики.
+- Шейдеры на Lua DSL, компилируемые в GLSL 450; uniform-параметры и цепочки post-processing.
+- Импорт PNG, BMP, PPM (`P3`/`P6`), PGM (`P2`/`P5`), PBM (`P1`/`P4`), TGA, QOI и JPEG;
+  GIF — через `draw.frames`; экспорт PNG, BMP, PPM и QOI.
+- Базовый доступ к файлам (`readFile`, `writeFile`, `exists`, `listDir`) без shell.
 
 ## Сборка и запуск
 
 ### Требования
 
-- Rust и Cargo;
-- Lua 5.4 (в том числе системная библиотека для сборки/линковки модуля);
-- Linux-окружение с доступным графическим backend для оконного рендеринга;
-- системная библиотека zlib (`libz.so.1`).
+- Rust **1.85+** и Cargo (крейт использует `edition = "2024"`);
+- Lua 5.4 для запуска скриптов и системная библиотека Lua для линковки тестов;
+- Linux с рабочим графическим backend (X11 или Wayland) для оконного рендеринга;
+- системная библиотека zlib (`libz.so.1`) — она указана в `build.rs`.
 
-Соберите библиотеку в корне репозитория:
+Сборка:
 
 ```sh
 cargo build --release
 ```
 
-Cargo создаст `target/release/libdraw.so`. Чтобы Lua смог загрузить файл как `require("draw")`,
-создайте рядом имя, ожидаемое Lua loader, и добавьте каталог в `LUA_CPATH`:
+Cargo создаст `target/release/libdraw.so`. Чтобы Lua мог загрузить файл как `require("draw")`,
+создайте имя, которое ожидает Lua loader, и добавьте каталог в `LUA_CPATH`:
 
 ```sh
 ln -sf libdraw.so target/release/draw.so
 LUA_CPATH="./target/release/?.so;;" lua5.4 example.lua
 ```
 
-Команда запускает демонстрацию из корня репозитория. Она открывает графическое окно; для выхода
-используйте `Esc`.
+`example.lua` — большая демонстрация: физика, музыка, геймпад, шейдеры и HUD. Для выхода
+используйте `Esc`. Тестовый сценарий терминала и SDF-шейдера — `test.lua`:
 
-> Пример команды выше предназначен для Linux. Имя динамической библиотеки и переменная поиска
-> модулей могут отличаться в других ОС.
+```sh
+LUA_CPATH="./target/release/?.so;;" lua5.4 test.lua
+```
 
-`mlua` не позволяет совмещать `vendored` и `module`, поэтому Rust-модуль использует системную
-Lua 5.4. Для тестов Lua-символы нужно линковать явно:
+> Команды выше рассчитаны на Linux. Имя динамической библиотеки и переменная поиска модулей
+> отличаются в других ОС. `mlua` собран с features `lua54` + `module`, поэтому Rust-модуль не
+> содержит собственный Lua: его символы предоставляет `lua5.4`.
+
+Для тестов Lua-символы нужно линковать явно:
 
 ```sh
 RUSTFLAGS="-C link-arg=-llua5.4" cargo test
@@ -71,9 +91,12 @@ RUSTFLAGS="-C link-arg=-llua5.4" cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+Если библиотека Lua называется иначе, замените `-llua5.4` на своё имя.
+
 ## Быстрый старт
 
-Минимальный Lua-скрипт, который открывает окно, рисует прямоугольник и корректно завершает работу:
+Минимальная программа открывает окно, рисует прямоугольник и текст, а затем корректно
+завершается по закрытию окна:
 
 ```lua
 local draw = require("draw")
@@ -81,10 +104,14 @@ local draw = require("draw")
 draw.open(640, 360)
 draw.title("Моя первая сцена")
 
+local bg     = { 18, 20, 28 }      -- RGB, компоненты 0..255
+local accent = { 90, 190, 255 }
+local ink    = { 240, 240, 250 }
+
 while true do
-    draw.clear({ 18, 20, 28 })
-    draw.rect(80, 70, 160, 90, { 90, 190, 255 })
-    draw.text(80, 190, "Привет, Drawa!", 1, { 240, 240, 250 })
+    draw.clear(bg)
+    draw.rect(80, 70, 160, 90, accent)
+    draw.text(80, 190, "Hello, Drawa!", 1, ink)
 
     -- present() показывает кадр и возвращает false, когда окно закрыто.
     if not draw.present() then
@@ -95,218 +122,601 @@ end
 draw.close()
 ```
 
-Цвет можно задавать RGB/RGBA-таблицей или зарегистрировать имя в палитре с помощью
-`draw.palette`. Геометрические команды принимают координаты в пикселях. Более полный
-интерактивный пример есть в [`example.lua`](example.lua); тестовый скрипт — [`test.lua`](test.lua).
+Важно: встроенный шрифт `draw.text` содержит только ASCII (`0x20..0x7E`), поэтому строка
+`"Привет"` в нём не отрисуется. Для кириллицы и любого Unicode используйте TTF-шрифт и
+`draw.ttfText` — см. [Текст и шрифты](#текст-и-шрифты).
+
+## Цвет и палитра
+
+Цвет в Drawa задаётся одним из трёх способов:
+
+1. **Таблицей** `{r, g, b}` или `{r, g, b, a}`. Компоненты RGB — `0..255`. Альфа — `0..1`;
+   если четвёртое число больше `1`, оно тоже трактуется как `0..255`.
+2. **Именем в палитре**. Имена **не встроены**: `"red"`, `"white"` и т. п. появятся только после
+   `draw.palette(...)`.
+3. **Индексом палитры** (числом), который вернул `draw.palette(...)`.
+
+```lua
+local red    = draw.palette("red", 235, 70, 80)        -- 0 в пустой палитре
+local gold   = draw.palette("gold", 255, 210, 90)      -- 1
+local shadow = draw.palette("shadow", 10, 12, 18, 180) -- RGBA, альфа 180/255
+
+draw.circle(80, 80, 24, red)                  -- по индексу
+draw.circle(140, 80, 24, "gold")              -- по имени
+draw.circle(200, 80, 24, { 120, 200, 255 })   -- напрямую RGB
+draw.circle(260, 80, 24, shadow)              -- полупрозрачный
+```
+
+- `draw.palette(name_or_index, r, g, b[, a]) -> index` — регистрирует или обновляет цвет и
+  возвращает **0-based** индекс. Имя должно быть длиной `1..63`, палитра вмещает до 1024 записей.
+- Если передать числовой индекс первым аргументом, можно перезаписать существующий слот.
+- `draw.alpha([0..255])` задаёт глобальную прозрачность для последующих примитивов и возвращает
+  предыдущее значение. Значения `<= 1` трактуются как доля (`0.5` = 128). Сброс — `draw.alpha(255)`.
+- В физике поле `color` у тела — **только имя в палитре** (строка), не таблица и не индекс.
+
+Попытка использовать незарегистрированное имя даёт ошибку `unknown palette 'red'`. Это самая
+частая причина падений примеров, скопированных из старых версий документации.
 
 ## Основной цикл и ввод
 
-Обычно каждый кадр состоит из четырёх шагов: обработать ввод, обновить состояние игры,
-очистить и нарисовать кадр, вызвать `draw.present()`.
+Обычный кадр: обработать ввод, обновить состояние, очистить экран, нарисовать сцену и вызвать
+`draw.present()`.
 
 ```lua
+local draw = require("draw")
+
+draw.open(640, 360)
+local bg  = draw.palette("bg", 18, 20, 28)
+local ink = draw.palette("ink", 235, 240, 255)
+
+local x, y = 320, 180
+
 while true do
-    local dt = draw.delta()
+    local dt = math.min(draw.delta(), 0.05) -- секунды, ограничиваем шаг
 
-    if draw.keypress("space") then
-        -- одноразовое действие при нажатии
-    end
-    if draw.key("right") then
-        -- удерживаемая клавиша
-    end
+    if draw.key("left")  then x = x - 180 * dt end
+    if draw.key("right") then x = x + 180 * dt end
+    if draw.key("up")    then y = y - 180 * dt end
+    if draw.key("down")  then y = y + 180 * dt end
+    if draw.keypress("escape") then break end
 
-    draw.clear({ 18, 20, 28 })
-    draw.text(20, 20, string.format("dt: %.3f", dt), 1, { 255, 255, 255 })
+    draw.clear(bg)
+    draw.fill.circle(x, y, 12, ink)
+    draw.text(16, 16, string.format("dt %.3f  x %.0f  y %.0f", dt, x, y), 1, ink)
+
     if not draw.present() then break end
 end
+
+draw.close()
 ```
 
-`draw.key(name)` проверяет, удерживается ли клавиша, а `draw.keypress(name)` — новое нажатие.
-Для прочих устройств есть `draw.mouse`, `draw.mouseposition`, `draw.mousepress`, `draw.wheel`
-и семейство `draw.gamepad*`. Координаты и дельты мыши возвращаются в пикселях framebuffer,
-поэтому они совпадают с системой координат `draw.width()`/`draw.height()` и на HiDPI.
+- `draw.key(name)` — клавиша удерживается; `draw.keypress(name)` — новое нажатие (событие
+  «съедается» после `true`). Имена: `left`, `right`, `up`, `down`, `space`, `enter`, `escape`,
+  `tab`, `backspace`, `delete`, `shift`, `rshift`, `ctrl`, `rctrl`, `alt`, `ralt`, буквы `a`..`z`,
+  цифры `0`..`9`, `f1`..`f12`. Алиасы: `esc`, `control`, `return`, `del`.
+- `draw.lastkey()` — последняя нажатая клавиша или `nil`.
 
-### Окно
+Мышь:
 
 ```lua
-draw.resize(1280, 720)          -- меняет framebuffer и размер окна
-draw.resizable(false)           -- запретить ручное изменение размера
-draw.fullscreen(true)           -- borderless fullscreen
-draw.cursor("crosshair")        -- default, pointer, text, move, wait, none, ...
+local mx, my = draw.mouseposition()      -- пиксели окна
+local only_x = draw.mouseposition("x")   -- одна координата
+local dx, dy = draw.mouse()              -- дельта за последний кадр
+local wheel_x, wheel_y = draw.wheel()
+
+if draw.mousepress("left") then          -- "left", "middle", "right"
+    -- клик
+end
+
+local last_button = draw.mousebutton()   -- последняя нажатая кнопка или nil
 ```
 
-- `draw.resize(width, height) -> boolean` пересоздаёт framebuffer и обновляет
-  `draw.width()`/`draw.height()`;
-- `draw.fullscreen([enabled]) -> boolean` включает или выключает borderless fullscreen;
-- `draw.resizable([enabled]) -> boolean` управляет изменением размера окна вручную;
-- `draw.cursor([name]) -> string` задаёт курсор: `default`, `crosshair`, `pointer`, `text`,
-  `move`, `wait`, `progress`, `notAllowed`, `grab`, `grabbing`, `none`;
-- настройки окна, заданные до `draw.open`, применяются при создании окна.
+Координаты и дельты мыши пересчитываются в пиксели окна, поэтому на HiDPI они совпадают с
+размером окна. Если выбран canvas, `draw.width()`/`draw.height()` относятся к canvas, а
+координаты мыши по-прежнему относятся к окну.
 
-### Ввод текста
-
-`draw.textInput()` возвращает весь Unicode-текст, введённый с прошлого вызова, и очищает буфер.
-IME-подтверждения попадают в тот же буфер; управляющие символы отфильтровываются. IME включён
-по умолчанию, переключить можно через `draw.ime([enabled])`.
+Текст и IME:
 
 ```lua
 local typed = ""
-local chunk = draw.textInput()
+
+-- В цикле:
+local chunk = draw.textInput()           -- весь Unicode-текст с прошлого вызова
 if chunk ~= "" then
     typed = typed .. chunk
 end
 if draw.keypress("backspace") then
     typed = typed:sub(1, -2)
 end
-if draw.keypress("f11") then
-    draw.fullscreen(not draw.fullscreen())
+```
+
+IME включён по умолчанию; переключение — `draw.ime([enabled])`. Управляющие символы
+отфильтровываются.
+
+Геймпад:
+
+```lua
+if draw.gamepadcount() > 0 then
+    local lx  = draw.gamepadstick("leftx")       -- -1..1
+    local ly  = draw.gamepadstick("lefty")
+    local rt  = draw.gamepadstick("triggerright")-- 0..1
+
+    if draw.gamepadpress("a") then                -- новое нажатие
+        -- действие
+    end
+    if draw.gamepadbutton("start") then           -- удержание
+        -- пауза
+    end
+
+    draw.gamepadrumble(0.6, 0.2, 120)             -- силы 0..1, 120 мс
 end
 ```
 
-## Примитивы и объекты
+Кнопки: `a`, `b`, `x`, `y`, `lb`, `rb`, `lt2`, `rt2`, `back`, `start`, `mode`, `l3`, `r3`,
+`dpadup`, `dpaddown`, `dpadleft`, `dpadright`. Оси: `leftx`, `lefty`, `rightx`, `righty`,
+`triggerleft`, `triggerright`, `dpadx`, `dpady`. Необязательный `index` — `1..4`.
+Имя подключённого геймпада возвращает `draw.gamepadname([index])`.
 
-Immediate-формы рисуют сразу и возвращают обычную таблицу-объект:
+## Окно и кадр
+
+Настройки окна можно задавать до `draw.open`: они применятся при создании окна.
 
 ```lua
-draw.fill.circle(100, 80, 12, "red")
-draw.line.circle(160, 80, 12, "gold", 2)
-draw.rect(20, 20, 120, 40, "blue", 10)
-draw.text(24, 100, "hello", 2, "white")
+draw.title("Моя игра")
+draw.vsync(true)
+draw.resizable(true)
+draw.cursor("crosshair")
+
+draw.open(1280, 720)
+
+draw.fullscreen(true)       -- borderless fullscreen
+draw.resize(960, 540)       -- меняет окно и framebuffer
+draw.fullscreen(false)
 ```
 
-- `draw.circle(x, y, radius, color)`;
-- `draw.ellipse(x, y, radiusX, radiusY, color)`;
-- `draw.rect(x, y, width, height, color, [angle])`;
-- `draw.roundRect(x, y, width, height, radius, color, [angle])`;
-- `draw.triangle(x1, y1, x2, y2, x3, y3, color)`;
-- `draw.polygon(points, color)`;
-- `draw.gradient(x, y, width, height, color1, color2, [mode])`;
-- `draw.arc(x, y, radius, startAngle, endAngle, color, [width])`;
-- `draw.text(x, y, text, [font], [color])`;
-- `draw.sprite(spec)`.
+| Команда | Возврат | Описание |
+|---|---|---|
+| `draw.open(width, height)` | boolean | Создаёт окно и framebuffer, очищает физический мир. Третий аргумент из старых примеров принимается, но сейчас **игнорируется**; темп задаёт `draw.vsync`. |
+| `draw.close()` | boolean | Закрывает окно/терминал, очищает физику и процедурные проигрыватели. Музыку/сэмплы микшера остановите отдельно (`draw.audio.stopMusic`, `draw.stop`). Палитра и спрайты сохраняются. |
+| `draw.present()` | boolean | Опрашивает события, рисует кадр; `false`, когда окно закрыто. Обновляет `draw.delta()`. |
+| `draw.clear(color)` | boolean | Заливает текущую цель (framebuffer или canvas). Цвет обязателен. |
+| `draw.width()` / `draw.height()` | number | Размер текущей цели: окно или активный canvas. |
+| `draw.delta()` | number | Секунды с предыдущего `present()`. |
+| `draw.title([text])` | string | Задаёт заголовок (если передан) и возвращает **предыдущий**. |
+| `draw.resize(width, height)` | boolean | Меняет размер окна и framebuffer. |
+| `draw.fullscreen([enabled])` | boolean | Включает/выключает borderless fullscreen и возвращает состояние. |
+| `draw.resizable([enabled])` | boolean | Разрешает/запрещает ручное изменение размера. |
+| `draw.cursor([name])` | string | `default`, `crosshair`, `pointer`, `text`, `move`, `wait`, `progress`, `notAllowed`, `grab`, `grabbing`, `none`. Алиасы: `arrow`, `hand`, `not-allowed`. |
+| `draw.vsync([enabled])` | boolean | Вертикальная синхронизация. |
+| `draw.mode([name])` | string | `fast` — GPU-батч простых заливок; `compatible` — пиксельный рендер. Сложные примитивы автоматически переключают режим в `compatible`. |
+| `draw.alpha([0..255])` | number | Глобальная прозрачность; возвращает предыдущее значение. |
+| `draw.pixel(x, y, color)` | boolean | Один пиксель текущей цели. |
+| `draw.getpixel(x, y)` | `r, g, b, a` или `nil` | Компоненты `0..255`; `nil` за границами текущей цели. |
 
-`draw.line` — вызываемая таблица: `draw.line(x1, y1, x2, y2, color, [width])` рисует отрезок.
-Отдельные методы: `draw.line.segment`, `draw.line.rect`, `draw.line.circle`,
-`draw.line.ellipse`, `draw.line.triangle`, `draw.line.polygon`, `draw.line.roundRect`,
-`draw.line.arc`. Параметр толщины — `width`/`lineWidth`/`stroke`.
+> `draw.present()` возвращает `false` не только при закрытии окна, но и когда терминальный вывод
+> завершился. В цикле всегда проверяйте результат.
+
+## Текст и шрифты
+
+### Встроенный пиксельный шрифт
+
+```text
+draw.text(x, y, text, [size], [color])
+```
+
+- `size` — **индекс**, а не размер в пикселях: `0` → 4 px, `1` → 8 px, `2` → 16 px, `3` → 24 px.
+  По умолчанию `1`.
+- Поддерживается только ASCII `0x20..0x7E`; байты вне диапазона пропускаются. Перенос строки —
+  `\n`.
+- Цвет по умолчанию — белый.
+- Если вместо `size` передать строку, это имя bitmap-шрифта, загруженного через `draw.import`
+  (см. ниже).
+
+```lua
+local ink = draw.palette("ink", 235, 240, 255)
+
+draw.text(20, 20, "HELLO", 1, ink)   -- 8 px
+draw.text(20, 40, "HELLO", 3, ink)   -- 24 px
+draw.text(20, 80, "LINE 1\nLINE 2", 1, ink)
+```
+
+### TTF и Unicode
+
+Для кириллицы и произвольного Unicode нужен TTF-шрифт (OTF поддерживается, если его понимает
+`ab_glyph`):
+
+```lua
+local ink = draw.palette("ink", 235, 240, 255)
+
+-- name, path, options
+draw.import("ui", "assets/Inter.ttf", { size = 24 })
+
+draw.ttfText(24, 24, "ui", "Привет, Drawa!", ink)
+local width, height = draw.ttfSize("ui", "Привет, Drawa!")
+```
+
+- `draw.ttfText(x, y, font, text, [color], [alpha])` — `alpha` `0..1` или `0..255`.
+- `draw.ttfSize(font, text) -> width, height`.
+- `draw.ttfRemove(font) -> boolean`, `draw.ttfCount() -> number`.
+- Если путь заканчивается на `.ttf`/`.otf`, `draw.import` создаёт шрифт. Одноаргументная форма
+  `draw.import("assets/Inter.ttf")` берёт имя из имени файла (`Inter`).
+
+### Bitmap-шрифт
+
+```lua
+local ink = draw.palette("ink", 235, 240, 255)
+
+draw.import("pixel", "assets/font.png", {
+    kind = "font",
+    cellw = 8, cellh = 8, first = 32, scale = 1,
+    palette = { ink },
+})
+
+draw.text(20, 20, "HELLO", "pixel", ink)
+```
+
+## Примитивы
+
+Immediate-примитивы рисуют сразу и возвращают таблицу-объект (её можно передать в `draw.draw`).
+
+```lua
+local red  = draw.palette("red", 235, 70, 80)
+local gold = draw.palette("gold", 255, 210, 90)
+local ink  = draw.palette("ink", 235, 240, 255)
+
+draw.fill.circle(100, 80, 20, red)
+draw.line.circle(160, 80, 20, gold, 3)
+draw.rect(20, 20, 120, 40, red, 10)      -- 10° поворот
+draw.text(24, 120, "HELLO", 2, ink)      -- 16 px
+```
+
+| Команда | Описание |
+|---|---|
+| `draw.circle(x, y, radius, color)` | Заливка круга. |
+| `draw.ellipse(x, y, radiusX, radiusY, color)` | Заливка эллипса. |
+| `draw.rect(x, y, width, height, color, [angle])` | Прямоугольник; `angle` в градусах. |
+| `draw.roundRect(x, y, width, height, radius, color, [angle])` | Скруглённый прямоугольник. |
+| `draw.triangle(x1, y1, x2, y2, x3, y3, color)` | Треугольник. |
+| `draw.polygon(points, color)` | Выпуклый/простой многоугольник; точки — `{x=, y=}` или `{x, y}`. |
+| `draw.gradient(x, y, width, height, color1, color2, [mode])` | Градиент: `vertical`, `horizontal`, `diagonal`, `radial`. |
+| `draw.arc(x, y, radius, startAngle, endAngle, color, [width])` | Дуга; углы в градусах. |
+| `draw.text(x, y, text, [size], [color])` | Встроенный ASCII-шрифт. |
+| `draw.sprite(spec)` | Спрайт из таблицы `{sprite=, x=, y=, ...}`. |
+
+`draw.line` — вызываемая таблица:
+
+```text
+draw.line(x1, y1, x2, y2, color, [width])  -- отрезок
+
+draw.line.segment(x1, y1, x2, y2, color, [width])
+draw.line.rect(x, y, width, height, color, [lineWidth], [angle])
+draw.line.circle(x, y, radius, color, [lineWidth])
+draw.line.ellipse(x, y, radiusX, radiusY, color, [lineWidth])
+draw.line.triangle(x1, y1, x2, y2, x3, y3, color, [lineWidth])
+draw.line.polygon(points, color, [lineWidth])
+draw.line.roundRect(x, y, width, height, radius, color, [lineWidth], [angle])
+draw.line.arc(x, y, radius, startAngle, endAngle, color, [lineWidth])
+```
 
 `draw.fill` содержит `rect`, `circle`, `ellipse`, `triangle`, `polygon`, `roundRect`, `gradient`.
 
-Отложенные объекты создаются через `draw.new`:
+## Отложенные объекты и группы
+
+`draw.new` создаёт объект без немедленного рисования. Именованные поля соответствуют позиционным
+аргументам.
 
 ```lua
-local ball = draw.new.fill.circle({ x = 100, y = 80, radius = 12, color = "red" })
-local hero = draw.new.sprite({ sprite = "hero", x = 200, y = 100, scale = 2 })
-local line = draw.new.line.segment({ x1 = 0, y1 = 0, x2 = 200, y2 = 80, color = "gold", width = 2 })
+local red  = draw.palette("red", 235, 70, 80)
+local gold = draw.palette("gold", 255, 210, 90)
 
-draw.draw({ ball, hero, line })
-ball.args[1] = 120
-draw.draw(ball)
+local ball = draw.new.fill.circle{
+    x = 100, y = 80, radius = 12, color = red,
+}
+local line = draw.new.line.segment{
+    x1 = 0, y1 = 0, x2 = 200, y2 = 80, color = gold, width = 2,
+}
+local label = draw.new.text{
+    x = 24, y = 140, text = "HI", size = 2, color = red,
+}
+
+draw.draw({ ball, line, label })
+
+ball.args[1] = 120          -- первый позиционный аргумент = x
+draw.draw(ball)             -- вернёт 1
 ```
 
 Доступны `draw.new.fill.*`, `draw.new.line.*`, `draw.new.segment`, `draw.new.text`,
-`draw.new.sprite`. Именованные поля те же, что у позиционных аргументов. У объектов линий
-толщина задаётся через `lineWidth` или `stroke`.
+`draw.new.sprite`. У объектов линий толщина задаётся по-разному:
 
-### Группы и массовое рисование
+- `draw.new.line.segment` — поле `width`;
+- остальные `draw.new.line.*` — `lineWidth` или `stroke`.
+
+Группы:
 
 ```lua
+local red  = draw.palette("red", 235, 70, 80)
+local gold = draw.palette("gold", 255, 210, 90)
+
+local dot = draw.new.fill.circle{ x = 40, y = 40, radius = 8, color = red }
+local box = draw.new.fill.rect{ x = 100, y = 20, width = 40, height = 40, color = gold }
+
 local group = draw.massive{
-    ball = draw.new.fill.circle({ x = 40, y = 40, radius = 8, color = "red" }),
-    hero = draw.new.sprite({ sprite = "hero", x = 120, y = 40, scale = 2 }),
-    line = draw.new.line.segment({ x1 = 0, y1 = 0, x2 = 200, y2 = 80, color = "gold" }),
+    dot = dot,
+    box = box,
 }
 
-draw.draw(group)                         -- все объекты
-draw.draw(group, { "ball", "hero" })     -- только выбранные
-draw.draw(group, { "-hero" })            -- все кроме hero
-draw.draw(group, {})                     -- пусто
-draw.draw(group, { only = { "ball" }, except = { "line" } })
+draw.draw(group)                                  -- все объекты, вернёт 2
+draw.draw(group, { "dot" })                       -- только dot
+draw.draw(group, { "-dot" })                      -- все кроме dot
+draw.draw(group, { only = { "box" } })            -- только box
+draw.draw(group, { except = { "box" }, "dot" })   -- dot, но не box
+draw.draw(group, {})                              -- пустой выбор = все объекты
 ```
 
-`draw.draw(object)`, `draw.draw({ objects })`, `draw.draw(massive[, selection])` возвращают
-количество нарисованных объектов. Legacy-вызов `draw.draw(x, y, name, ...)` сохранён.
+> Пустая таблица выбора **не** означает «ничего не рисовать»: это отсутствие фильтра.
+> `draw.draw` возвращает количество нарисованных объектов. Старый вызов
+> `draw.draw(x, y, name, [scale], [angle], [flip], [tint], [pivot])` сохранён.
+
+## Спрайты, анимации и tilemap
+
+### Процедурный спрайт
+
+Спрайт задаётся строками индексов палитры; `-1` — прозрачная ячейка.
+
+```lua
+local ink   = draw.palette("ink", 235, 240, 255)
+local skin  = draw.palette("skin", 255, 190, 130)
+local shine = draw.palette("shine", 255, 230, 200)
+
+local index = draw.import("hero", {
+    rows = {
+        "0,0,1,1,1,1,0,0",
+        "0,0,1,2,2,1,0,0",
+        "0,0,1,2,2,1,0,0",
+        "0,0,0,1,1,0,0,0",
+    },
+    palette = { ink, skin, shine },
+})
+print(index) -- 0-based индекс спрайта
+
+draw.draw(320, 180, "hero", 4)          -- x, y, name, scale
+draw.sprite{ sprite = "hero", x = 100, y = 100, scale = 2 }
+```
+
+`draw.import("hero", ...)` возвращает 0-based индекс спрайта. Обращаться к спрайту можно по имени
+или по этому индексу.
+
+### Изображение
+
+```lua
+draw.import("hero", "assets/hero.png", { maxcolors = 32, alpha = true })
+draw.import("assets/hero.png") -- имя "hero" из имени файла
+```
+
+Поддерживаются PNG, BMP, PPM/PGM/PBM, TGA, QOI и JPEG. Для GIF используйте `draw.frames`.
+
+### GIF и анимация
+
+```lua
+local index, frames, fps = draw.frames("walk", "assets/walk.gif", { fps = 8 })
+print(index, frames, fps)          -- кадры называются walk_0, walk_1, ...
+
+local walk = draw.animation("walk_loop", { "walk_0", "walk_1" }, 8)
+
+-- В цикле:
+local frame = walk:frame()
+if frame then
+    draw.draw(100, 100, frame, 4)
+end
+```
+
+- `draw.frames(name, path, [opts]) -> index, count, fps`. Если `fps` не задан, он вычисляется по
+  задержкам GIF (по умолчанию 10).
+- `draw.animation(name, frames, [fps]) -> animation`; методы: `frame()`, `sprite()`, `setFps(fps)`,
+  `count()`, `remove()`. `fps` по умолчанию `10`.
+
+### Tilemap
+
+```lua
+local grass = draw.palette("grass", 70, 160, 90)
+local dirt  = draw.palette("dirt", 140, 100, 60)
+
+-- Тайлы tilemap — это обычные спрайты; здесь 1x1 спрайты нужных цветов.
+draw.import("grass", { rows = { "0" }, palette = { grass } })
+draw.import("dirt",  { rows = { "0" }, palette = { dirt } })
+
+draw.import("level", {
+    rows = {
+        "000000",
+        "011110",
+        "011110",
+    },
+    tiles = { "grass", "dirt" }, -- индекс 0 -> спрайт grass, 1 -> спрайт dirt
+    size = 32,
+    solid = { 1 },               -- тайлы с индексом 1 создают статические тела
+})
+
+draw.camera(0, 0)
+draw.drawTileMap("level", 0, 0)
+```
+
+В строках `rows`: `0..9` — индексы `0..9`, `a..z` — `10..35`, `A..Z` — `36..61`,
+`.` и пробел — пустая ячейка. `size` — размер тайла в пикселях (`1..4096`). `solid` — `true`
+(все тайлы) или таблица индексов тайлов. Список `tiles` содержит **имена спрайтов**; тайл
+масштабируется до `size`.
+
+- `draw.drawTileMap(name, [camx], [camy])` — рисует карту; без координат использует камеру.
+- `draw.camera([x], [y]) -> x, y` — задаёт/возвращает смещение камеры.
+- `draw.screenToWorld(x, y) -> worldX, worldY`.
+- `draw.tilemapRemove(name) -> boolean`, `draw.tilemapCount() -> number`.
+
+## Canvas
+
+Canvas — отдельный RGBA-буфер. Рисование идёт в него, пока он выбран через `draw.setCanvas`.
+
+```lua
+local bg  = draw.palette("bg", 15, 18, 26)
+local ink = draw.palette("ink", 235, 240, 255)
+
+local canvas = draw.canvas(160, 90, bg)   -- id canvas (1-based)
+draw.setCanvas(canvas)
+draw.clear(bg)
+draw.text(8, 8, "CANVAS", 2, ink)
+draw.setCanvas(nil)                        -- вернуться в окно
+
+draw.canvasDraw(canvas, 32, 32, 2)         -- id, x, y, scale
+draw.saveImage("canvas.png", canvas)
+
+local width, height = draw.canvasSize(canvas)
+draw.canvasRemove(canvas)
+```
+
+- `draw.canvas(width, height, [color]) -> id`; размер `1..4096`, площадь не больше 16 777 216.
+- `draw.setCanvas([id]) -> previous`; `nil` — вернуться в окно.
+- `draw.canvasClear([color])` — прозрачный цвет по умолчанию.
+- `draw.canvasDraw(id, x, y, [scale], [angle], [flip], [tint], [pivot], [alpha])`.
+- `draw.canvasSize(id) -> width, height`; `draw.canvasRemove(id) -> boolean`;
+  `draw.canvasCount() -> number`.
+
+## Частицы и tween
+
+```lua
+local gold = draw.palette("gold", 255, 210, 90)
+
+-- x, y, vx, vy, life, color, size, gravity, drag
+draw.particle(320, 180, 40, -80, 1.0, gold, 3, 200, 0.5)
+
+-- x, y, count, speed, life, color, size, angle, spread, gravity, drag
+draw.emit(320, 240, 24, 90, 0.8, gold, 3, -90, 60, 120, 0.2)
+
+-- В цикле:
+draw.particleUpdate(dt)
+draw.particleDraw()
+```
+
+- `draw.particle(...) -> id`, `draw.emit(...) -> count`.
+- `draw.particleCount() -> number`, `draw.particleClear() -> boolean`.
+
+```lua
+local id = draw.tween(0, 1, 0.6, "cubicout") -- from, to, duration, easing
+local value, done = draw.tweenValue(id)
+
+-- В цикле:
+draw.tweenUpdate(dt)                         -- возвращает число активных tween
+```
+
+Easing: `linear`, `quadin`, `quadout`, `quadinout`, `cubicout`, `sineinout`, `backout`,
+`elasticout`. `draw.tweenRemove(id)`, `draw.tweenClear()`, `draw.tweenCount()`.
 
 ## Шейдеры и постобработка
 
-Шейдер можно задать таблицей `spec`, где `frag` — Lua-функция, строящая граф выражений.
-Она вызывается **один раз при регистрации**; функции `s.*` не выполняют обычные Lua-вычисления
-над пикселями, а записывают операции для GLSL.
+`frag` — Lua-функция, которая **один раз при регистрации** строит граф выражений. Функции `s.*`
+не считают пиксели в Lua, а записывают операции для GLSL.
 
 ```lua
 local draw = require("draw")
+draw.open(640, 360)
 
-local shader = draw.shader.new("crt", {
-    uniforms = { barrel = 0.03, scan = 0.18, tint = { 1.0, 0.95, 0.9 } },
+local crt = draw.shader.new("crt", {
+    uniforms = {
+        barrel = 0.03,
+        scan   = 0.18,
+        tint   = { 1.0, 0.95, 0.9 },
+    },
     frag = function(s, u)
         local p = s.uv * 2 - 1
-        local color = s.tex(s.uv + p * s.dot(p, p) * u.barrel)
+        local warped = s.uv + p * s.dot(p, p) * u.barrel
+        local color = s.tex(warped)
         local line = 1 - u.scan * s.sin(s.uv.y * s.resolution.y * 3.14159)
         return s.vec4(color.rgb * u.tint * line, color.a)
     end,
 })
 
-shader:setParam("scan", 0.3)
-shader:setParams({ barrel = 0.05 })
-shader:use()
+crt:setParam("scan", 0.3)
+crt:setParams({ barrel = 0.05 })
+crt:use()
+
+local blue = draw.palette("blue", 80, 180, 255)
+while true do
+    draw.clear({ 10, 12, 18 })
+    draw.fill.circle(320, 180, 48, blue)
+    if not draw.present() then break end
+end
 ```
 
-Сравнения нельзя писать обычными Lua-операторами (`<`, `==` и т. п.): Lua сразу превращает
-результат в boolean. Используйте `s.eq/ne/lt/lte/gt/gte`, `s.select` и `s.sum`.
+Сравнения нельзя записывать обычными операторами Lua: `==` вернёт обычный `boolean`, а `<`
+вызовет ошибку сравнения userdata. Используйте `s.eq`, `s.ne`, `s.lt`, `s.lte`, `s.gt`, `s.gte`,
+а для выбора — `s.select`.
 
-### Значения, функции и формы
+### Значения и функции DSL
 
-Встроенные значения:
-
-- `s.uv` — `vec2` координат кадра от `(0, 0)` в левом верхнем углу до `(1, 1)` в правом нижнем;
+- `s.uv` — `vec2` от `(0,0)` в левом верхнем углу до `(1,1)` в правом нижнем;
 - `s.pixel` — координаты в пикселях; `s.resolution` — размер кадра;
-- `s.time` и `s.delta` — время и длительность кадра;
-- `s.tex(uv)` / `s.texlinear(uv)` — выборка входной текстуры nearest/linear-фильтром;
-- `s.tex(name, uv)` / `s.texlinear(name, uv)` — выборка именованной текстуры.
+- `s.time` — секунды с открытия; `s.delta` — длительность кадра;
+- `s.tex([uv])` / `s.texlinear([uv])` — выборка входной текстуры nearest/linear; без `uv`
+  используется `s.uv`;
+- `s.tex(name[, uv])` / `s.texlinear(name[, uv])` — выборка именованной текстуры;
+- конструкторы `s.vec2/vec3/vec4` (алиасы `v2/v3/v4`);
+- математика: `sin`, `cos`, `tan`, `atan2`, `abs`, `sign`, `floor`, `ceil`, `fract`, `sqrt`,
+  `exp`, `log`, `pow`, `min`, `max`, `clamp`, `mix`/`lerp`, `smoothstep`, `step`, `dot`, `cross`,
+  `length`, `distance`, `normalize`, `reflect`, `sat`/`saturate`;
+- `s.select(cond, a, b)`;
+- `s.sum(n, function(i) ... end)` — разворачивает цикл, `i` = `0..n-1`, максимум 64 итерации;
+- `s.range(start, stop[, step])` — таблица констант (до 64 значений);
+- `s.range(n, function(i) ... end)` — свёртка, как `s.sum`.
 
-Доступны конструкторы `s.vec2/vec3/vec4` и математические функции: `sin`, `cos`, `tan`, `abs`,
-`sign`, `floor`, `ceil`, `fract`, `sqrt`, `exp`, `log`, `pow`, `min`, `max`, `clamp`, `mix`,
-`smoothstep`, `step`, `dot`, `cross`, `length`, `distance`, `normalize`, `reflect`. Также доступны
-`s.select(cond, a, b)` и `s.sum(n, function(i) ... end)` (цикл разворачивается максимум до 64 итераций).
+Цвет и векторы можно передавать таблицами: `{x, y}` автоматически станет `vec2`.
 
-SDF-функции возвращают знаковое расстояние: отрицательное внутри фигуры, положительное снаружи.
-Положение и размер задавайте в согласованных единицах — например, `s.pixel` для пикселей или
-`s.uv` для нормализованных координат.
+### SDF-функции
 
-- Примитивы: `s.sdfcircle`, `s.sdfbox`, `s.sdfroundbox`, `s.sdfsegment`, `s.sdfcapsule`,
-  `s.sdfring`, `s.sdfellipse`, `s.sdftriangle`, `s.sdfhexagon`, `s.sdfstar`, `s.sdfrhombus`.
-- Операции: `s.smin(a, b, k)` / `s.smax(a, b, k)` для плавного объединения/пересечения,
-  `s.sdffill(d, softness)` для заливки и `s.sdfoutline(d, width, softness)` для контура.
+SDF возвращают знаковое расстояние: отрицательное внутри фигуры, положительное снаружи.
+Положение задавайте в тех же единицах, что и точку: обычно `s.pixel`.
 
 ```lua
-draw.shader.new("sdf", {
-    uniforms = { softness = 1.5 },
+local sdf = draw.shader.new("sdf", {
+    uniforms = { softness = 1.5, edge = 2.0 },
     frag = function(s, u)
         local p = s.pixel
-        local d = s.sdfcircle(p, { 160, 120 }, 48)
-        d = s.smin(d, s.sdfbox(p, { 240, 120 }, { 56, 32 }), 18)
+        local d = s.sdfcircle(p, { 180, 120 }, 56)
+        d = s.smin(d, s.sdfbox(p, { 320, 120 }, { 64, 40 }), 20)
+
         local fill = s.sdffill(d, u.softness)
-        local edge = s.sdfoutline(d, 3, u.softness)
-        local tint = s.mix(s.vec3(0.2, 0.6, 1.0), s.vec3(1.0, 0.35, 0.5), s.uv.x)
-        return s.vec4(tint * fill + edge, 1)
+        local outline = s.sdfoutline(d, 3, u.edge)
+        local tint = s.mix(
+            s.vec3(0.15, 0.65, 1.0),
+            s.vec3(1.0, 0.3, 0.5),
+            s.uv.x
+        )
+        return s.vec4(tint * fill + outline, 1)
     end,
 })
 ```
 
+- `s.sdfcircle(p, center, r)`, `s.sdfbox(p, center, halfSize)`,
+  `s.sdfroundbox(p, center, halfSize, r)`, `s.sdfsegment(p, a, b)`,
+  `s.sdfcapsule(p, a, b, r)`, `s.sdfring(p, center, r, thickness)`,
+  `s.sdfellipse(p, center, radii)`, `s.sdftriangle(p, a, b, c)`,
+  `s.sdfhexagon(p, center, r)`, `s.sdfstar(p, center, r, inner)`,
+  `s.sdfrhombus(p, center, r)`;
+- `s.smin(a, b, k)` / `s.smax(a, b, k)` — плавное объединение/пересечение;
+- `s.sdffill(d, softness)` — заливка; `s.sdfoutline(d, width, softness)` — контур.
+
+`frag` обязан вернуть `vec4`; другой тип даёт ошибку `fragment shader must return vec4`.
+
 ### Uniforms, текстуры и цепочки
 
-- `uniforms = { name = number | {x, y} | {x, y, z} | {x, y, z, w} }` задаёт `float` или вектор
-  от `vec2` до `vec4`. Каждый uniform занимает один `vec4` слот в GLSL.
-- `shader:setParam(uniform, x[, y[, z[, w]]])` обновляет первые 1–4 компонента; неуказанные
-  компоненты сохраняют значение. `shader:setParams(table)` задаёт несколько uniform.
-- Swizzle-компоненты: `.x/.y/.z/.w`, `.r/.g/.b/.a`, `.s/.t/.p/.q` и комбинации длиной до 4 символов.
-- `textures = { original = "source" }` объявляет именованную текстуру. Сейчас поддерживаемый
-  источник — `"source"`, исходный кадр до post-processing.
+- `uniforms = { name = number | {x, y} | {x, y, z} | {x, y, z, w} }` — `float` или вектор
+  `vec2..vec4`. Каждый uniform занимает один `vec4`-слот; максимум 32 uniform и 8 текстур.
+- `shader:setParam(uniform, x[, y[, z[, w]]])` обновляет 1–4 компонента; остальные сохраняются.
+- `shader:setParams(table)` задаёт несколько uniform. Неизвестное имя — ошибка.
+- Swizzle: `.x/.y/.z/.w`, `.r/.g/.b/.a`, `.s/.t/.p/.q`, до 4 компонентов.
+- `textures = { original = "source" }` — единственный поддерживаемый источник сейчас `"source"`,
+  то есть кадр до постобработки.
 
 ```lua
-draw.shader.new("glow", {
+draw.shader.new("bloom", {
     textures = { original = "source" },
-    uniforms = { amount = 0.25 },
+    uniforms = { amount = 0.35 },
     frag = function(s, u)
         local base = s.tex(s.uv)
         local original = s.texlinear("original", s.uv)
@@ -314,187 +724,384 @@ draw.shader.new("glow", {
     end,
 })
 
-draw.shader.postFx({ "crt", "glow" }) -- цепочка эффектов
-draw.shader.postFx(nil)               -- выключить цепочку
+draw.shader.postFx("bloom")            -- один эффект
+-- или цепочка: draw.shader.postFx({ "crt", "bloom" })
+draw.shader.postFx(nil)                -- выключить
 ```
 
-`draw.shader.postFx(shader | list | nil)` задаёт список проходов. Если цепочка задана, она имеет
-приоритет над `draw.shader.use(name)`; каждый проход получает результат предыдущего через
-`s.tex(uv)`. Промежуточные проходы используют `Rgba8Unorm`, итог выводится в окно.
-
-Модуль `draw.shader`: `new`, `get`, `source`, `param`, `params`, `remove`, `use`, `postFx`,
-`postFxCount`, `count`.
+- `draw.shader.new(name, spec) -> shader`; обязательные поля: `frag` (функция DSL);
+  необязательные: `uniforms` и `textures`.
+- `draw.shader.get(name) -> shader | nil`, `draw.shader.source(name)`, `draw.shader.param(...)`,
+  `draw.shader.params(...)`, `draw.shader.remove(name)`, `draw.shader.use([name])`,
+  `draw.shader.postFx([name | list | nil]) -> count`, `draw.shader.postFxCount()`,
+  `draw.shader.count()`.
+- `shader:name()`, `shader:source()`, `shader:setParam(...)`, `shader:setParams(table)`,
+  `shader:use()`, `shader:remove()`.
+- `draw.shader.postFx(name)` принимает имя или индекс шейдера, таблицу имён или `nil`. Цепочка
+  имеет приоритет над `draw.shader.use(name)`; каждый проход получает результат предыдущего через
+  `s.tex(uv)`. Промежуточные проходы — `Rgba8Unorm`, итог выводится в окно.
+- Встроенный шейдер `soft` доступен сразу: `draw.shader.use("soft")`. `draw.shader.count()`
+  включает его.
 
 ## Терминальный режим
 
-Терминальный буфер работает отдельно от графического окна. `draw.present()` выводит изменения
-в stdout; после первого кадра печатаются только изменившиеся ячейки. При включении режима
-терминал переключается в alternate screen, а `draw.term.close()` восстанавливает его.
+Терминальный буфер работает независимо от окна. При первом `draw.present()` включается
+alternate screen, курсор скрывается; `draw.term.close()` восстанавливает терминал. После первого
+кадра печатаются только изменившиеся ячейки — это дешёвый способ сделать текстовый интерфейс.
 
 ```lua
-draw.term.open(40, 12)
-draw.term.clear()
-draw.term.write(2, 1, "Цветной текст", {
+local draw = require("draw")
+
+local red  = draw.palette("red", 255, 80, 90)
+local blue = draw.palette("blue", 80, 160, 255)
+local ink  = draw.palette("ink", 235, 240, 255)
+
+draw.term.open(48, 12)
+draw.term.clear(blue)
+draw.term.write(2, 1, "Drawa terminal", {
     from = "red",
     to = "blue",
     mode = "horizontal",
 })
-draw.term.gradient(2, 3, 20, 4, "red", "blue", "diagonal", "█")
-local char, r, g, b = draw.term.read(2, 1)
+draw.term.write(2, 3, "24-bit ANSI color", ink)
+draw.term.gradient(2, 5, 20, 3, "red", "blue", "diagonal", "█")
+
+local ch, r, g, b = draw.term.read(2, 1)
+print(ch, r, g, b)
+
 draw.present()
 draw.term.close()
 ```
 
-- `draw.term.open(width, height)` создаёт буфер или меняет его размер;
-  `draw.term.close()` завершает режим.
-- `draw.term.clear([color])` очищает буфер.
-- `draw.term.write(x, y, text, [color])` пишет текст, поддерживает `\n` и градиент.
-- `draw.term.read(x, y)` возвращает символ и разрешённые компоненты `r, g, b`.
-- `draw.term.gradient(x, y, w, h, color1, color2, [mode], [symbol])` заливает прямоугольник.
-  Режимы: `vertical`, `horizontal`, `diagonal`, `radial`; символ по умолчанию — `█`.
-- `draw.term.physics([scale], [color], [symbol])` выводит физические тела в терминал.
-  `scale` — размер world-пикселей на ячейку (по умолчанию `8`); `color` — цвет тел без
-  собственного цвета; `symbol` — символ заливки (по умолчанию `█`).
+- `draw.term.open(width, height)` — создаёт буфер или меняет размер (`1..1000` по каждой оси).
+- `draw.term.close()` — завершает режим и восстанавливает экран.
+- `draw.term.clear([color])` — очищает буфер (по умолчанию белым).
+- `draw.term.write(x, y, text, [color])` — пишет текст; поддерживает `\n` и градиент
+  `{from=, to=, mode=}`. Координаты 0-based.
+- `draw.term.read(x, y)` — возвращает `char, r, g, b` (`0..255`) или `nil`.
+- `draw.term.gradient(x, y, w, h, color1, color2, [mode], [symbol])` — заливает прямоугольник.
+  Режимы: `vertical`, `horizontal`, `diagonal`, `radial`; символ по умолчанию `█`.
+- `draw.term.physics([scale], [color], [symbol])` — рисует физические тела. `scale` — мировых
+  пикселей на ячейку (по умолчанию `8`), `color` — цвет тел без своего цвета, `symbol` — символ
+  заливки (`█`).
 
-Цвет можно передать именем, индексом палитры или таблицей `{r, g, b}`. Поддерживаются
-24-bit ANSI-цвета.
+Цвета терминала подчиняются тем же правилам, что и остальная графика: это имя из палитры, индекс
+или таблица `{r, g, b}`. ANSI-вывод — 24-bit truecolor, но **имена ANSI вроде `"red"` сами по себе
+не работают** — сначала вызовите `draw.palette("red", ...)`.
 
 ## Физика
 
-Единицы измерения — пиксели и секунды, углы — градусы. Тела имеют целочисленный `id` (1-based),
-`draw.physics.body` возвращает userdata `Body`; функции принимают и `Body`, и числовой `id`.
-`draw.open` и `draw.close` очищают физический мир; палитра и спрайты сохраняются.
+Единицы — пиксели и секунды; углы — градусы; ось Y направлена вниз. Тела имеют целочисленный
+`id` (1-based). `draw.physics.body` возвращает userdata `Body`; функции принимают и `Body`, и
+числовой id. `draw.open` и `draw.close` очищают физический мир; палитра и спрайты сохраняются.
 
 ```lua
-draw.physics.world(0, 600) -- гравитация по X и Y
+local draw = require("draw")
+
+draw.open(640, 360)
+draw.title("Physics")
+
+local bg    = draw.palette("bg", 18, 20, 28)
+local ink   = draw.palette("ink", 235, 240, 255)
+local floor_color = draw.palette("floor", 90, 110, 140)
+local ball_color  = draw.palette("ball", 255, 170, 70)
+
+draw.physics.world(0, 900) -- гравитация: X = 0, Y = 900 (вниз)
+
 local floor = draw.physics.body({
-    box = { width = 320, height = 20 }, x = 160, y = 220,
-    type = "static", color = "gray"
+    box = { width = 480, height = 24 },
+    x = 320, y = 330,
+    type = "static",
+    color = "floor",       -- только имя из палитры
 })
+
 local ball = draw.physics.body({
-    circle = { radius = 10 }, x = 40, y = 20,
-    restitution = 0.4, friction = 0.6, color = "orange"
+    circle = { radius = 16 },
+    x = 320, y = 100,
+    mass = 1,
+    restitution = 0.6,
+    friction = 0.4,
+    color = "ball",
 })
 
 draw.physics.callback(function(a, b, x, y, nx, ny, sensor)
-    if not sensor then draw.play("hit") end
+    if sensor then return end
+    -- a и b — userdata Body; (x, y) — точка контакта, (nx, ny) — нормаль
 end)
 
 while true do
-    draw.clear({ 18, 18, 24, 1 })
     if draw.keypress("space") then
-        ball:applyImpulse(0, -180)
+        ball:applyImpulse(0, -420) -- импульс, а не скорость
     end
-    draw.physics.step()
+    if draw.keypress("r") then
+        ball:setPosition(320, 100)
+        ball:setVelocity(0, 0, 0)
+    end
+
+    local dt = math.min(draw.delta(), 1 / 30)
+    local contacts = draw.physics.step(dt) -- количество контактов на шаге
+
+    draw.clear(bg)
     draw.physics.draw()
+    draw.text(16, 16, string.format("bodies %d  contacts %d",
+        draw.physics.bodyCount(), contacts), 1, ink)
+
     if not draw.present() then break end
 end
+
 draw.close()
 ```
 
-Формы тела: `{circle={radius=10}}`, `{box={width=20,height=12}}`, `{sprite="hero",scale=2}` и
-`{triangle={x1=0,y1=-8,x2=8,y2=8,x3=-8,y3=8}}`. Общие поля: `x`, `y`, `angle`, `vx`, `vy`,
-`omega`, `type`, `mass`, `density`, `restitution`, `friction`, `lineardamping`, `angulardamping`,
+### Тела
+
+Формы:
+
+```lua
+local forms = {
+    { circle = { radius = 10 } },
+    { box = { width = 20, height = 12 } },
+    { sprite = "hero", scale = 2 },
+    { triangle = { x1 = 0, y1 = -8, x2 = 8, y2 = 8, x3 = -8, y3 = 8 } },
+}
+```
+
+Общие поля: `x`, `y`, `angle`, `vx`, `vy`, `omega`, `type` (`dynamic` по умолчанию, `static`,
+`kinematic`), `mass`, `density`, `restitution`, `friction`, `lineardamping`, `angulardamping`,
 `sensor`, `category`, `mask`, `color`.
 
 `Body`:
 
-- `body:id() -> number`, `body:alive() -> boolean`;
-- `body:position() -> x, y, angle`;
-- `body:velocity() -> vx, vy, omega`;
-- `body:setPosition(x, y[, angle])`;
-- `body:setVelocity(vx, vy[, omega])`;
-- `body:applyForce(fx, fy)`;
-- `body:applyImpulse(ix, iy)`;
-- `body:filter([category[, mask]]) -> category, mask`;
-- `body:draw([color])`;
-- `body:remove() -> boolean`.
+| Метод | Возврат | Описание |
+|---|---|---|
+| `body:id()` | number | Идентификатор. |
+| `body:alive()` | boolean | Тело ещё существует. |
+| `body:position()` | `x, y, angle` | Угол в градусах. |
+| `body:velocity()` | `vx, vy, omega` | `omega` в градусах/с. |
+| `body:setPosition(x, y[, angle])` | boolean | |
+| `body:setVelocity(vx, vy[, omega])` | boolean | |
+| `body:applyForce(fx, fy)` | boolean | Сила суммируется до следующего шага. |
+| `body:applyImpulse(ix, iy)` | boolean | Импульс меняет скорость на `impulse / mass`. |
+| `body:filter([category[, mask]])` | `category, mask` | Без аргументов возвращает текущие значения. |
+| `body:draw([color])` | boolean | Рисует тело. |
+| `body:remove()` | boolean | Удаляет тело и связанные соединения. |
 
 Модуль `draw.physics`:
 
-- `draw.physics.world([gx, gy]) -> gx, gy`;
-- `draw.physics.clear() -> boolean`;
-- `draw.physics.body(shape) -> Body`;
-- `draw.physics.step([dt]) -> contacts`;
-- `draw.physics.draw([color])`;
-- `draw.physics.position(body) -> x, y, angle`;
-- `draw.physics.velocity(body) -> vx, vy, omega`;
-- `draw.physics.setPosition(body, x, y[, angle])`;
-- `draw.physics.setVelocity(body, vx, vy[, omega])`;
-- `draw.physics.applyForce(body, fx, fy)`;
-- `draw.physics.applyImpulse(body, ix, iy)`;
-- `draw.physics.filter(body[, category[, mask]]) -> category, mask`;
-- `draw.physics.remove(body) -> boolean`;
-- `draw.physics.contacts() -> table`;
-- `draw.physics.callback([fn]) -> boolean` — аргументы колбэка `Body`;
-- `draw.physics.joint(kind, a, b[, options]) -> id` — `distance`, `spring`, `pin`;
-- `draw.physics.jointRemove(id) -> boolean`;
-- `draw.physics.raycast(x1, y1, x2, y2[, cat[, mask]]) -> Body, x, y, nx, ny, t` или `nil`;
-- `draw.physics.bodyCount() -> number`;
-- `draw.physics.jointCount() -> number`.
+| Команда | Возврат | Описание |
+|---|---|---|
+| `draw.physics.world([gx, gy])` | `gx, gy` | Задаёт/возвращает гравитацию. |
+| `draw.physics.clear()` | boolean | Удаляет все тела и соединения. |
+| `draw.physics.body(shape)` | Body | Создаёт тело. |
+| `draw.physics.step([dt])` | number | Шаг физики; возвращает **количество контактов**, не таблицу. `dt` в секундах; без аргумента — время с прошлого `present()`. |
+| `draw.physics.draw([color])` | boolean | Рисует тела (своим цветом или заданным). |
+| `draw.physics.position(body)` | `x, y, angle` | |
+| `draw.physics.velocity(body)` | `vx, vy, omega` | |
+| `draw.physics.setPosition(body, x, y[, angle])` | boolean | |
+| `draw.physics.setVelocity(body, vx, vy[, omega])` | boolean | |
+| `draw.physics.applyForce(body, fx, fy)` | boolean | |
+| `draw.physics.applyImpulse(body, ix, iy)` | boolean | |
+| `draw.physics.filter(body[, category[, mask]])` | `category, mask` | |
+| `draw.physics.remove(body)` | boolean | |
+| `draw.physics.contacts()` | table | Контакты последнего шага: `{a=Body, b=Body, x=, y=, nx=, ny=, sensor=}`. |
+| `draw.physics.callback([fn])` | boolean | Колбэк на каждый контакт; `nil` отключает. Аргументы: `Body a, Body b, x, y, nx, ny, sensor`. |
+| `draw.physics.joint(kind, a, b[, opts])` | id | Соединение `distance`, `spring` или `pin`. |
+| `draw.physics.jointRemove(id)` | boolean | |
+| `draw.physics.raycast(x1, y1, x2, y2[, cat[, mask]])` | `Body, x, y, nx, ny, t` или `nil` | |
+| `draw.physics.bodyCount()` | number | |
+| `draw.physics.jointCount()` | number | |
+
+Соединения и raycast:
+
+```lua
+-- Якорь и груз: обе формы создаются в текущем мире.
+local anchor = draw.physics.body({
+    circle = { radius = 6 }, x = 320, y = 60, type = "static",
+})
+local ball = draw.physics.body({
+    circle = { radius = 10 }, x = 320, y = 120,
+})
+
+local joint = draw.physics.joint("spring", ball, anchor, {
+    rest = 40,        -- длина покоя (альтернатива — length)
+    stiffness = 120,  -- для spring до 10000; для distance/pin 0..1
+    damping = 3,
+    -- ax, ay, bx, by — локальные точки крепления на телах A и B
+})
+draw.physics.jointRemove(joint)
+
+local hit, hx, hy, nx, ny, t = draw.physics.raycast(320, 0, 320, 360)
+if hit then
+    print(hit:id(), hx, hy, nx, ny, t)
+end
+```
 
 ## Звук
 
-`draw.audio` группирует микшер, музыку и каналы:
+`draw.audio` группирует микшер, музыку, каналы и listener. Громкость — `0..255`; значения `<= 1`
+трактуются как доля (`0.5` = 128).
 
-- `draw.audio.playSample(name, [volume], [loops], [x], [y], [pan])` — `loops = 0` означает
-  бесконечный повтор;
-- `draw.audio.playMusic(name, [loops], [volume])`;
-- `draw.audio.stopMusic()`, `draw.audio.musicPause([paused])`,
-  `draw.audio.musicPlaying()`, `draw.audio.musicVolume([volume])`;
-- `draw.audio.masterVolume([volume])`;
-- `draw.audio.channelVolume(channel[, volume])`, `draw.audio.channelPan(channel[, pan])`,
-  `draw.audio.stopChannel(channel)`;
-- `draw.audio.listener([x, y, spread])`;
-- `draw.audio.mixerRemove(name)`, `draw.audio.mixerCount()`.
+```lua
+local draw = require("draw")
+draw.open(640, 360)
 
-Импорт с `notes`/`melody`/`midi`/`audio` возвращает userdata `Sound`. Методы:
-`sound:play([volume], [loops], [x], [y], [pan])`, `sound:stop()`, `sound:volume([value])`,
-`sound:name()`, `sound:kind()`, `sound:remove()`. Для музыки `loops = 0` означает бесконечный
-повтор, положительное число — число повторов, по умолчанию `1`.
+draw.audio.masterVolume(200)
+draw.audio.listener(320, 180, 400) -- x, y, spread
 
-## Справочник команд
+-- Процедурная мелодия из нот: import возвращает количество нот
+local notes = draw.import("jump", {
+    notes = { { "C5", 0.08 }, { "G5", 0.16 } },
+})
+print(notes) -- 2
+draw.play("jump", 180, 2.0, "square") -- volume, speed, wave
 
-Модуль экспортирует команды для окна и рисования, ввода, спрайтов и canvas, анимации,
-шейдеров, звука, шрифтов, tilemap, частиц, tween, терминала и физики. Необязательно запоминать
-все имена. `draw.help()` печатает сгруппированный список с сигнатурами и возвращает `nil`;
-`draw.help("pixel")` возвращает сигнатуру одной команды; `draw.help("physics")`, `"shader"`,
-`"term"`, `"audio"`, `"fill"`, `"line"` и `"new"` возвращают подробную справку по модулю.
-Неизвестное имя возвращает `nil`.
+-- Файл: WAV/OGG/MP3/FLAC/M4A/Opus/OGA
+local theme = draw.import("theme", "assets/theme.ogg", { mode = "music" })
+draw.audio.playMusic("theme", 0, 160) -- 0 = бесконечно
+-- theme:play(160, 0) — то же через userdata
 
-Группы для ориентира:
+local hit = draw.import("hit", "assets/hit.wav", { mode = "sample" })
+local channel = draw.audio.playSample("hit", 200, 1, 320, 180, 0)
+draw.audio.channelVolume(channel, 128)
 
-- окно: `open`, `mode`, `vsync`, `present`, `close`, `clear`, `pixel`, `getpixel`, `width`,
-  `height`, `title`, `delta`, `alpha`;
-- ввод: `key`, `keypress`, `lastkey`, `mouse`, `mouseposition`, `mousebutton`, `mousepress`,
-  `wheel`, `gamepad*`;
-- примитивы: `fill.*`, `line.*`, `rect`, `circle`, `ellipse`, `triangle`, `polygon`,
-  `roundRect`, `gradient`, `arc`, `text`, `sprite`, `massive`, `draw`;
-- ресурсы: `palette`, `import`, `frames`, `animation`, `sprite`;
-- изображения и файлы: `saveImage`, `readFile`, `writeFile`, `exists`, `listDir`;
-- канвасы: `canvas`, `setCanvas`, `canvasClear`, `canvasSize`, `canvasRemove`, `canvasCount`,
-  `canvasDraw`;
-- частицы и tweens: `particle`, `emit`, `particleUpdate`, `particleDraw`, `particleClear`,
-  `particleCount`, `tween`, `tweenValue`, `tweenUpdate`, `tweenRemove`, `tweenClear`, `tweenCount`;
-- терминал: `term.*`;
-- шейдеры: `shader.*`;
-- физика: `physics.*`;
-- звук: `audio.*`, а также процедурные `melody`, `play`, `stop`;
-- шрифты и tilemaps: `ttf`, `ttfText`, `ttfSize`, `ttfRemove`, `ttfCount`, `tilemap`,
-  `drawTileMap`, `camera`, `screenToWorld`, `tilemapRemove`, `tilemapCount`, `collision`,
-  `contactangle`.
+-- Sound userdata
+theme:play(160, 0)   -- volume, loops (0 = бесконечно)
+theme:volume(120)
+theme:stop()
+hit:play(200)
+hit:remove()
+```
 
-Импорт ресурсов распознаёт PNG, BMP, PPM (`P3`/`P6`), PGM (`P2`/`P5`), PBM (`P1`/`P4`),
-TGA, QOI, JPEG, GIF (через `draw.frames`), шрифты TTF/OTF, MIDI и аудиофайлы
-WAV/OGG/MP3/FLAC/M4A. `draw.saveImage(path, [source])` сохраняет PNG, BMP, PPM или QOI;
-`source` — `nil`/`"screen"` для текущего кадра или id canvas. `draw.readFile`,
-`draw.writeFile`, `draw.exists`, `draw.listDir` дают базовый доступ к файлам без shell.
+Методы `draw.audio`:
+
+| Команда | Описание |
+|---|---|
+| `draw.audio.playSample(name, [volume], [loops], [x], [y], [pan])` | `loops = 0` — бесконечно; возвращает канал. |
+| `draw.audio.playMusic(name, [loops], [volume])` | `loops` по умолчанию `1`, `0` — бесконечно. |
+| `draw.audio.stopMusic()`, `draw.audio.musicPause([paused])`, `draw.audio.musicPlaying()` | Управление музыкой. |
+| `draw.audio.musicVolume([volume])`, `draw.audio.masterVolume([volume])` | Громкость, возвращает текущую. |
+| `draw.audio.channelVolume(channel[, volume])`, `draw.audio.channelPan(channel[, pan])`, `draw.audio.stopChannel(channel)` | Каналы; `channel` — **0-based**, как его вернул `playSample`/`Sound:play`. |
+| `draw.audio.listener([x, y, spread])` | Позиция слушателя; возвращает `x, y, spread`. |
+| `draw.audio.mixerRemove(name)`, `draw.audio.mixerCount()` | Управление загруженными звуками. |
+
+`draw.play(name, [volume], [speed], [wave])` проигрывает процедурную мелодию (а если под этим
+именем уже импортирован звук — его). Волны: `sine` (по умолчанию), `square`, `triangle`,
+`saw`/`sawtooth`. `draw.stop()` останавливает процедурные мелодии, сэмплы и музыку микшера.
+
+`draw.import` возвращает:
+
+- `{ notes = ... }` или `kind = "melody"` → **количество нот** (number);
+- `.mid`/`.midi` → `index, speed`;
+- аудиофайл (`.wav`, `.ogg`, `.mp3`, `.flac`, `.m4a`, `.opus`, `.oga`) → userdata `Sound`.
+
+Методы `Sound`: `name()`, `kind()` (`sample`, `music`, `sound`),
+`play([volume], [loops], [x], [y], [pan])`, `stop()`, `volume([value])`, `remove()`.
+Учтите: `stop()` и `volume()` реально работают для музыки; для сэмпла `stop()` возвращает `false`,
+а `volume()` — `nil`.
+
+## Справочник API
+
+Полный список с сигнатурами печатает `draw.help()`. `draw.help("pixel")` возвращает строку для
+одной команды, `draw.help("physics")` (а также `"shader"`, `"audio"`, `"term"`, `"fill"`,
+`"line"`, `"new"`) — справку по модулю; неизвестное имя возвращает `nil`.
+
+### Ресурсы и файлы
+
+| Команда | Возврат | Описание |
+|---|---|---|
+| `draw.palette(name_or_index, r, g, b[, a])` | index | Регистрирует цвет. |
+| `draw.import(name, [opts])`, `draw.import(path)`, `draw.import(name, path, [opts])` | index, id, count или Sound | Импорт спрайта, шрифта, tilemap, мелодии или звука. |
+| `draw.frames(name, path, [opts])` | `index, count, fps` | GIF-кадры и анимация. |
+| `draw.animation(name, frames, [fps])` | animation | Явная анимация из имён кадров. |
+| `draw.saveImage(path, [source])` | boolean | PNG/BMP/PPM/QOI по расширению. `source`: `nil`, `"screen"`/`"frame"`/`"window"` или id canvas. |
+| `draw.readFile(path)` | string или nil | Бинарно-безопасное чтение. |
+| `draw.writeFile(path, data)` | boolean | Запись строки. |
+| `draw.exists(path)` | boolean | |
+| `draw.listDir([path])` | table | Отсортированные имена (1-based). |
+
+Формы `draw.import`:
+
+- `draw.import("hero", "assets/hero.png")` — имя и путь;
+- `draw.import("assets/hero.png")` — имя из имени файла;
+- `draw.import("hero", { rows = ..., palette = ... })` — процедурный спрайт;
+- `draw.import("hit", "assets/hit.wav", { mode = "sample" })` — звук.
+
+Возврат зависит от типа: спрайт/tilemap — 0-based индекс, TTF/аудио — id (аудио часто
+превращается в userdata `Sound`), мелодия — количество нот, MIDI — `index, speed`.
+
+### Остальные группы
+
+- **Шрифты**: `draw.ttfText`, `draw.ttfSize`, `draw.ttfRemove`, `draw.ttfCount` (шрифт создаётся
+  через `draw.import`).
+- **Сцена**: `draw.drawTileMap`, `draw.camera`, `draw.screenToWorld`, `draw.tilemapRemove`,
+  `draw.tilemapCount`, `draw.collision`, `draw.contactangle`.
+- **Canvas**: `draw.canvas`, `draw.setCanvas`, `draw.canvasClear`, `draw.canvasSize`,
+  `draw.canvasRemove`, `draw.canvasCount`, `draw.canvasDraw`.
+- **Частицы**: `draw.particle`, `draw.emit`, `draw.particleUpdate`, `draw.particleDraw`,
+  `draw.particleClear`, `draw.particleCount`.
+- **Tween**: `draw.tween`, `draw.tweenValue`, `draw.tweenUpdate`, `draw.tweenRemove`,
+  `draw.tweenClear`, `draw.tweenCount`.
+- **Терминал**: `draw.term.*` (см. выше).
+- **Шейдеры**: `draw.shader.*` (см. выше).
+- **Физика**: `draw.physics.*` (см. выше).
+- **Звук**: `draw.audio.*`, `draw.play`, `draw.stop`.
+
+## Ограничения
+
+| Что | Лимит |
+|---|---|
+| Палитра | 1024 записи; имя `1..63` символа |
+| Спрайты | 1024 |
+| Физические тела / соединения | 512 / 256; контактов до 1024 |
+| Частицы / tweens | 2048 / 128 |
+| Canvas | `1..4096` по стороне, площадь до 16 777 216 |
+| Терминал | `1..1000` по стороне |
+| Tilemap | размер тайла `1..4096` |
+| Шейдер | 32 uniform, 8 текстур, `s.sum`/`s.range` до 64 итераций |
+| Встроенный шрифт | ASCII `0x20..0x7E`, размеры 4/8/16/24 px |
+
+## Старые имена и миграция
+
+Старые слитные имена удалены: используйте подмодули и camelCase. Соответствия:
+
+| Было | Стало |
+|---|---|
+| `draw.physicsbody` | `draw.physics.body` |
+| `draw.physicsworld` | `draw.physics.world` |
+| `draw.physicsstep` | `draw.physics.step` |
+| `draw.musicvolume` | `draw.audio.musicVolume` |
+| `draw.playsample` | `draw.audio.playSample` |
+| `draw.termclear` | `draw.term.clear` |
+| `draw.termgradient` | `draw.term.gradient` |
+| `draw.setcanvas` | `draw.setCanvas` |
+| `draw.saveimage` | `draw.saveImage` |
+| `draw.drawtilemap` | `draw.drawTileMap` |
+| `draw.ttftext` | `draw.ttfText` |
+| `draw.shaderparam` | `shader:setParam` или `draw.shader.param` |
+
+Также:
+
+- `draw.square` и `draw.roundrect` удалены (`nil`); используйте `draw.rect`/`draw.new.fill.rect`
+  и `draw.roundRect`/`draw.new.fill.roundRect`.
+- `draw.tilemap` и `draw.ttf` как отдельные команды **не существуют**; используйте `draw.import`,
+  `draw.frames`, `draw.ttfText`.
+- `draw.melody` как команда не существует; мелодии импортируются через `draw.import`.
+- `draw.clear()` без цвета — ошибка; цвет обязателен.
+- `draw.physics.step()` возвращает число контактов, а не таблицу: таблица — `draw.physics.contacts()`.
 
 ## Проверки проекта
 
 ```sh
-# Lua-символы нужны линковщику тестов.
+# Сборка библиотеки.
+cargo build --release
+
+# Форматирование.
+cargo fmt --check
+
+# Тесты и clippy: Lua-символы нужны линковщику тестов.
 RUSTFLAGS="-C link-arg=-llua5.4" cargo test
 RUSTFLAGS="-C link-arg=-llua5.4" cargo clippy --all-targets -- -D warnings
-cargo fmt --check
 ```
+
+Если `cargo build` падает на `libz.so.1`, установите zlib (Debian/Ubuntu: `zlib1g`,
+Fedora: `zlib`). Если тесты падают на символах `lua_*`, проверьте имя системной библиотеки Lua 5.4
+и флаг `-llua5.4`.
