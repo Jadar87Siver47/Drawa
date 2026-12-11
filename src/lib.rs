@@ -169,38 +169,86 @@ const HELP: &[(&str, &str)] = &[
     ("writeFile", "draw.writeFile(path, data) -> boolean"),
     ("exists", "draw.exists(path) -> boolean"),
     ("listDir", "draw.listDir([path]) -> table"),
-    ("canvas", "draw.canvas(width, height, [color]) -> id"),
-    ("setCanvas", "draw.setCanvas([id]) -> previous"),
-    ("canvasClear", "draw.canvasClear([color])"),
-    ("canvasSize", "draw.canvasSize(id) -> width, height"),
-    ("canvasRemove", "draw.canvasRemove(id) -> boolean"),
-    ("canvasCount", "draw.canvasCount() -> count"),
-    ("canvasDraw", "draw.canvasDraw(id, x, y, ...)"),
+    (
+        "canvas",
+        "draw.canvas.* — модуль; draw.canvas(...) — deprecated alias для draw.canvas.create",
+    ),
+    (
+        "setCanvas",
+        "draw.setCanvas([id]) -> previous (deprecated: draw.canvas.set)",
+    ),
+    (
+        "canvasClear",
+        "draw.canvasClear([color]) (deprecated: draw.canvas.clear)",
+    ),
+    (
+        "canvasSize",
+        "draw.canvasSize(id) -> width, height (deprecated: draw.canvas.size)",
+    ),
+    (
+        "canvasRemove",
+        "draw.canvasRemove(id) -> boolean (deprecated: draw.canvas.remove)",
+    ),
+    (
+        "canvasCount",
+        "draw.canvasCount() -> count (deprecated: draw.canvas.count)",
+    ),
+    (
+        "canvasDraw",
+        "draw.canvasDraw(id, x, y, ...) (deprecated: draw.canvas.draw)",
+    ),
     (
         "shader",
         "draw.shader.* — шейдеры и postFx; подробнее draw.help(\"shader\")",
     ),
     (
         "particle",
-        "draw.particle(x, y, vx, vy, life, color, [size], [gravity], [drag]) -> id",
+        "draw.particle.* — модуль; draw.particle(...) — deprecated alias для draw.particle.add",
     ),
     (
         "emit",
         "draw.emit(x, y, count, speed, life, color, ...) -> count",
     ),
-    ("particleUpdate", "draw.particleUpdate([dt]) -> count"),
-    ("particleDraw", "draw.particleDraw()"),
-    ("particleClear", "draw.particleClear() -> boolean"),
-    ("particleCount", "draw.particleCount() -> count"),
+    (
+        "particleUpdate",
+        "draw.particleUpdate([dt]) -> count (deprecated: draw.particle.update)",
+    ),
+    (
+        "particleDraw",
+        "draw.particleDraw() (deprecated: draw.particle.draw)",
+    ),
+    (
+        "particleClear",
+        "draw.particleClear() -> boolean (deprecated: draw.particle.clear)",
+    ),
+    (
+        "particleCount",
+        "draw.particleCount() -> count (deprecated: draw.particle.count)",
+    ),
     (
         "tween",
-        "draw.tween(from, to, duration, [easing], [delay]) -> id",
+        "draw.tween.* — модуль; draw.tween(...) — deprecated alias для draw.tween.create",
     ),
-    ("tweenValue", "draw.tweenValue(id) -> value, done"),
-    ("tweenUpdate", "draw.tweenUpdate([dt]) -> active"),
-    ("tweenRemove", "draw.tweenRemove(id) -> boolean"),
-    ("tweenClear", "draw.tweenClear() -> boolean"),
-    ("tweenCount", "draw.tweenCount() -> count"),
+    (
+        "tweenValue",
+        "draw.tweenValue(id) -> value, done (deprecated: draw.tween.value)",
+    ),
+    (
+        "tweenUpdate",
+        "draw.tweenUpdate([dt]) -> active (deprecated: draw.tween.update)",
+    ),
+    (
+        "tweenRemove",
+        "draw.tweenRemove(id) -> boolean (deprecated: draw.tween.remove)",
+    ),
+    (
+        "tweenClear",
+        "draw.tweenClear() -> boolean (deprecated: draw.tween.clear)",
+    ),
+    (
+        "tweenCount",
+        "draw.tweenCount() -> count (deprecated: draw.tween.count)",
+    ),
     (
         "audio",
         "draw.audio.* — звук и микшер; подробнее draw.help(\"audio\")",
@@ -217,14 +265,27 @@ const HELP: &[(&str, &str)] = &[
     ("ttfSize", "draw.ttfSize(font, text) -> width, height"),
     ("ttfRemove", "draw.ttfRemove(font) -> boolean"),
     ("ttfCount", "draw.ttfCount() -> count"),
-    ("drawTileMap", "draw.drawTileMap(name, [camx], [camy])"),
+    (
+        "drawTileMap",
+        "draw.drawTileMap(name, [camx], [camy]) (deprecated: draw.tilemap.draw)",
+    ),
     ("camera", "draw.camera([x], [y]) -> x, y"),
     (
         "screenToWorld",
         "draw.screenToWorld(x, y) -> worldx, worldy",
     ),
-    ("tilemapRemove", "draw.tilemapRemove(name) -> boolean"),
-    ("tilemapCount", "draw.tilemapCount() -> count"),
+    (
+        "tilemapRemove",
+        "draw.tilemapRemove(name) -> boolean (deprecated: draw.tilemap.remove)",
+    ),
+    (
+        "tilemapCount",
+        "draw.tilemapCount() -> count (deprecated: draw.tilemap.count)",
+    ),
+    (
+        "tilemap",
+        "draw.tilemap.* — tilemap draw/remove/count; подробнее draw.help(\"tilemap\")",
+    ),
     ("collision", "draw.collision(a, b) -> boolean"),
     (
         "contactangle",
@@ -355,6 +416,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "screenToWorld",
             "tilemapRemove",
             "tilemapCount",
+            "tilemap",
             "collision",
             "contactangle",
         ],
@@ -447,6 +509,51 @@ Sound userdata:
   sound:name(); sound:kind()
   sound:play([volume], [loops], [x], [y], [pan])
   sound:stop(); sound:volume([value]); sound:remove()"#,
+    ),
+    (
+        "canvas",
+        r#"draw.canvas.create(width, height, [color]) -> id
+draw.canvas.set([id]) -> previous
+draw.canvas.clear([color])
+draw.canvas.size(id) -> width, height
+draw.canvas.remove(id) -> boolean
+draw.canvas.count() -> count
+draw.canvas.draw(id, x, y, ...)
+
+Deprecated aliases: draw.canvas(...), draw.setCanvas, draw.canvasClear,
+draw.canvasSize, draw.canvasRemove, draw.canvasCount, draw.canvasDraw."#,
+    ),
+    (
+        "particle",
+        r#"draw.particle.add(x, y, vx, vy, life, color, [size], [gravity], [drag]) -> id
+draw.particle.emit(x, y, count, speed, life, color, ...) -> count
+draw.particle.update([dt]) -> count
+draw.particle.draw()
+draw.particle.clear() -> boolean
+draw.particle.count() -> count
+
+Deprecated aliases: draw.particle(...), draw.particleUpdate, draw.particleDraw,
+draw.particleClear, draw.particleCount."#,
+    ),
+    (
+        "tween",
+        r#"draw.tween.create(from, to, duration, [easing], [delay]) -> id
+draw.tween.value(id) -> value, done
+draw.tween.update([dt]) -> active
+draw.tween.remove(id) -> boolean
+draw.tween.clear() -> boolean
+draw.tween.count() -> count
+
+Deprecated aliases: draw.tween(...), draw.tweenValue, draw.tweenUpdate,
+draw.tweenRemove, draw.tweenClear, draw.tweenCount."#,
+    ),
+    (
+        "tilemap",
+        r#"draw.tilemap.draw(name, [camx], [camy])
+draw.tilemap.remove(name) -> boolean
+draw.tilemap.count() -> count
+
+Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
     ),
     (
         "physics",
@@ -632,8 +739,8 @@ impl Default for Draw {
             tilemaps: TileMaps::new(),
             camera: (0.0, 0.0),
             mouse: MouseState::default(),
-            particles: Particles::new(2048),
-            tweens: Tweens::new(128),
+            particles: Particles::new(),
+            tweens: Tweens::new(),
             melodies: HashMap::new(),
             midi_speeds: HashMap::new(),
             ttf_fonts: HashMap::new(),
@@ -1515,6 +1622,105 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
     Ok(())
 }
 
+fn primitive_field(kind: PrimitiveKind, key: &str) -> Option<usize> {
+    use PrimitiveKind::*;
+    Some(match (kind, key) {
+        (LineSegment, "x1" | "x0") => 1,
+        (LineSegment, "y1" | "y0") => 2,
+        (LineSegment, "x2") => 3,
+        (LineSegment, "y2") => 4,
+        (LineSegment, "color") => 5,
+        (LineSegment, "width" | "lineWidth" | "stroke") => 6,
+        (FillRect | LineRect, "x") => 1,
+        (FillRect | LineRect, "y") => 2,
+        (FillRect | LineRect, "width" | "w") => 3,
+        (FillRect | LineRect, "height" | "h") => 4,
+        (FillRect | LineRect, "color") => 5,
+        (FillRect, "angle") => 6,
+        (LineRect, "lineWidth" | "stroke") => 6,
+        (LineRect, "angle") => 7,
+        (FillCircle | LineCircle, "x") => 1,
+        (FillCircle | LineCircle, "y") => 2,
+        (FillCircle | LineCircle, "radius") => 3,
+        (FillCircle | LineCircle, "color") => 4,
+        (LineCircle, "lineWidth" | "stroke") => 5,
+        (FillEllipse | LineEllipse, "x") => 1,
+        (FillEllipse | LineEllipse, "y") => 2,
+        (FillEllipse | LineEllipse, "radiusX" | "radius_x" | "rx") => 3,
+        (FillEllipse | LineEllipse, "radiusY" | "radius_y" | "ry") => 4,
+        (FillEllipse | LineEllipse, "color") => 5,
+        (LineEllipse, "lineWidth" | "stroke") => 6,
+        (FillTriangle | LineTriangle, "x1") => 1,
+        (FillTriangle | LineTriangle, "y1") => 2,
+        (FillTriangle | LineTriangle, "x2") => 3,
+        (FillTriangle | LineTriangle, "y2") => 4,
+        (FillTriangle | LineTriangle, "x3") => 5,
+        (FillTriangle | LineTriangle, "y3") => 6,
+        (FillTriangle | LineTriangle, "color") => 7,
+        (LineTriangle, "lineWidth" | "stroke") => 8,
+        (FillPolygon | LinePolygon, "points") => 1,
+        (FillPolygon | LinePolygon, "color") => 2,
+        (LinePolygon, "lineWidth" | "stroke") => 3,
+        (FillRoundRect | LineRoundRect, "x") => 1,
+        (FillRoundRect | LineRoundRect, "y") => 2,
+        (FillRoundRect | LineRoundRect, "width" | "w") => 3,
+        (FillRoundRect | LineRoundRect, "height" | "h") => 4,
+        (FillRoundRect | LineRoundRect, "radius") => 5,
+        (FillRoundRect | LineRoundRect, "color") => 6,
+        (FillRoundRect, "angle") => 7,
+        (LineRoundRect, "lineWidth" | "stroke") => 7,
+        (LineRoundRect, "angle") => 8,
+        (FillGradient, "x") => 1,
+        (FillGradient, "y") => 2,
+        (FillGradient, "width" | "w") => 3,
+        (FillGradient, "height" | "h") => 4,
+        (FillGradient, "color1") => 5,
+        (FillGradient, "color2") => 6,
+        (FillGradient, "mode") => 7,
+        (LineArc, "x") => 1,
+        (LineArc, "y") => 2,
+        (LineArc, "radius") => 3,
+        (LineArc, "startAngle" | "start_angle" | "start") => 4,
+        (LineArc, "endAngle" | "end_angle" | "end") => 5,
+        (LineArc, "color") => 6,
+        (LineArc, "lineWidth" | "stroke") => 7,
+        (Text, "x") => 1,
+        (Text, "y") => 2,
+        (Text, "text") => 3,
+        (Text, "font" | "size") => 4,
+        (Text, "color") => 5,
+        _ => return None,
+    })
+}
+
+fn primitive_attach_fields(lua: &Lua, object: &Table, kind: PrimitiveKind) -> mlua::Result<()> {
+    let meta = lua.create_table()?;
+    let get_field = lua.create_function(move |_, (table, key): (Table, Value)| {
+        let Some(name) = key.as_string().and_then(|name| name.to_str().ok()) else {
+            return Ok(Value::Nil);
+        };
+        let Some(index) = primitive_field(kind, &name) else {
+            return Ok(Value::Nil);
+        };
+        let args: Table = table.raw_get("args")?;
+        args.raw_get(index)
+    })?;
+    meta.set("__index", get_field)?;
+    let set_field = lua.create_function(move |_, (table, key, value): (Table, Value, Value)| {
+        if let Some(name) = key.as_string().and_then(|name| name.to_str().ok())
+            && let Some(index) = primitive_field(kind, &name)
+        {
+            let args: Table = table.raw_get("args")?;
+            args.raw_set(index, value)?;
+            return Ok(());
+        }
+        table.raw_set(key, value)
+    })?;
+    meta.set("__newindex", set_field)?;
+    object.set_metatable(Some(meta))?;
+    Ok(())
+}
+
 fn primitive_build(lua: &Lua, kind: PrimitiveKind, args: Vec<Value>) -> mlua::Result<Table> {
     if kind == PrimitiveKind::Sprite {
         if args.len() != 1 {
@@ -1543,6 +1749,7 @@ fn primitive_build(lua: &Lua, kind: PrimitiveKind, args: Vec<Value>) -> mlua::Re
         values.raw_set(index + 1, value)?;
     }
     object.set("args", values)?;
+    primitive_attach_fields(lua, &object, kind)?;
     Ok(object)
 }
 
@@ -3031,9 +3238,6 @@ fn register_image_sprite_data(
     let sprite_index = match draw.sprite_order.iter().position(|old| old == name) {
         Some(index) => index,
         None => {
-            if draw.sprite_order.len() >= 1024 {
-                return None;
-            }
             draw.sprite_order.push(name.to_string());
             draw.sprite_order.len() - 1
         }
@@ -3061,7 +3265,7 @@ fn register_image_sprite_data(
 fn asset_name_from_path(path: &str) -> Option<String> {
     let file = path.rsplit(['/', '\\']).next()?;
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-    (!stem.is_empty() && stem.len() <= 63).then(|| stem.to_string())
+    (!stem.is_empty()).then(|| stem.to_string())
 }
 
 fn save_image(path: &str, image: &LoadedImage) -> bool {
@@ -4613,11 +4817,70 @@ fn parse_physics_body(draw: &Draw, value: Value) -> mlua::Result<Body> {
     }
     body.sprite_scale = scale;
 
+    let shape_spec: Value = table.get("shape")?;
+    let shape_name = shape_spec
+        .as_string()
+        .and_then(|name| name.to_str().ok())
+        .map(|name| name.to_ascii_lowercase());
     let circle: Value = table.get("circle")?;
     let box_shape: Value = table.get("box")?;
     let sprite: Value = table.get("sprite")?;
     let triangle: Value = table.get("triangle")?;
-    if !matches!(circle, Value::Nil) {
+    if let Some(shape) = shape_name.as_deref() {
+        match shape {
+            "circle" => {
+                body.radius = field_number(table, "radius", field_number(table, "r", -1.0)?)?;
+                if body.radius <= 0.0 {
+                    return runtime("draw.physicsbody: radius must be positive");
+                }
+                body.shape = ShapeKind::Circle;
+            }
+            "box" | "rect" | "rectangle" => {
+                let width = field_number(table, "width", field_number(table, "w", -1.0)?)?;
+                let height = field_number(table, "height", field_number(table, "h", -1.0)?)?;
+                if width <= 0.0 || height <= 0.0 {
+                    return runtime("draw.physicsbody: box size must be positive");
+                }
+                body.half_w = width * 0.5;
+                body.half_h = height * 0.5;
+                body.shape = ShapeKind::Box;
+            }
+            "sprite" => {
+                let name = sprite
+                    .as_string()
+                    .and_then(|name| name.to_str().ok())
+                    .ok_or_else(|| {
+                        Error::RuntimeError("draw.physicsbody: sprite must be a name".into())
+                    })?;
+                let some_sprite = draw.sprites.get(name.as_ref()).ok_or_else(|| {
+                    Error::RuntimeError(format!(
+                        "draw.physicsbody: sprite '{}' is not defined",
+                        name
+                    ))
+                })?;
+                body.half_w = some_sprite.width as f64 * scale * 0.5;
+                body.half_h = some_sprite.height as f64 * scale * 0.5;
+                body.sprite = name.to_string();
+                body.has_sprite = true;
+                body.shape = ShapeKind::Box;
+            }
+            "triangle" | "tri" => {
+                let names = ["x1", "y1", "x2", "y2", "x3", "y3"];
+                let mut values = [0.0f64; 6];
+                for (index, name) in names.iter().enumerate() {
+                    values[index] = field_number(table, name, 0.0)?;
+                }
+                for index in 0..3 {
+                    body.verts[index] = Vec2::new(values[index * 2], values[index * 2 + 1]);
+                }
+                if physics::shape_area(&body) <= 1e-9 {
+                    return runtime("draw.physicsbody: triangle is degenerate");
+                }
+                body.shape = ShapeKind::Triangle;
+            }
+            _ => return runtime("draw.physicsbody: unknown shape"),
+        }
+    } else if !matches!(circle, Value::Nil) {
         let circle = circle.as_table().ok_or_else(|| {
             Error::RuntimeError("draw.physicsbody: circle must be a table".into())
         })?;
@@ -5102,6 +5365,20 @@ fn draw_objects(
     Ok(count)
 }
 
+fn callable_table(lua: &Lua, function: Function) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let meta = lua.create_table()?;
+    meta.set(
+        "__call",
+        lua.create_function(move |_, args: MultiValue| {
+            let values: Vec<Value> = args.into_iter().skip(1).collect();
+            function.call::<MultiValue>(MultiValue::from_vec(values))
+        })?,
+    )?;
+    table.set_metatable(Some(meta))?;
+    Ok(table)
+}
+
 pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
     let state = std::rc::Rc::new(std::cell::RefCell::new(Draw::default()));
     register_soft(lua, &mut state.borrow_mut())?;
@@ -5349,15 +5626,12 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     .and_then(|name| name.to_str().ok())
                     .map(|name| name.to_string())
                 {
-                    if name.is_empty() || name.len() > 63 {
-                        return runtime("palette name must be 1..63 characters");
+                    if name.is_empty() {
+                        return runtime("palette name must not be empty");
                     }
                     let index = match draw.palette_order.iter().position(|old| old == &name) {
                         Some(index) => index,
                         None => {
-                            if draw.palette_order.len() >= 1024 {
-                                return runtime("palette is full");
-                            }
                             draw.palette_order.push(name.clone());
                             draw.palette_slots.push([0.0; 4]);
                             draw.palette_order.len() - 1
@@ -5366,8 +5640,8 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     draw.palette.insert(name, color);
                     index
                 } else if let Some(index) = args[0].as_integer() {
-                    if !(0..1024).contains(&index) {
-                        return runtime("palette index must be 0..1023");
+                    if index < 0 {
+                        return runtime("palette index must be non-negative");
                     }
                     let index = index as usize;
                     if draw.palette_slots.len() <= index {
@@ -5400,8 +5674,8 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     return runtime("draw.import expects name_or_path, [opts]");
                 }
                 let source = String::from_lua(args[0].clone(), lua)?;
-                if source.is_empty() || source.len() > 63 {
-                    return runtime("draw.import name_or_path must be 1..63 characters");
+                if source.is_empty() {
+                    return runtime("draw.import name_or_path must not be empty");
                 }
                 let path = args
                     .get(1)
@@ -5462,8 +5736,8 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 } else {
                     source.clone()
                 };
-                if name.is_empty() || name.len() > 63 {
-                    return runtime("draw.import name must be 1..63 characters");
+                if name.is_empty() {
+                    return runtime("draw.import name must not be empty");
                 }
                 let file_path = path.as_deref().unwrap_or(&source);
                 match kind.as_str() {
@@ -5506,9 +5780,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                         let index = match draw.sprite_order.iter().position(|old| old == &name) {
                             Some(index) => index,
                             None => {
-                                if draw.sprite_order.len() >= 1024 {
-                                    return runtime("draw.import: too many sprites");
-                                }
                                 draw.sprite_order.push(name.clone());
                                 draw.sprite_order.len() - 1
                             }
@@ -5669,8 +5940,8 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                             tiles.push(String::from_lua(tile?, lua)?);
                         }
                         let size = import_int(named("size", 2).as_ref(), 0);
-                        if !(1..=4096).contains(&size) {
-                            return runtime("draw.import: tilemap size must be 1..4096");
+                        if size < 1 {
+                            return runtime("draw.import: tilemap size must be positive");
                         }
                         let mut solid_all = false;
                         let mut solid = Vec::new();
@@ -6461,10 +6732,8 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 if args.len() < 2 {
                     return runtime("draw.term expects width, height or no arguments");
                 }
-                let width =
-                    (number_f64(&args[0]).unwrap_or(1.0).abs().round() as usize).clamp(1, 1000);
-                let height =
-                    (number_f64(&args[1]).unwrap_or(1.0).abs().round() as usize).clamp(1, 1000);
+                let width = (number_f64(&args[0]).unwrap_or(1.0).abs().round() as usize).max(1);
+                let height = (number_f64(&args[1]).unwrap_or(1.0).abs().round() as usize).max(1);
                 let mut draw = state.borrow_mut();
                 if let Some(terminal) = draw.terminal.as_mut() {
                     terminal.resize(width, height, [255, 255, 255]);
@@ -8168,8 +8437,8 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 }
                 let name = String::from_lua(args[0].clone(), lua)?;
                 let path = String::from_lua(args[1].clone(), lua)?;
-                if name.is_empty() || name.len() > 63 {
-                    return runtime("draw.frames name must be 1..63 characters");
+                if name.is_empty() {
+                    return runtime("draw.frames name must not be empty");
                 }
                 let opts_table = args.get(2).and_then(Value::as_table);
                 let values = import_values(opts_table)?;
@@ -8294,13 +8563,13 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 if args.len() < 2 {
                     return runtime("draw.canvas expects width, height, [color]");
                 }
-                let width = number_f64(&args[0]).unwrap_or(0.0);
-                let height = number_f64(&args[1]).unwrap_or(0.0);
-                if !(1.0..=4096.0).contains(&width) || !(1.0..=4096.0).contains(&height) {
-                    return runtime("draw.canvas: size must be 1..4096");
+                let width = number_f64(&args[0]).unwrap_or(0.0).round();
+                let height = number_f64(&args[1]).unwrap_or(0.0).round();
+                if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
+                    return runtime("draw.canvas: size must be positive");
                 }
-                if width * height > 16_777_216.0 {
-                    return runtime("draw.canvas: area is too large");
+                if width > usize::MAX as f64 || height > usize::MAX as f64 {
+                    return runtime("draw.canvas: size is too large");
                 }
                 let color = {
                     let draw = state.borrow();
@@ -8558,7 +8827,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                         index as f64 / count as f64 - 0.5
                     };
                     let direction = (angle + offset * spread).to_radians();
-                    let id = draw.particles.spawn(
+                    draw.particles.spawn(
                         x,
                         y,
                         direction.cos() * speed,
@@ -8569,9 +8838,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                         gravity,
                         drag,
                     );
-                    if id != usize::MAX {
-                        created += 1;
-                    }
+                    created += 1;
                 }
                 Ok(created as i64)
             })?,
@@ -10013,6 +10280,67 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
     }
 
     {
+        let canvas_create: Function = table.get("canvas")?;
+        let canvas = callable_table(lua, canvas_create.clone())?;
+        canvas.set("create", canvas_create)?;
+        for (new_name, old_name) in [
+            ("set", "setCanvas"),
+            ("clear", "canvasClear"),
+            ("size", "canvasSize"),
+            ("remove", "canvasRemove"),
+            ("count", "canvasCount"),
+            ("draw", "canvasDraw"),
+        ] {
+            canvas.set(new_name, table.get::<Function>(old_name)?)?;
+        }
+        table.set("canvas", canvas)?;
+    }
+
+    {
+        let particle_add: Function = table.get("particle")?;
+        let particle = callable_table(lua, particle_add.clone())?;
+        particle.set("add", particle_add)?;
+        for (new_name, old_name) in [
+            ("emit", "emit"),
+            ("update", "particleUpdate"),
+            ("draw", "particleDraw"),
+            ("clear", "particleClear"),
+            ("count", "particleCount"),
+        ] {
+            particle.set(new_name, table.get::<Function>(old_name)?)?;
+        }
+        table.set("particle", particle)?;
+    }
+
+    {
+        let tween_create: Function = table.get("tween")?;
+        let tween = callable_table(lua, tween_create.clone())?;
+        tween.set("create", tween_create)?;
+        for (new_name, old_name) in [
+            ("value", "tweenValue"),
+            ("update", "tweenUpdate"),
+            ("remove", "tweenRemove"),
+            ("clear", "tweenClear"),
+            ("count", "tweenCount"),
+        ] {
+            tween.set(new_name, table.get::<Function>(old_name)?)?;
+        }
+        table.set("tween", tween)?;
+    }
+
+    {
+        let tilemap = lua.create_table()?;
+        for (new_name, old_name) in [
+            ("draw", "drawTileMap"),
+            ("remove", "tilemapRemove"),
+            ("count", "tilemapCount"),
+        ] {
+            tilemap.set(new_name, table.get::<Function>(old_name)?)?;
+        }
+        table.set("tilemap", tilemap)?;
+    }
+
+    {
         table.set(
             "help",
             lua.create_function(move |lua, name: Option<String>| {
@@ -10489,6 +10817,11 @@ mod tests {
             assert(draw.help("physics"):find("draw.physics.body", 1, true))
             assert(draw.help("shader"):find("shader:setParam", 1, true))
             assert(draw.help("audio"):find("draw.audio.playSample", 1, true))
+            assert(draw.help("canvas"):find("draw.canvas.create", 1, true))
+            assert(draw.help("particle"):find("draw.particle.add", 1, true))
+            assert(draw.help("tween"):find("draw.tween.create", 1, true))
+            assert(draw.help("tilemap"):find("draw.tilemap.draw", 1, true))
+            assert(draw.help("setCanvas"):find("deprecated", 1, true))
             assert(draw.help("missing") == nil)
             "##,
         )
@@ -10516,6 +10849,95 @@ mod tests {
             assert(draw.resize(64, 32))
             assert(draw.width() == 64 and draw.height() == 32)
             assert(not pcall(draw.resize, 0, 10))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn modules_named_fields_flat_bodies_and_dynamic_limits() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.palette("red", 255, 0, 0)
+            draw.palette("blue", 0, 0, 255)
+
+            local canvas = draw.canvas.create(4, 4, "red")
+            assert(canvas == 1)
+            assert(draw.canvas(2, 2, "blue") == 2)
+            assert(draw.canvas.size(canvas) == 4)
+            assert(draw.canvas.count() == 2)
+            assert(draw.canvas.remove(canvas))
+            assert(draw.canvas.count() == 1)
+
+            local particle = draw.particle.add(0, 0, 1, 1, 1, "red")
+            assert(particle == 1)
+            assert(draw.particle(0, 0, 1, 1, 1, "blue") == 2)
+            assert(draw.particle.emit(0, 0, 1, 1, 1, "red") == 1)
+            assert(draw.particle.count() == 3)
+            draw.particle.update(1 / 60)
+            assert(draw.particle.draw())
+            assert(draw.particle.clear())
+
+            local tween = draw.tween.create(0, 10, 1)
+            assert(tween == 1)
+            assert(draw.tween(0, 10, 1) == 2)
+            assert(draw.tween.count() == 2)
+            local value, done = draw.tween.value(tween)
+            assert(value == 0 and done == false)
+            draw.tween.update(0.5)
+            assert(draw.tween.remove(tween))
+            assert(draw.tween.count() == 1)
+            assert(draw.tween.clear())
+
+            draw.import("level", {rows = {{0}}, tiles = {}, size = 5000})
+            assert(draw.tilemap.count() == 1)
+            assert(draw.tilemap.draw("level"))
+            assert(draw.tilemap.remove("level"))
+
+            local rect = draw.new.fill.rect({x = 1, y = 2, width = 10, height = 20, color = "red"})
+            assert(rect.x == 1 and rect.y == 2 and rect.width == 10 and rect.height == 20)
+            rect.x = 7
+            rect.width = 30
+            assert(rect.args[1] == 7 and rect.args[3] == 30)
+            assert(draw.draw(rect))
+            local segment = draw.new.line.segment(1, 2, 3, 4, "red", 2)
+            assert(segment.x1 == 1 and segment.x2 == 3 and segment.lineWidth == 2)
+            segment.x2 = 9
+            assert(segment.args[3] == 9)
+            local label = draw.new.text({x = 1, y = 2, text = "hi", size = 2, color = "red"})
+            assert(label.text == "hi" and label.size == 2 and label.color == "red")
+
+            local box = draw.physics.body({shape = "box", width = 20, height = 10, x = 1, y = 2})
+            local bx, by = box:position()
+            assert(bx == 1 and by == 2)
+            local circle = draw.physics.body({shape = "circle", radius = 5, x = 3, y = 4})
+            local cx, cy = circle:position()
+            assert(cx == 3 and cy == 4)
+            for index = 1, 520 do
+                draw.physics.body({shape = "circle", radius = 1, x = index, y = 0})
+            end
+            assert(draw.physics.bodyCount() == 522)
+            for index = 1, 300 do
+                draw.physics.joint("distance", index, index + 1)
+            end
+            assert(draw.physics.jointCount() == 300)
+            assert(draw.physics.clear())
+            assert(draw.physics.bodyCount() == 0)
+            assert(draw.physics.jointCount() == 0)
+
+            for index = 1, 1100 do
+                draw.palette("color_" .. index, index % 256, 0, 0)
+            end
+            local long_name = "long_" .. string.rep("x", 100)
+            assert(draw.palette(long_name, 1, 2, 3) >= 0)
+            assert(draw.palette(1500, 4, 5, 6) == 1500)
+            local huge = draw.canvas.create(4097, 1, "red")
+            local width = draw.canvas.size(huge)
+            assert(width == 4097)
+            assert(draw.canvas.remove(huge))
             "##,
         )
         .exec()?;
@@ -10840,7 +11262,7 @@ mod tests {
             assert(type(draw.sprite) == "function")
             assert(type(draw.draw) == "function")
             assert(draw.spriteimage == nil)
-            assert(draw.tilemap == nil)
+            assert(type(draw.tilemap) == "table")
             local index = draw.import(png_path, {256, 1, {}})
             assert(index == 0)
             draw.palette("green", 0, 255, 0)

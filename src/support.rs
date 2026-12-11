@@ -532,16 +532,12 @@ pub struct Particle {
 
 #[derive(Debug, Clone)]
 pub struct Particles {
-    pub max: usize,
     pub items: Vec<Particle>,
 }
 
 impl Particles {
-    pub fn new(max: usize) -> Self {
-        Self {
-            max,
-            items: Vec::new(),
-        }
+    pub fn new() -> Self {
+        Self { items: Vec::new() }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -557,9 +553,6 @@ impl Particles {
         gravity: f64,
         drag: f64,
     ) -> usize {
-        if self.items.len() >= self.max {
-            return usize::MAX;
-        }
         let id = self.items.len();
         self.items.push(Particle {
             x,
@@ -689,16 +682,12 @@ pub struct Tween {
 
 #[derive(Debug, Clone)]
 pub struct Tweens {
-    pub max: usize,
     pub items: Vec<Option<Tween>>,
 }
 
 impl Tweens {
-    pub fn new(max: usize) -> Self {
-        Self {
-            max,
-            items: Vec::new(),
-        }
+    pub fn new() -> Self {
+        Self { items: Vec::new() }
     }
 
     pub fn create<E: Into<Easing>>(
@@ -721,11 +710,8 @@ impl Tweens {
             self.items[id] = Some(tween);
             return id;
         }
-        if self.items.len() < self.max {
-            self.items.push(Some(tween));
-            return self.items.len() - 1;
-        }
-        usize::MAX
+        self.items.push(Some(tween));
+        self.items.len() - 1
     }
 
     pub fn value(&self, id: usize) -> Option<(f64, bool)> {

@@ -8,8 +8,9 @@
 
 > Проект в активной разработке: API расширяется. Всегда актуальный список команд доступен из
 > Lua через `draw.help()`, а справку по модулю — через `draw.help("physics")`, `draw.help("shader")`,
-> `draw.help("audio")`, `draw.help("term")`, `draw.help("fill")`, `draw.help("line")` и
-> `draw.help("new")`.
+> `draw.help("audio")`, `draw.help("term")`, `draw.help("fill")`, `draw.help("line")`,
+> `draw.help("new")`, `draw.help("canvas")`, `draw.help("particle")`, `draw.help("tween")` и
+> `draw.help("tilemap")`.
 
 ## Содержание
 
@@ -403,7 +404,7 @@ draw.line.arc(x, y, radius, startAngle, endAngle, color, [lineWidth])
 ## Отложенные объекты и группы
 
 `draw.new` создаёт объект без немедленного рисования. Именованные поля соответствуют позиционным
-аргументам.
+аргументам и доступны для чтения и записи; изменения синхронизируются с `obj.args`.
 
 ```lua
 local red  = draw.palette("red", 235, 70, 80)
@@ -421,7 +422,7 @@ local label = draw.new.text{
 
 draw.draw({ ball, line, label })
 
-ball.args[1] = 120          -- первый позиционный аргумент = x
+ball.x = 120                -- то же, что ball.args[1] = 120
 draw.draw(ball)             -- вернёт 1
 ```
 
@@ -537,46 +538,54 @@ draw.import("level", {
 })
 
 draw.camera(0, 0)
-draw.drawTileMap("level", 0, 0)
+draw.tilemap.draw("level", 0, 0)
 ```
 
 В строках `rows`: `0..9` — индексы `0..9`, `a..z` — `10..35`, `A..Z` — `36..61`,
-`.` и пробел — пустая ячейка. `size` — размер тайла в пикселях (`1..4096`). `solid` — `true`
+`.` и пробел — пустая ячейка. `size` — положительный размер тайла в пикселях; верхнего предела
+нет. `solid` — `true`
 (все тайлы) или таблица индексов тайлов. Список `tiles` содержит **имена спрайтов**; тайл
 масштабируется до `size`.
 
-- `draw.drawTileMap(name, [camx], [camy])` — рисует карту; без координат использует камеру.
+- `draw.tilemap.draw(name, [camx], [camy])` — рисует карту; без координат использует камеру.
 - `draw.camera([x], [y]) -> x, y` — задаёт/возвращает смещение камеры.
 - `draw.screenToWorld(x, y) -> worldX, worldY`.
-- `draw.tilemapRemove(name) -> boolean`, `draw.tilemapCount() -> number`.
+- `draw.tilemap.remove(name) -> boolean`, `draw.tilemap.count() -> number`.
+
+Старые `draw.drawTileMap`, `draw.tilemapRemove` и `draw.tilemapCount` работают как
+deprecated-алиасы.
 
 ## Canvas
 
-Canvas — отдельный RGBA-буфер. Рисование идёт в него, пока он выбран через `draw.setCanvas`.
+Canvas — отдельный RGBA-буфер. Рисование идёт в него, пока он выбран через `draw.canvas.set`.
 
 ```lua
 local bg  = draw.palette("bg", 15, 18, 26)
 local ink = draw.palette("ink", 235, 240, 255)
 
-local canvas = draw.canvas(160, 90, bg)   -- id canvas (1-based)
-draw.setCanvas(canvas)
+local canvas = draw.canvas.create(160, 90, bg) -- id canvas (1-based)
+draw.canvas.set(canvas)
 draw.clear(bg)
 draw.text(8, 8, "CANVAS", 2, ink)
-draw.setCanvas(nil)                        -- вернуться в окно
+draw.canvas.set(nil)                           -- вернуться в окно
 
-draw.canvasDraw(canvas, 32, 32, 2)         -- id, x, y, scale
+draw.canvas.draw(canvas, 32, 32, 2)            -- id, x, y, scale
 draw.saveImage("canvas.png", canvas)
 
-local width, height = draw.canvasSize(canvas)
-draw.canvasRemove(canvas)
+local width, height = draw.canvas.size(canvas)
+draw.canvas.remove(canvas)
 ```
 
-- `draw.canvas(width, height, [color]) -> id`; размер `1..4096`, площадь не больше 16 777 216.
-- `draw.setCanvas([id]) -> previous`; `nil` — вернуться в окно.
-- `draw.canvasClear([color])` — прозрачный цвет по умолчанию.
-- `draw.canvasDraw(id, x, y, [scale], [angle], [flip], [tint], [pivot], [alpha])`.
-- `draw.canvasSize(id) -> width, height`; `draw.canvasRemove(id) -> boolean`;
-  `draw.canvasCount() -> number`.
+- `draw.canvas.create(width, height, [color]) -> id`; допустимы любые положительные размеры,
+  искусственного верхнего предела и ограничения площади нет.
+- `draw.canvas.set([id]) -> previous`; `nil` — вернуться в окно.
+- `draw.canvas.clear([color])` — прозрачный цвет по умолчанию.
+- `draw.canvas.draw(id, x, y, [scale], [angle], [flip], [tint], [pivot], [alpha])`.
+- `draw.canvas.size(id) -> width, height`; `draw.canvas.remove(id) -> boolean`;
+  `draw.canvas.count() -> number`.
+
+Корневые `draw.canvas`, `draw.setCanvas`, `draw.canvasClear`, `draw.canvasSize`,
+`draw.canvasRemove`, `draw.canvasCount` и `draw.canvasDraw` сохранены как deprecated-алиасы.
 
 ## Частицы и tween
 
@@ -584,29 +593,35 @@ draw.canvasRemove(canvas)
 local gold = draw.palette("gold", 255, 210, 90)
 
 -- x, y, vx, vy, life, color, size, gravity, drag
-draw.particle(320, 180, 40, -80, 1.0, gold, 3, 200, 0.5)
+draw.particle.add(320, 180, 40, -80, 1.0, gold, 3, 200, 0.5)
 
 -- x, y, count, speed, life, color, size, angle, spread, gravity, drag
-draw.emit(320, 240, 24, 90, 0.8, gold, 3, -90, 60, 120, 0.2)
+draw.particle.emit(320, 240, 24, 90, 0.8, gold, 3, -90, 60, 120, 0.2)
 
 -- В цикле:
-draw.particleUpdate(dt)
-draw.particleDraw()
+draw.particle.update(dt)
+draw.particle.draw()
 ```
 
-- `draw.particle(...) -> id`, `draw.emit(...) -> count`.
-- `draw.particleCount() -> number`, `draw.particleClear() -> boolean`.
+- `draw.particle.add(...) -> id`, `draw.particle.emit(...) -> count`.
+- `draw.particle.count() -> number`, `draw.particle.clear() -> boolean`.
+
+Корневые `draw.particle`, `draw.emit`, `draw.particleUpdate`, `draw.particleDraw`,
+`draw.particleClear` и `draw.particleCount` сохранены как deprecated-алиасы.
 
 ```lua
-local id = draw.tween(0, 1, 0.6, "cubicout") -- from, to, duration, easing
-local value, done = draw.tweenValue(id)
+local id = draw.tween.create(0, 1, 0.6, "cubicout") -- from, to, duration, easing
+local value, done = draw.tween.value(id)
 
 -- В цикле:
-draw.tweenUpdate(dt)                         -- возвращает число активных tween
+draw.tween.update(dt)                        -- возвращает число активных tween
 ```
 
 Easing: `linear`, `quadin`, `quadout`, `quadinout`, `cubicout`, `sineinout`, `backout`,
-`elasticout`. `draw.tweenRemove(id)`, `draw.tweenClear()`, `draw.tweenCount()`.
+`elasticout`. `draw.tween.remove(id)`, `draw.tween.clear()`, `draw.tween.count()`.
+
+Корневые `draw.tween`, `draw.tweenValue`, `draw.tweenUpdate`, `draw.tweenRemove`,
+`draw.tweenClear` и `draw.tweenCount` сохранены как deprecated-алиасы.
 
 ## Шейдеры и постобработка
 
@@ -809,14 +824,14 @@ local ball_color  = draw.palette("ball", 255, 170, 70)
 draw.physics.world(0, 900) -- гравитация: X = 0, Y = 900 (вниз)
 
 local floor = draw.physics.body({
-    box = { width = 480, height = 24 },
+    shape = "box", width = 480, height = 24,
     x = 320, y = 330,
     type = "static",
     color = "floor",       -- только имя из палитры
 })
 
 local ball = draw.physics.body({
-    circle = { radius = 16 },
+    shape = "circle", radius = 16,
     x = 320, y = 100,
     mass = 1,
     restitution = 0.6,
@@ -858,12 +873,15 @@ draw.close()
 
 ```lua
 local forms = {
-    { circle = { radius = 10 } },
-    { box = { width = 20, height = 12 } },
-    { sprite = "hero", scale = 2 },
-    { triangle = { x1 = 0, y1 = -8, x2 = 8, y2 = 8, x3 = -8, y3 = 8 } },
+    { shape = "circle", radius = 10 },
+    { shape = "box", width = 20, height = 12 },
+    { shape = "sprite", sprite = "hero", scale = 2 },
+    { shape = "triangle", x1 = 0, y1 = -8, x2 = 8, y2 = 8, x3 = -8, y3 = 8 },
 }
 ```
+
+Старые вложенные формы `{ circle = { radius = 10 } }`, `{ box = { width = 20, height = 12 } }`,
+`{ sprite = "hero", scale = 2 }` и `{ triangle = { ... } }` тоже поддерживаются.
 
 Общие поля: `x`, `y`, `angle`, `vx`, `vy`, `omega`, `type` (`dynamic` по умолчанию, `static`,
 `kinematic`), `mass`, `density`, `restitution`, `friction`, `lineardamping`, `angulardamping`,
@@ -915,10 +933,10 @@ local forms = {
 ```lua
 -- Якорь и груз: обе формы создаются в текущем мире.
 local anchor = draw.physics.body({
-    circle = { radius = 6 }, x = 320, y = 60, type = "static",
+    shape = "circle", radius = 6, x = 320, y = 60, type = "static",
 })
 local ball = draw.physics.body({
-    circle = { radius = 10 }, x = 320, y = 120,
+    shape = "circle", radius = 10, x = 320, y = 120,
 })
 
 local joint = draw.physics.joint("spring", ball, anchor, {
@@ -1002,7 +1020,8 @@ hit:remove()
 
 Полный список с сигнатурами печатает `draw.help()`. `draw.help("pixel")` возвращает строку для
 одной команды, `draw.help("physics")` (а также `"shader"`, `"audio"`, `"term"`, `"fill"`,
-`"line"`, `"new"`) — справку по модулю; неизвестное имя возвращает `nil`.
+`"line"`, `"new"`, `"canvas"`, `"particle"`, `"tween"`, `"tilemap"`) — справку по модулю;
+неизвестное имя возвращает `nil`.
 
 ### Ресурсы и файлы
 
@@ -1032,14 +1051,18 @@ hit:remove()
 
 - **Шрифты**: `draw.ttfText`, `draw.ttfSize`, `draw.ttfRemove`, `draw.ttfCount` (шрифт создаётся
   через `draw.import`).
-- **Сцена**: `draw.drawTileMap`, `draw.camera`, `draw.screenToWorld`, `draw.tilemapRemove`,
-  `draw.tilemapCount`, `draw.collision`, `draw.contactangle`.
-- **Canvas**: `draw.canvas`, `draw.setCanvas`, `draw.canvasClear`, `draw.canvasSize`,
-  `draw.canvasRemove`, `draw.canvasCount`, `draw.canvasDraw`.
-- **Частицы**: `draw.particle`, `draw.emit`, `draw.particleUpdate`, `draw.particleDraw`,
-  `draw.particleClear`, `draw.particleCount`.
-- **Tween**: `draw.tween`, `draw.tweenValue`, `draw.tweenUpdate`, `draw.tweenRemove`,
-  `draw.tweenClear`, `draw.tweenCount`.
+- **Сцена**: `draw.tilemap.*` (`draw`, `remove`, `count`), `draw.camera`, `draw.screenToWorld`,
+  `draw.collision`, `draw.contactangle`; корневые `draw.drawTileMap`, `draw.tilemapRemove` и
+  `draw.tilemapCount` — deprecated-алиасы.
+- **Canvas**: `draw.canvas.*` (`create`, `set`, `clear`, `size`, `remove`, `count`, `draw`);
+  корневые `draw.canvas`, `draw.setCanvas`, `draw.canvasClear`, `draw.canvasSize`,
+  `draw.canvasRemove`, `draw.canvasCount` и `draw.canvasDraw` — deprecated-алиасы.
+- **Частицы**: `draw.particle.*` (`add`, `emit`, `update`, `draw`, `clear`, `count`); корневые
+  `draw.particle`, `draw.emit`, `draw.particleUpdate`, `draw.particleDraw`, `draw.particleClear`
+  и `draw.particleCount` — deprecated-алиасы.
+- **Tween**: `draw.tween.*` (`create`, `value`, `update`, `remove`, `clear`, `count`); корневые
+  `draw.tween`, `draw.tweenValue`, `draw.tweenUpdate`, `draw.tweenRemove`, `draw.tweenClear`
+  и `draw.tweenCount` — deprecated-алиасы.
 - **Терминал**: `draw.term.*` (см. выше).
 - **Шейдеры**: `draw.shader.*` (см. выше).
 - **Физика**: `draw.physics.*` (см. выше).
@@ -1047,16 +1070,13 @@ hit:remove()
 
 ## Ограничения
 
+Палитра, спрайты, canvas, частицы, tween, физические тела, соединения и tilemap растут
+динамически: искусственных ограничений на их количество и размеры нет. Технические лимиты
+графического backend по-прежнему действуют:
+
 | Что | Лимит |
 |---|---|
-| Палитра | 1024 записи; имя `1..63` символа |
-| Спрайты | 1024 |
-| Физические тела / соединения | 512 / 256; контактов до 1024 |
-| Частицы / tweens | 2048 / 128 |
-| Canvas | `1..4096` по стороне, площадь до 16 777 216 |
-| Терминал | `1..1000` по стороне |
-| Tilemap | размер тайла `1..4096` |
-| Шейдер | 32 uniform, 8 текстур, `s.sum`/`s.range` до 64 итераций |
+| Шейдер | 32 uniform, число текстурных слотов GPU, `s.sum`/`s.range` до 64 итераций |
 | Встроенный шрифт | ASCII `0x20..0x7E`, размеры 4/8/16/24 px |
 
 ## Старые имена и миграция
@@ -1072,18 +1092,25 @@ hit:remove()
 | `draw.playsample` | `draw.audio.playSample` |
 | `draw.termclear` | `draw.term.clear` |
 | `draw.termgradient` | `draw.term.gradient` |
-| `draw.setcanvas` | `draw.setCanvas` |
+| `draw.setcanvas` | `draw.canvas.set` |
 | `draw.saveimage` | `draw.saveImage` |
-| `draw.drawtilemap` | `draw.drawTileMap` |
+| `draw.drawtilemap` | `draw.tilemap.draw` |
 | `draw.ttftext` | `draw.ttfText` |
 | `draw.shaderparam` | `shader:setParam` или `draw.shader.param` |
+
+Корневые `draw.canvas`, `draw.setCanvas`, `draw.canvasClear`, `draw.canvasSize`,
+`draw.canvasRemove`, `draw.canvasCount`, `draw.canvasDraw`, `draw.particle`, `draw.emit`,
+`draw.particleUpdate`, `draw.particleDraw`, `draw.particleClear`, `draw.particleCount`,
+`draw.tween`, `draw.tweenValue`, `draw.tweenUpdate`, `draw.tweenRemove`, `draw.tweenClear`,
+`draw.tweenCount`, `draw.drawTileMap`, `draw.tilemapRemove` и `draw.tilemapCount` сохранены
+как deprecated-алиасы новых модульных вызовов.
 
 Также:
 
 - `draw.square` и `draw.roundrect` удалены (`nil`); используйте `draw.rect`/`draw.new.fill.rect`
   и `draw.roundRect`/`draw.new.fill.roundRect`.
-- `draw.tilemap` и `draw.ttf` как отдельные команды **не существуют**; используйте `draw.import`,
-  `draw.frames`, `draw.ttfText`.
+- `draw.ttf` как отдельная команда не существует; используйте `draw.import`, `draw.frames`,
+  `draw.ttfText`. `draw.tilemap` теперь модуль: `draw.tilemap.draw`, `.remove`, `.count`.
 - `draw.melody` как команда не существует; мелодии импортируются через `draw.import`.
 - `draw.clear()` без цвета — ошибка; цвет обязателен.
 - `draw.physics.step()` возвращает число контактов, а не таблицу: таблица — `draw.physics.contacts()`.

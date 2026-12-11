@@ -177,9 +177,6 @@ pub struct RayHit {
     pub t: f64,
 }
 
-pub const BODY_MAX: usize = 512;
-pub const JOINT_MAX: usize = 256;
-const CONTACT_MAX: usize = 1024;
 const ITERATIONS: usize = 6;
 const SLOP: f64 = 0.01;
 const CORRECTION: f64 = 0.8;
@@ -196,24 +193,10 @@ pub struct World {
 
 impl Default for World {
     fn default() -> Self {
-        let mut bodies = Vec::with_capacity(BODY_MAX);
-        for id in 1..=BODY_MAX {
-            bodies.push(Body {
-                id,
-                ..Body::default()
-            });
-        }
-        let mut joints = Vec::with_capacity(JOINT_MAX);
-        for id in 1..=JOINT_MAX {
-            joints.push(Joint {
-                id,
-                ..Joint::default()
-            });
-        }
         Self {
-            bodies,
-            joints,
-            contacts: Vec::with_capacity(CONTACT_MAX),
+            bodies: Vec::new(),
+            joints: Vec::new(),
+            contacts: Vec::new(),
             gravity: Vec2::new(0.0, 0.0),
         }
     }
@@ -951,18 +934,17 @@ impl World {
     }
 
     pub fn clear(&mut self) {
-        self.bodies = Self::default().bodies;
-        self.joints = Self::default().joints;
+        self.bodies.clear();
+        self.joints.clear();
         self.contacts.clear();
         self.gravity = Vec2::new(0.0, 0.0);
     }
 
     pub fn add_body(&mut self, mut body: Body) -> Option<usize> {
-        let index = self.bodies.iter().position(|existing| !existing.used)?;
-        let id = index + 1;
+        let id = self.bodies.len() + 1;
         body.id = id;
         body.used = true;
-        self.bodies[index] = body;
+        self.bodies.push(body);
         Some(id)
     }
 
@@ -983,11 +965,10 @@ impl World {
     }
 
     pub fn add_joint(&mut self, mut joint: Joint) -> Option<usize> {
-        let index = self.joints.iter().position(|existing| !existing.used)?;
-        let id = index + 1;
+        let id = self.joints.len() + 1;
         joint.id = id;
         joint.used = true;
-        self.joints[index] = joint;
+        self.joints.push(joint);
         Some(id)
     }
 
@@ -1041,13 +1022,7 @@ impl World {
                     }
                     if let Some(contact) = collide_pair(a, b) {
                         detected.push(contact);
-                        if detected.len() >= CONTACT_MAX {
-                            break;
-                        }
                     }
-                }
-                if detected.len() >= CONTACT_MAX {
-                    break;
                 }
             }
             let base = self.contacts.len();
