@@ -49,6 +49,10 @@ pub struct Body {
     pub friction: f64,
     pub linear_damping: f64,
     pub angular_damping: f64,
+    pub gravity_scale: f64,
+    pub sleeping: bool,
+    pub sleep_time: f64,
+    pub can_sleep: bool,
     pub category: u32,
     pub mask: u32,
     pub sensor: bool,
@@ -87,6 +91,10 @@ impl Default for Body {
             friction: 0.5,
             linear_damping: 0.0,
             angular_damping: 0.0,
+            gravity_scale: 1.0,
+            sleeping: false,
+            sleep_time: 0.0,
+            can_sleep: true,
             category: u32::MAX,
             mask: u32::MAX,
             sensor: false,
@@ -103,11 +111,22 @@ impl Default for Body {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum JointKind {
+    #[default]
+    Distance,
+    Spring,
+    Pin,
+    Rope,
+    Weld,
+    Motor,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Joint {
     pub used: bool,
     pub id: usize,
-    pub kind: usize,
+    pub kind: JointKind,
     pub a: usize,
     pub b: usize,
     pub rest: f64,
@@ -115,6 +134,9 @@ pub struct Joint {
     pub damping: f64,
     pub local_a: Vec2,
     pub local_b: Vec2,
+    pub rest_angle: f64,
+    pub motor_speed: f64,
+    pub max_torque: f64,
 }
 
 impl Default for Joint {
@@ -122,7 +144,7 @@ impl Default for Joint {
         Self {
             used: false,
             id: 0,
-            kind: 0,
+            kind: JointKind::Distance,
             a: 0,
             b: 0,
             rest: 0.0,
@@ -130,6 +152,9 @@ impl Default for Joint {
             damping: 0.0,
             local_a: Vec2::new(0.0, 0.0),
             local_b: Vec2::new(0.0, 0.0),
+            rest_angle: 0.0,
+            motor_speed: 0.0,
+            max_torque: 0.0,
         }
     }
 }
@@ -167,6 +192,69 @@ impl Default for Contact {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FieldKind {
+    #[default]
+    Magnet,
+    Vortex,
+    Wind,
+    Drag,
+    Buoyancy,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Falloff {
+    Constant,
+    #[default]
+    Linear,
+    Inverse,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Field {
+    pub used: bool,
+    pub id: usize,
+    pub kind: FieldKind,
+    pub shape: ShapeKind,
+    pub x: f64,
+    pub y: f64,
+    pub angle: f64,
+    pub radius: f64,
+    pub half_w: f64,
+    pub half_h: f64,
+    pub strength: f64,
+    pub falloff: Falloff,
+    pub max_force: f64,
+    pub direction: f64,
+    pub category: u32,
+    pub mask: u32,
+    pub enabled: bool,
+}
+
+impl Default for Field {
+    fn default() -> Self {
+        Self {
+            used: false,
+            id: 0,
+            kind: FieldKind::Magnet,
+            shape: ShapeKind::Circle,
+            x: 0.0,
+            y: 0.0,
+            angle: 0.0,
+            radius: 1.0,
+            half_w: 1.0,
+            half_h: 1.0,
+            strength: 0.0,
+            falloff: Falloff::Linear,
+            max_force: 0.0,
+            direction: 0.0,
+            category: u32::MAX,
+            mask: u32::MAX,
+            enabled: true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RayHit {
     pub id: usize,
@@ -188,7 +276,9 @@ pub struct World {
     pub bodies: Vec<Body>,
     pub joints: Vec<Joint>,
     pub contacts: Vec<Contact>,
+    pub fields: Vec<Field>,
     pub gravity: Vec2,
+    pub sleep_enabled: bool,
 }
 
 impl Default for World {
@@ -197,7 +287,9 @@ impl Default for World {
             bodies: Vec::new(),
             joints: Vec::new(),
             contacts: Vec::new(),
+            fields: Vec::new(),
             gravity: Vec2::new(0.0, 0.0),
+            sleep_enabled: false,
         }
     }
 }
@@ -563,6 +655,18 @@ fn index_by_id(bodies: &[Body], id: usize) -> Option<usize> {
     }
 }
 
+fn field_index_by_id(fields: &[Field], id: usize) -> Option<usize> {
+    if id == 0 || id > fields.len() {
+        return None;
+    }
+    let field = &fields[id - 1];
+    if field.used && field.id == id {
+        Some(id - 1)
+    } else {
+        None
+    }
+}
+
 fn apply_impulse(body: &mut Body, impulse: Vec2, r: Vec2) {
     body.vx += impulse.x * body.inv_mass;
     body.vy += impulse.y * body.inv_mass;
@@ -720,48 +824,71 @@ fn local_to_world(body: &Body, local: Vec2) -> Vec2 {
     Vec2::new(body.x + r.x, body.y + r.y)
 }
 
+pub fn wake_body(body: &mut Body) {
+    body.sleeping = false;
+    body.sleep_time = 0.0;
+}
+
 fn solve_joint(bodies: &mut [Body], joint: &Joint) {
     let (Some(ai), Some(bi)) = (index_by_id(bodies, joint.a), index_by_id(bodies, joint.b)) else {
         return;
     };
-    if ai == bi {
+    if ai == bi || joint.kind == JointKind::Motor {
         return;
     }
-    if joint.kind == 2 {
+    if matches!(joint.kind, JointKind::Pin | JointKind::Weld) {
         let wa = local_to_world(&bodies[ai], joint.local_a);
         let wb = local_to_world(&bodies[bi], joint.local_b);
         let correction = Vec2::new(
             (wb.x - wa.x) * joint.stiffness,
             (wb.y - wa.y) * joint.stiffness,
         );
-        let sum = bodies[ai].inv_mass
-            + bodies[bi].inv_mass
-            + bodies[ai].inv_inertia
-            + bodies[bi].inv_inertia;
-        let la = cross(joint.local_a, correction);
-        let lb = cross(joint.local_b, correction);
-        if sum <= 0.0 {
+        let inv_mass = bodies[ai].inv_mass + bodies[bi].inv_mass;
+        if inv_mass <= 0.0 {
             return;
         }
-        bodies[ai].x += correction.x * bodies[ai].inv_mass / sum;
-        bodies[ai].y += correction.y * bodies[ai].inv_mass / sum;
-        bodies[bi].x -= correction.x * bodies[bi].inv_mass / sum;
-        bodies[bi].y -= correction.y * bodies[bi].inv_mass / sum;
-        bodies[ai].angle += la * bodies[ai].inv_inertia / sum;
-        bodies[bi].angle -= lb * bodies[bi].inv_inertia / sum;
-        let (a, b) = if ai < bi {
-            (&bodies[ai], &bodies[bi])
-        } else {
-            (&bodies[bi], &bodies[ai])
-        };
-        let rel = Vec2::new(
-            b.vx - b.omega * (wb.y - b.y) - a.vx + a.omega * (wa.y - a.y),
-            b.vy + b.omega * (wb.x - b.x) - a.vy - a.omega * (wa.x - a.x),
-        );
-        bodies[ai].vx += rel.x * joint.damping * bodies[ai].inv_mass;
-        bodies[ai].vy += rel.y * joint.damping * bodies[ai].inv_mass;
-        bodies[bi].vx -= rel.x * joint.damping * bodies[bi].inv_mass;
-        bodies[bi].vy -= rel.y * joint.damping * bodies[bi].inv_mass;
+        bodies[ai].x += correction.x * bodies[ai].inv_mass / inv_mass;
+        bodies[ai].y += correction.y * bodies[ai].inv_mass / inv_mass;
+        bodies[bi].x -= correction.x * bodies[bi].inv_mass / inv_mass;
+        bodies[bi].y -= correction.y * bodies[bi].inv_mass / inv_mass;
+        let inv_inertia = bodies[ai].inv_inertia + bodies[bi].inv_inertia;
+        if inv_inertia > 0.0 {
+            let la = cross(joint.local_a, correction);
+            let lb = cross(joint.local_b, correction);
+            bodies[ai].angle += la * bodies[ai].inv_inertia / inv_inertia;
+            bodies[bi].angle -= lb * bodies[bi].inv_inertia / inv_inertia;
+        }
+        let damping = joint.damping.clamp(0.0, 1.0);
+        if damping > 0.0 {
+            let (a, b) = if ai < bi {
+                (&bodies[ai], &bodies[bi])
+            } else {
+                (&bodies[bi], &bodies[ai])
+            };
+            let rel = Vec2::new(
+                b.vx - b.omega * (wb.y - b.y) - a.vx + a.omega * (wa.y - a.y),
+                b.vy + b.omega * (wb.x - b.x) - a.vy - a.omega * (wa.x - a.x),
+            );
+            let inv_a = bodies[ai].inv_mass;
+            let inv_b = bodies[bi].inv_mass;
+            bodies[ai].vx += rel.x * damping * inv_a / inv_mass;
+            bodies[ai].vy += rel.y * damping * inv_a / inv_mass;
+            bodies[bi].vx -= rel.x * damping * inv_b / inv_mass;
+            bodies[bi].vy -= rel.y * damping * inv_b / inv_mass;
+        }
+        if joint.kind == JointKind::Weld {
+            let inv_inertia = bodies[ai].inv_inertia + bodies[bi].inv_inertia;
+            if inv_inertia > 0.0 {
+                let diff = (bodies[bi].angle - bodies[ai].angle) - joint.rest_angle;
+                let correction = diff * joint.stiffness;
+                bodies[ai].angle += correction * bodies[ai].inv_inertia / inv_inertia;
+                bodies[bi].angle -= correction * bodies[bi].inv_inertia / inv_inertia;
+                let damping = joint.damping.clamp(0.0, 1.0);
+                let rel = (bodies[bi].omega - bodies[ai].omega) * damping;
+                bodies[ai].omega += rel * bodies[ai].inv_inertia / inv_inertia;
+                bodies[bi].omega -= rel * bodies[bi].inv_inertia / inv_inertia;
+            }
+        }
         return;
     }
 
@@ -771,8 +898,11 @@ fn solve_joint(bodies: &mut [Body], joint: &Joint) {
     let dist = length(delta);
     let normal = normalize(delta).unwrap_or(Vec2::new(1.0, 0.0));
     let diff = dist - joint.rest;
+    if joint.kind == JointKind::Rope && diff <= 0.0 {
+        return;
+    }
     let rel = Vec2::new(bodies[bi].vx - bodies[ai].vx, bodies[bi].vy - bodies[ai].vy);
-    if joint.kind == 1 {
+    if joint.kind == JointKind::Spring {
         let force = joint.stiffness * diff + joint.damping * dot(rel, normal);
         bodies[ai].fx += force * normal.x;
         bodies[ai].fy += force * normal.y;
@@ -794,6 +924,174 @@ fn solve_joint(bodies: &mut [Body], joint: &Joint) {
     bodies[ai].vy += normal.y * force * bodies[ai].inv_mass;
     bodies[bi].vx -= normal.x * force * bodies[bi].inv_mass;
     bodies[bi].vy -= normal.y * force * bodies[bi].inv_mass;
+}
+
+fn apply_joint_motors(bodies: &mut [Body], joints: &[Joint], dt: f64) {
+    for joint in joints
+        .iter()
+        .filter(|joint| joint.used && joint.kind == JointKind::Motor)
+    {
+        let (Some(ai), Some(bi)) = (index_by_id(bodies, joint.a), index_by_id(bodies, joint.b))
+        else {
+            continue;
+        };
+        if ai == bi || joint.max_torque <= 0.0 {
+            continue;
+        }
+        let delta = joint.motor_speed - (bodies[bi].omega - bodies[ai].omega);
+        if delta.abs() <= 1e-9 {
+            continue;
+        }
+        let inv_inertia = bodies[ai].inv_inertia + bodies[bi].inv_inertia;
+        if inv_inertia <= 0.0 {
+            continue;
+        }
+        wake_body(&mut bodies[ai]);
+        wake_body(&mut bodies[bi]);
+        let torque = (delta / (inv_inertia * dt)).clamp(-joint.max_torque, joint.max_torque);
+        bodies[ai].torque -= torque;
+        bodies[bi].torque += torque;
+    }
+}
+
+fn wake_joint_pairs(bodies: &mut [Body], joints: &[Joint]) {
+    for joint in joints.iter().filter(|joint| joint.used) {
+        let (Some(ai), Some(bi)) = (index_by_id(bodies, joint.a), index_by_id(bodies, joint.b))
+        else {
+            continue;
+        };
+        let a_awake = bodies[ai].inv_mass > 0.0 && !bodies[ai].sleeping;
+        let b_awake = bodies[bi].inv_mass > 0.0 && !bodies[bi].sleeping;
+        if a_awake && bodies[bi].sleeping {
+            wake_body(&mut bodies[bi]);
+        }
+        if b_awake && bodies[ai].sleeping {
+            wake_body(&mut bodies[ai]);
+        }
+    }
+}
+
+fn field_ratio(field: &Field, body: &Body) -> Option<f64> {
+    let dx = body.x - field.x;
+    let dy = body.y - field.y;
+    match field.shape {
+        ShapeKind::Circle => {
+            let radius = field.radius.max(1e-9);
+            let distance = (dx * dx + dy * dy).sqrt();
+            (distance <= radius).then_some(distance / radius)
+        }
+        ShapeKind::Box => {
+            let c = field.angle.cos();
+            let s = field.angle.sin();
+            let local_x = dx * c + dy * s;
+            let local_y = -dx * s + dy * c;
+            if local_x.abs() > field.half_w || local_y.abs() > field.half_h {
+                return None;
+            }
+            let span = field.half_w.max(field.half_h).max(1e-9);
+            Some((local_x * local_x + local_y * local_y).sqrt() / span)
+        }
+        ShapeKind::Triangle => None,
+    }
+}
+
+fn falloff_value(falloff: Falloff, ratio: f64) -> f64 {
+    let ratio = ratio.clamp(0.0, 1.0);
+    match falloff {
+        Falloff::Constant => 1.0,
+        Falloff::Linear => 1.0 - ratio,
+        Falloff::Inverse => {
+            let minimum = 0.15;
+            minimum * minimum / (ratio * ratio).max(minimum * minimum)
+        }
+    }
+}
+
+fn apply_field_forces(fields: &[Field], bodies: &mut [Body], gravity: Vec2) {
+    for field in fields.iter().filter(|field| field.used && field.enabled) {
+        for body in bodies
+            .iter_mut()
+            .filter(|body| body.used && body.inv_mass > 0.0)
+        {
+            if (body.category & field.mask) == 0 || (field.category & body.mask) == 0 {
+                continue;
+            }
+            let Some(ratio) = field_ratio(field, body) else {
+                continue;
+            };
+            let scale = field.strength * falloff_value(field.falloff, ratio);
+            if scale == 0.0 || !scale.is_finite() {
+                continue;
+            }
+            let mut force = match field.kind {
+                FieldKind::Magnet => {
+                    let dx = field.x - body.x;
+                    let dy = field.y - body.y;
+                    let distance = (dx * dx + dy * dy).sqrt();
+                    if distance <= 1e-9 {
+                        continue;
+                    }
+                    Vec2::new(dx / distance * scale, dy / distance * scale)
+                }
+                FieldKind::Vortex => {
+                    let dx = body.x - field.x;
+                    let dy = body.y - field.y;
+                    let distance = (dx * dx + dy * dy).sqrt();
+                    if distance <= 1e-9 {
+                        continue;
+                    }
+                    Vec2::new(-dy / distance * scale, dx / distance * scale)
+                }
+                FieldKind::Wind => {
+                    Vec2::new(field.direction.cos() * scale, field.direction.sin() * scale)
+                }
+                FieldKind::Drag => Vec2::new(-body.vx * scale, -body.vy * scale),
+                FieldKind::Buoyancy => Vec2::new(-gravity.x * scale, -gravity.y * scale),
+            };
+            if field.max_force > 0.0 {
+                let magnitude = (force.x * force.x + force.y * force.y).sqrt();
+                if magnitude > field.max_force && magnitude > 0.0 {
+                    let factor = field.max_force / magnitude;
+                    force.x *= factor;
+                    force.y *= factor;
+                }
+            }
+            if force.x * force.x + force.y * force.y > 1e-18 {
+                body.fx += force.x;
+                body.fy += force.y;
+                wake_body(body);
+            }
+        }
+    }
+}
+
+fn update_sleep(bodies: &mut [Body], dt: f64, enabled: bool) {
+    for body in bodies
+        .iter_mut()
+        .filter(|body| body.used && body.inv_mass > 0.0)
+    {
+        if !enabled || !body.can_sleep {
+            body.sleeping = false;
+            body.sleep_time = 0.0;
+            continue;
+        }
+        if body.sleeping {
+            continue;
+        }
+        let linear = body.vx * body.vx + body.vy * body.vy;
+        let angular = body.omega * body.omega;
+        if linear <= 4.0 && angular <= 0.0025 {
+            body.sleep_time += dt;
+            if body.sleep_time >= 0.5 {
+                body.sleeping = true;
+                body.vx = 0.0;
+                body.vy = 0.0;
+                body.omega = 0.0;
+            }
+        } else {
+            body.sleep_time = 0.0;
+        }
+    }
 }
 
 fn clamp_body(body: &mut Body) {
@@ -824,10 +1122,10 @@ fn clamp_body(body: &mut Body) {
 fn integrate(bodies: &mut [Body], gravity: Vec2, dt: f64) {
     for body in bodies
         .iter_mut()
-        .filter(|body| body.used && body.inv_mass > 0.0)
+        .filter(|body| body.used && body.inv_mass > 0.0 && !body.sleeping)
     {
-        body.vx += (gravity.x + body.fx * body.inv_mass) * dt;
-        body.vy += (gravity.y + body.fy * body.inv_mass) * dt;
+        body.vx += (gravity.x * body.gravity_scale + body.fx * body.inv_mass) * dt;
+        body.vy += (gravity.y * body.gravity_scale + body.fy * body.inv_mass) * dt;
         body.omega += body.torque * body.inv_inertia * dt;
         let linear_scale = 1.0 / (1.0 + body.linear_damping * dt);
         let angular_scale = 1.0 / (1.0 + body.angular_damping * dt);
@@ -937,7 +1235,20 @@ impl World {
         self.bodies.clear();
         self.joints.clear();
         self.contacts.clear();
+        self.fields.clear();
         self.gravity = Vec2::new(0.0, 0.0);
+    }
+
+    pub fn wake(&mut self, id: usize) {
+        if let Some(body) = self.body_mut(id) {
+            wake_body(body);
+        }
+    }
+
+    pub fn wake_all(&mut self) {
+        for body in self.bodies.iter_mut().filter(|body| body.used) {
+            wake_body(body);
+        }
     }
 
     pub fn add_body(&mut self, mut body: Body) -> Option<usize> {
@@ -968,8 +1279,45 @@ impl World {
         let id = self.joints.len() + 1;
         joint.id = id;
         joint.used = true;
+        self.wake(joint.a);
+        self.wake(joint.b);
         self.joints.push(joint);
         Some(id)
+    }
+
+    pub fn add_field(&mut self, mut field: Field) -> Option<usize> {
+        let id = self.fields.len() + 1;
+        field.id = id;
+        field.used = true;
+        self.fields.push(field);
+        Some(id)
+    }
+
+    pub fn field(&self, id: usize) -> Option<&Field> {
+        field_index_by_id(&self.fields, id).map(|index| &self.fields[index])
+    }
+
+    pub fn field_mut(&mut self, id: usize) -> Option<&mut Field> {
+        field_index_by_id(&self.fields, id).map(|index| &mut self.fields[index])
+    }
+
+    pub fn remove_field(&mut self, id: usize) -> bool {
+        let Some(index) = field_index_by_id(&self.fields, id) else {
+            return false;
+        };
+        self.fields[index] = Field {
+            id,
+            ..Field::default()
+        };
+        true
+    }
+
+    pub fn field_count(&self) -> usize {
+        self.fields.iter().filter(|field| field.used).count()
+    }
+
+    pub fn clear_fields(&mut self) {
+        self.fields.clear();
     }
 
     pub fn remove_joint(&mut self, id: usize) -> bool {
@@ -1002,10 +1350,20 @@ impl World {
         }
         let dt = dt.min(1.0 / 30.0);
         self.contacts.clear();
+        if !self.sleep_enabled {
+            for body in self.bodies.iter_mut().filter(|body| body.used) {
+                body.sleeping = false;
+                body.sleep_time = 0.0;
+            }
+        }
         for _ in 0..2 {
             let h = dt * 0.5;
+            wake_joint_pairs(&mut self.bodies, &self.joints);
+            apply_joint_motors(&mut self.bodies, &self.joints, h);
+            apply_field_forces(&self.fields, &mut self.bodies, self.gravity);
             integrate(&mut self.bodies, self.gravity, h);
             let mut detected = Vec::new();
+            let mut wake_ids = Vec::new();
             for i in 0..self.bodies.len() {
                 let a = &self.bodies[i];
                 if !a.used {
@@ -1013,6 +1371,9 @@ impl World {
                 }
                 let (ax0, ay0, ax1, ay1) = body_bounds(a);
                 for b in self.bodies.iter().skip(i + 1).filter(|b| b.used) {
+                    if a.sleeping && b.sleeping {
+                        continue;
+                    }
                     if !can_collide(a, b) {
                         continue;
                     }
@@ -1021,9 +1382,18 @@ impl World {
                         continue;
                     }
                     if let Some(contact) = collide_pair(a, b) {
+                        if a.sleeping {
+                            wake_ids.push(a.id);
+                        }
+                        if b.sleeping {
+                            wake_ids.push(b.id);
+                        }
                         detected.push(contact);
                     }
                 }
+            }
+            for id in wake_ids {
+                self.wake(id);
             }
             let base = self.contacts.len();
             self.contacts.extend(detected);
@@ -1046,6 +1416,7 @@ impl World {
                 clamp_body(body);
             }
         }
+        update_sleep(&mut self.bodies, dt, self.sleep_enabled);
         self.contacts.len()
     }
 
@@ -1082,5 +1453,70 @@ impl World {
                 0.0
             },
         })
+    }
+
+    pub fn query_circle(&self, center: Vec2, radius: f64, category: u32, mask: u32) -> Vec<usize> {
+        if !center.x.is_finite() || !center.y.is_finite() || !radius.is_finite() || radius <= 0.0 {
+            return Vec::new();
+        }
+        let query = Body {
+            used: true,
+            shape: ShapeKind::Circle,
+            x: center.x,
+            y: center.y,
+            radius,
+            ..Body::default()
+        };
+        self.bodies
+            .iter()
+            .filter(|body| {
+                body.used
+                    && (body.category & mask) != 0
+                    && (category & body.mask) != 0
+                    && collide_pair(&query, body).is_some()
+            })
+            .map(|body| body.id)
+            .collect()
+    }
+
+    pub fn query_box(
+        &self,
+        center: Vec2,
+        width: f64,
+        height: f64,
+        angle: f64,
+        category: u32,
+        mask: u32,
+    ) -> Vec<usize> {
+        if !center.x.is_finite()
+            || !center.y.is_finite()
+            || !width.is_finite()
+            || !height.is_finite()
+            || !angle.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+        {
+            return Vec::new();
+        }
+        let query = Body {
+            used: true,
+            shape: ShapeKind::Box,
+            x: center.x,
+            y: center.y,
+            angle,
+            half_w: width * 0.5,
+            half_h: height * 0.5,
+            ..Body::default()
+        };
+        self.bodies
+            .iter()
+            .filter(|body| {
+                body.used
+                    && (body.category & mask) != 0
+                    && (category & body.mask) != 0
+                    && collide_pair(&query, body).is_some()
+            })
+            .map(|body| body.id)
+            .collect()
     }
 }

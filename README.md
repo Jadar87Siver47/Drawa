@@ -3,8 +3,8 @@
 **Drawa** — Lua-модуль на Rust для небольших 2D-программ, демо и игр. Он открывает окно,
 рисует пиксели, линии, фигуры, текст и спрайты, принимает ввод с клавиатуры, мыши и геймпада,
 проигрывает звук и музыку, содержит встроенную физику, canvas, tilemap, частицы и tween-анимации.
-Постобработка описывается fragment shader'ом на Lua DSL: Drawa проверяет типы выражений и
-генерирует GLSL 450 для `wgpu`.
+Постобработка описывается fragment shader'ом на Shadran (Lua DSL): Drawa проверяет типы выражений
+и генерирует GLSL 450 для `wgpu`.
 
 > Проект в активной разработке: API расширяется. Всегда актуальный список команд доступен из
 > Lua через `draw.help()`, а справку по модулю — через `draw.help("physics")`, `draw.help("shader")`,
@@ -53,8 +53,9 @@
 
 **Дополнительные возможности**
 
-- [Шейдеры и постобработка](#шейдеры-и-постобработка)
-  - [Значения и функции DSL](#значения-и-функции-dsl)
+- [Шейдеры и постобработка (Shadran)](#шейдеры-и-постобработка-shadran)
+  - [Управление в Shadran](#управление-в-shadran)
+  - [Значения и функции Shadran](#значения-и-функции-shadran)
   - [SDF-функции](#sdf-функции)
   - [Uniforms, текстуры и цепочки](#uniforms-текстуры-и-цепочки)
 - [Терминальный режим](#терминальный-режим)
@@ -104,7 +105,7 @@ Drawa — это не отдельная программа и не движок
 - Звук: WAV/OGG/MP3/FLAC/M4A/Opus, музыка, микшер, панорама и listener; процедурные мелодии из нот.
 - Физика внутри Drawa (без внешней библиотеки): тела, контакты, фильтры, соединения и raycast.
 - Терминальный буфер с 24-bit ANSI-цветом, градиентами, alternate screen и визуализацией физики.
-- Шейдеры на Lua DSL, компилируемые в GLSL 450; uniform-параметры и цепочки post-processing.
+- Шейдеры на Shadran (Lua DSL), компилируемые в GLSL 450; uniform-параметры и цепочки post-processing.
 - Импорт PNG, BMP, PPM (`P3`/`P6`), PGM (`P2`/`P5`), PBM (`P1`/`P4`), TGA, QOI и JPEG;
   GIF — через `draw.frames`; экспорт PNG, BMP, PPM и QOI.
 - Базовый доступ к файлам (`readFile`, `writeFile`, `exists`, `listDir`) без shell.
@@ -805,9 +806,9 @@ Easing: `linear`, `quadin`, `quadout`, `quadinout`, `cubicout`, `sineinout`, `ba
 Корневые `draw.tween`, `draw.tweenValue`, `draw.tweenUpdate`, `draw.tweenRemove`,
 `draw.tweenClear` и `draw.tweenCount` сохранены как deprecated-алиасы.
 
-## Шейдеры и постобработка
+## Шейдеры и постобработка (Shadran)
 
-`frag` — Lua-функция, которая **один раз при регистрации** строит граф выражений. Функции `s.*`
+`frag` — Lua-функция, которая **один раз при регистрации** строит граф выражений Shadran. Функции `s.*`
 не считают пиксели в Lua, а записывают операции для GLSL.
 
 ```lua
@@ -845,7 +846,48 @@ end
 вызовет ошибку сравнения userdata. Используйте `s.eq`, `s.ne`, `s.lt`, `s.lte`, `s.gt`, `s.gte`,
 а для выбора — `s.select`.
 
-### Значения и функции DSL
+### Управление в Shadran
+
+Условия, ветвления и циклы строятся функциями DSL и компилируются в настоящие GLSL-конструкции.
+Переменные создаются через `s.var(value)` и меняются методом `:set(expr)`. Так как `if`, `else`,
+`while` и `for` — зарезервированные слова Lua, используйте варианты с подчёркиванием
+(`s.if_`, `s.else_`, `s.while_`, `s.for_`) или доступ через скобки (`s["if"]`, `s["for"]`).
+`elif` доступен как `s.elif`/`s["elif"]` и строит else-if цепочку.
+
+```lua
+frag = function(s, u)
+    local color = s.var(s.vec4(0, 0, 0, 1))
+    local i = s.var(0)
+
+    s.if_(s.lt(s.uv.x, 0.5), function()
+        color:set(s.vec4(1, 0, 0, 1))
+    end, s.elif(s.lt(s.uv.y, 0.5), function()
+        color:set(s.vec4(0, 1, 0, 1))
+    end, s.else_(function()
+        color:set(s.vec4(0, 0, 1, 1))
+    end)))
+
+    s.while_(s.lt(i, 3), function()
+        i:set(i + 1)
+    end)
+
+    s.for_(0, 4, 0.5, function(n)
+        color:set(color + s.vec4(n * 0.01, 0, 0, 0))
+    end)
+
+    return color
+end
+```
+
+- `s.if_(cond, then_body[, else])`, `s.elif(cond, then_body[, else])` и `s.else_(body)` образуют
+  цепочку; `else` можно передать и просто функцией.
+- `s.while_(cond, body)` создаёт GLSL `while`.
+- `s.for_(start, stop[, step], function(i) ... end)` создаёт цикл с float-переменной:
+  от `start`, пока `i < stop`, с шагом `step` (по умолчанию `1`).
+- `s.var(value)` возвращает типизированную переменную; `var:set(expr)` проверяет тип и
+  записывает новое значение. Тело `frag` в итоге возвращает финальный `vec4`.
+
+### Значения и функции Shadran
 
 - `s.uv` — `vec2` от `(0,0)` в левом верхнем углу до `(1,1)` в правом нижнем;
 - `s.pixel` — координаты в пикселях; `s.resolution` — размер кадра;
@@ -926,7 +968,7 @@ draw.shader.postFx("bloom")            -- один эффект
 draw.shader.postFx(nil)                -- выключить
 ```
 
-- `draw.shader.new(name, spec) -> shader`; обязательные поля: `frag` (функция DSL);
+- `draw.shader.new(name, spec) -> shader`; обязательные поля: `frag` (функция Shadran);
   необязательные: `uniforms` и `textures`.
 - `draw.shader.get(name) -> shader | nil`, `draw.shader.source(name)`, `draw.shader.param(...)`,
   `draw.shader.params(...)`, `draw.shader.remove(name)`, `draw.shader.use([name])`,
@@ -1068,7 +1110,8 @@ local forms = {
 
 Общие поля: `x`, `y`, `angle`, `vx`, `vy`, `omega`, `type` (`dynamic` по умолчанию, `static`,
 `kinematic`), `mass`, `density`, `restitution`, `friction`, `lineardamping`, `angulardamping`,
-`sensor`, `category`, `mask`, `color`.
+`gravityScale` (или `gravityscale`), `sleep` (`false` запрещает телу засыпать), `sensor`,
+`category`, `mask`, `color`.
 
 `Body`:
 
@@ -1082,6 +1125,12 @@ local forms = {
 | `body:setVelocity(vx, vy[, omega])` | boolean | |
 | `body:applyForce(fx, fy)` | boolean | Сила суммируется до следующего шага. |
 | `body:applyImpulse(ix, iy)` | boolean | Импульс меняет скорость на `impulse / mass`. |
+| `body:applyTorque(torque)` | boolean | Добавляет угловой момент до следующего шага. |
+| `body:applyForceAt(fx, fy, px, py)` | boolean | Сила в мировой точке `(px, py)`, создаёт момент `r × F`. |
+| `body:applyImpulseAt(ix, iy, px, py)` | boolean | Импульс в мировой точке, сразу меняет скорость и `omega`. |
+| `body:gravityScale([scale])` | number | Множитель гравитации; без аргумента возвращает текущий. |
+| `body:sleeping()` | boolean | Тело спит. |
+| `body:wake()` | boolean | Будит тело. |
 | `body:filter([category[, mask]])` | `category, mask` | Без аргументов возвращает текущие значения. |
 | `body:draw([color])` | boolean | Рисует тело. |
 | `body:remove()` | boolean | Удаляет тело и связанные соединения. |
@@ -1091,7 +1140,8 @@ local forms = {
 | Команда | Возврат | Описание |
 |---|---|---|
 | `draw.physics.world([gx, gy])` | `gx, gy` | Задаёт/возвращает гравитацию. |
-| `draw.physics.clear()` | boolean | Удаляет все тела и соединения. |
+| `draw.physics.clear()` | boolean | Удаляет все тела, соединения и поля сил. |
+| `draw.physics.sleeping([enabled])` | boolean | Включает/выключает автосон; без аргумента возвращает состояние. |
 | `draw.physics.body(shape)` | Body | Создаёт тело. |
 | `draw.physics.step([dt])` | number | Шаг физики; возвращает **количество контактов**, не таблицу. `dt` в секундах; без аргумента — время с прошлого `present()`. |
 | `draw.physics.draw([color])` | boolean | Рисует тела (своим цветом или заданным). |
@@ -1101,15 +1151,77 @@ local forms = {
 | `draw.physics.setVelocity(body, vx, vy[, omega])` | boolean | |
 | `draw.physics.applyForce(body, fx, fy)` | boolean | |
 | `draw.physics.applyImpulse(body, ix, iy)` | boolean | |
+| `draw.physics.applyTorque(body, torque)` | boolean | |
+| `draw.physics.applyForceAt(body, fx, fy, px, py)` | boolean | |
+| `draw.physics.applyImpulseAt(body, ix, iy, px, py)` | boolean | |
+| `draw.physics.gravityScale(body[, scale])` | number | |
+| `draw.physics.wake(body)` | boolean | |
 | `draw.physics.filter(body[, category[, mask]])` | `category, mask` | |
 | `draw.physics.remove(body)` | boolean | |
+| `draw.physics.field(spec)` | Field | Создаёт поле сил. |
+| `draw.physics.fieldRemove(field_or_id)` | boolean | |
+| `draw.physics.fieldCount()` | number | |
+| `draw.physics.fieldClear()` | boolean | |
 | `draw.physics.contacts()` | table | Контакты последнего шага: `{a=Body, b=Body, x=, y=, nx=, ny=, sensor=}`. |
 | `draw.physics.callback([fn])` | boolean | Колбэк на каждый контакт; `nil` отключает. Аргументы: `Body a, Body b, x, y, nx, ny, sensor`. |
-| `draw.physics.joint(kind, a, b[, opts])` | id | Соединение `distance`, `spring` или `pin`. |
+| `draw.physics.joint(kind, a, b[, opts])` | id | Соединение `distance`, `spring`, `pin`, `rope`, `weld` или `motor`. |
 | `draw.physics.jointRemove(id)` | boolean | |
+| `draw.physics.queryCircle(x, y, radius[, cat[, mask]])` | table<Body> | Точный overlap-запрос; включает `sensor`. |
+| `draw.physics.queryBox(x, y, width, height[, angle[, cat[, mask]]])` | table<Body> | `angle` в градусах. |
 | `draw.physics.raycast(x1, y1, x2, y2[, cat[, mask]])` | `Body, x, y, nx, ny, t` или `nil` | |
 | `draw.physics.bodyCount()` | number | |
 | `draw.physics.jointCount()` | number | |
+
+### Поля сил
+
+`draw.physics.field(spec)` создаёт поле и возвращает userdata `Field`. Поле действует на центры
+динамических тел, уважает `category`/`mask`, будит затронутые тела и очищается через
+`draw.physics.clear()` или `field:remove()`.
+
+| `kind` | Сила |
+|---|---|
+| `magnet` | К центру поля при `strength > 0`, от центра при `strength < 0`, `0` — выключено. |
+| `vortex` | Касательная сила против часовой стрелки при положительном `strength`. |
+| `wind` | Постоянное направление `direction` (градусы). |
+| `drag` | `-velocity * strength`; положительное значение тормозит. |
+| `buoyancy` | `-gravity * strength`; положительное значение толкает против гравитации. |
+
+Параметры: `kind`, `x`, `y`, `shape` (`circle` по умолчанию или `box`), `radius`/`r` для круга
+или `width`/`height` для прямоугольника (можно `w`/`h`), `angle` (градусы, для box), `strength`,
+`falloff` (`linear` по умолчанию, `constant`, `inverse`), `maxForce`/`maxforce` (ограничение
+модуля силы, `0` — без ограничения), `direction` (градусы), `category`, `mask`, `enabled`.
+Попадание считается по центру тела; для box учитывается поворот.
+
+```lua
+local magnet = draw.physics.field({
+    kind = "magnet", x = 320, y = 180, radius = 260,
+    strength = 800, falloff = "inverse", maxForce = 2000,
+})
+magnet:strength(-800) -- теперь отталкивает
+magnet:enabled(false)
+magnet:remove()
+```
+
+| Метод `Field` | Возврат | Описание |
+|---|---|---|
+| `field:id()` | number | Идентификатор. |
+| `field:alive()` | boolean | Поле ещё существует. |
+| `field:position()` | `x, y, angle` | Угол в градусах. |
+| `field:setPosition(x, y[, angle])` | boolean | |
+| `field:strength([value])` | number | |
+| `field:enabled([bool])` | boolean | |
+| `field:remove()` | boolean | |
+
+### Запросы и сон
+
+`draw.physics.queryCircle` и `draw.physics.queryBox` возвращают таблицу userdata `Body` (включая
+`sensor`) и используют ту же семантику фильтра, что и столкновения: тело попадает в результат,
+если `(body.category & mask) ~= 0` и `(category & body.mask) ~= 0`. Угол `queryBox` — в градусах.
+
+Автосон по умолчанию выключен. Включайте его через `draw.physics.sleeping(true)`; тело с
+`sleep=false` не засыпает. Порог: линейная скорость `<= 2`, угловая `<= 0.05 рад/с` в течение
+`0.5` секунды. Силы, импульсы, контакты и активные соединения будят тела; `body:wake()` и
+`draw.physics.wake(body)` будят принудительно, `body:sleeping()` сообщает состояние.
 
 Соединения и raycast:
 
@@ -1124,10 +1236,17 @@ local ball = draw.physics.body({
 
 local joint = draw.physics.joint("spring", ball, anchor, {
     rest = 40,        -- длина покоя (альтернатива — length)
-    stiffness = 120,  -- для spring до 10000; для distance/pin 0..1
+    stiffness = 120,  -- для spring до 10000; для distance/pin/rope/weld 0..1
     damping = 3,
     -- ax, ay, bx, by — локальные точки крепления на телах A и B
 })
+
+-- rope стягивает только при растяжении; weld фиксирует точку и угол;
+-- motor задаёт относительную угловую скорость (speed в градусах/с, torque — предел момента).
+local rope  = draw.physics.joint("rope",  ball, anchor, { length = 80 })
+local weld  = draw.physics.joint("weld",  ball, anchor, { angle = 0 })
+local motor = draw.physics.joint("motor", ball, anchor, { speed = 90, torque = 5000 })
+
 draw.physics.jointRemove(joint)
 
 local hit, hx, hy, nx, ny, t = draw.physics.raycast(320, 0, 320, 360)

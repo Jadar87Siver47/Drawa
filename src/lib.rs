@@ -27,7 +27,9 @@ use rodio::source::{SawtoothWave, SineWave, Source, SquareWave, TriangleWave};
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
 
 use crate::audio_extra::{AudioExtra, AudioKind};
-use crate::physics::{Body, BodyType, Joint, ShapeKind, Vec2, World};
+use crate::physics::{
+    Body, BodyType, Falloff, Field, FieldKind, Joint, JointKind, ShapeKind, Vec2, World,
+};
 #[cfg(not(feature = "framebuffer"))]
 use crate::runtime::Runtime;
 use crate::runtime::{BATCH_CAPACITY, MouseState, PostPass, RectInstance};
@@ -199,7 +201,7 @@ const HELP: &[(&str, &str)] = &[
     ),
     (
         "shader",
-        "draw.shader.* — шейдеры и postFx; подробнее draw.help(\"shader\")",
+        "draw.shader.* — Shadran-шейдеры и postFx; подробнее draw.help(\"shader\")",
     ),
     (
         "particle",
@@ -469,7 +471,17 @@ draw.term.physics([scale], [color], [symbol])"#,
     ),
     (
         "shader",
-        r#"Модуль:
+        r#"Shadran (Lua DSL, GLSL 450):
+  local x = s.var(0)                 -- изменяемая переменная
+  x:set(expr)
+  s.if_(cond, body[, else])          -- else: function, s.elif, s.else_
+  s.elif(cond, body[, else])
+  s.else_(body)
+  s.while_(cond, body)
+  s.for_(start, stop[, step], function(i) ... end)
+  s["if"] / s["else"] / s["elif"] / s["while"] / s["for"] — те же функции
+
+Модуль:
   draw.shader.new(name, spec) -> shader
   draw.shader.get(name) -> shader | nil
   draw.shader.source(name)
@@ -562,6 +574,7 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
   draw.physics.clear() -> boolean
   draw.physics.step([dt]) -> contacts
   draw.physics.draw([color])
+  draw.physics.sleeping([enabled]) -> enabled
 
 Тела (Body или числовой id):
   draw.physics.body(shape) -> Body
@@ -571,14 +584,30 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
   draw.physics.setVelocity(body, vx, vy[, omega])
   draw.physics.applyForce(body, fx, fy)
   draw.physics.applyImpulse(body, ix, iy)
+  draw.physics.applyTorque(body, torque)
+  draw.physics.applyForceAt(body, fx, fy, px, py)
+  draw.physics.applyImpulseAt(body, ix, iy, px, py)
+  draw.physics.gravityScale(body[, scale]) -> scale
+  draw.physics.wake(body) -> boolean
   draw.physics.filter(body[, category[, mask]]) -> category, mask
   draw.physics.remove(body) -> boolean
 
-Контакты и соединения:
+Поля сил:
+  draw.physics.field(spec) -> Field
+  draw.physics.fieldRemove(Field|id) -> boolean
+  draw.physics.fieldCount(); draw.physics.fieldClear()
+  kind: magnet, vortex, wind, drag, buoyancy
+  shape: circle, box; falloff: constant, linear, inverse
+  magnet: strength > 0 притягивает, < 0 отталкивает
+
+Контакты, соединения и запросы:
   draw.physics.contacts() -> table
   draw.physics.callback([fn]) -> boolean
   draw.physics.joint(kind, a, b[, options]) -> id
   draw.physics.jointRemove(id) -> boolean
+  kinds: distance, spring, pin, rope, weld, motor
+  draw.physics.queryCircle(x, y, radius[, cat[, mask]]) -> table
+  draw.physics.queryBox(x, y, width, height[, angle[, cat[, mask]]]) -> table
   draw.physics.raycast(x1, y1, x2, y2[, cat[, mask]]) -> Body, x, y, nx, ny, t
   draw.physics.bodyCount(); draw.physics.jointCount()
 
@@ -586,7 +615,14 @@ Body userdata:
   body:id(); body:alive(); body:position(); body:velocity()
   body:setPosition(x, y[, angle]); body:setVelocity(vx, vy[, omega])
   body:applyForce(fx, fy); body:applyImpulse(ix, iy)
-  body:filter([category[, mask]]); body:draw([color]); body:remove()"#,
+  body:applyTorque(torque); body:applyForceAt(fx, fy, px, py)
+  body:applyImpulseAt(ix, iy, px, py)
+  body:gravityScale([scale]); body:sleeping(); body:wake()
+  body:filter([category[, mask]]); body:draw([color]); body:remove()
+
+Field userdata:
+  field:id(); field:alive(); field:position(); field:setPosition(x, y[, angle])
+  field:strength([value]); field:enabled([bool]); field:remove()"#,
     ),
 ];
 
@@ -862,6 +898,7 @@ impl UserData for BodyHandle {
                 if let Some(angle) = angle {
                     body.angle = physics::deg_to_rad(finite_number(angle, "angle must be finite")?);
                 }
+                physics::wake_body(body);
                 Ok(true)
             },
         );
@@ -885,6 +922,7 @@ impl UserData for BodyHandle {
                 if let Some(omega) = omega {
                     body.omega = physics::deg_to_rad(finite_number(omega, "omega must be finite")?);
                 }
+                physics::wake_body(body);
                 Ok(true)
             },
         );
@@ -896,6 +934,7 @@ impl UserData for BodyHandle {
                 .ok_or_else(|| Error::RuntimeError(format!("body {} is not defined", this.id)))?;
             body.fx += finite_number(fx, "fx must be finite")?;
             body.fy += finite_number(fy, "fy must be finite")?;
+            physics::wake_body(body);
             Ok(true)
         });
         methods.add_method("applyImpulse", |_, this, (ix, iy): (f64, f64)| {
@@ -908,6 +947,81 @@ impl UserData for BodyHandle {
             let iy = finite_number(iy, "iy must be finite")?;
             body.vx += ix * body.inv_mass;
             body.vy += iy * body.inv_mass;
+            physics::wake_body(body);
+            Ok(true)
+        });
+        methods.add_method("applyTorque", |_, this, torque: f64| {
+            let mut draw = this.state.borrow_mut();
+            let body = draw
+                .physics
+                .body_mut(this.id)
+                .ok_or_else(|| Error::RuntimeError(format!("body {} is not defined", this.id)))?;
+            body.torque += finite_number(torque, "torque must be finite")?;
+            physics::wake_body(body);
+            Ok(true)
+        });
+        methods.add_method(
+            "applyForceAt",
+            |_, this, (fx, fy, px, py): (f64, f64, f64, f64)| {
+                let mut draw = this.state.borrow_mut();
+                let body = draw.physics.body_mut(this.id).ok_or_else(|| {
+                    Error::RuntimeError(format!("body {} is not defined", this.id))
+                })?;
+                let fx = finite_number(fx, "fx must be finite")?;
+                let fy = finite_number(fy, "fy must be finite")?;
+                let px = finite_number(px, "px must be finite")?;
+                let py = finite_number(py, "py must be finite")?;
+                body.fx += fx;
+                body.fy += fy;
+                body.torque += (px - body.x) * fy - (py - body.y) * fx;
+                physics::wake_body(body);
+                Ok(true)
+            },
+        );
+        methods.add_method(
+            "applyImpulseAt",
+            |_, this, (ix, iy, px, py): (f64, f64, f64, f64)| {
+                let mut draw = this.state.borrow_mut();
+                let body = draw.physics.body_mut(this.id).ok_or_else(|| {
+                    Error::RuntimeError(format!("body {} is not defined", this.id))
+                })?;
+                let ix = finite_number(ix, "ix must be finite")?;
+                let iy = finite_number(iy, "iy must be finite")?;
+                let px = finite_number(px, "px must be finite")?;
+                let py = finite_number(py, "py must be finite")?;
+                body.vx += ix * body.inv_mass;
+                body.vy += iy * body.inv_mass;
+                body.omega += ((px - body.x) * iy - (py - body.y) * ix) * body.inv_inertia;
+                physics::wake_body(body);
+                Ok(true)
+            },
+        );
+        methods.add_method("gravityScale", |_, this, scale: Option<f64>| {
+            let mut draw = this.state.borrow_mut();
+            let body = draw
+                .physics
+                .body_mut(this.id)
+                .ok_or_else(|| Error::RuntimeError(format!("body {} is not defined", this.id)))?;
+            if let Some(scale) = scale {
+                let scale = finite_number(scale, "gravity scale must be finite")?;
+                if scale.abs() > 1000.0 {
+                    return runtime("gravity scale must be within -1000..1000");
+                }
+                body.gravity_scale = scale;
+                physics::wake_body(body);
+            }
+            Ok(body.gravity_scale)
+        });
+        methods.add_method("sleeping", |_, this, ()| {
+            let draw = this.state.borrow();
+            let body = draw
+                .physics
+                .body(this.id)
+                .ok_or_else(|| Error::RuntimeError(format!("body {} is not defined", this.id)))?;
+            Ok(body.sleeping)
+        });
+        methods.add_method("wake", |_, this, ()| {
+            this.state.borrow_mut().physics.wake(this.id);
             Ok(true)
         });
         methods.add_method(
@@ -941,6 +1055,73 @@ impl UserData for BodyHandle {
             disable_fast_mode(&mut draw);
             draw_physics_body(&mut draw, &body, default_color);
             Ok(true)
+        });
+    }
+}
+
+#[derive(Clone)]
+struct FieldHandle {
+    state: Rc<RefCell<Draw>>,
+    id: usize,
+}
+
+impl UserData for FieldHandle {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("Field({})", this.id))
+        });
+        methods.add_method("id", |_, this, ()| Ok(this.id as i64));
+        methods.add_method("alive", |_, this, ()| {
+            Ok(this.state.borrow().physics.field(this.id).is_some())
+        });
+        methods.add_method("position", |_, this, ()| {
+            let draw = this.state.borrow();
+            let field = draw
+                .physics
+                .field(this.id)
+                .ok_or_else(|| Error::RuntimeError(format!("field {} is not defined", this.id)))?;
+            Ok((field.x, field.y, physics::rad_to_deg(field.angle)))
+        });
+        methods.add_method(
+            "setPosition",
+            |_, this, (x, y, angle): (f64, f64, Option<f64>)| {
+                let mut draw = this.state.borrow_mut();
+                let field = draw.physics.field_mut(this.id).ok_or_else(|| {
+                    Error::RuntimeError(format!("field {} is not defined", this.id))
+                })?;
+                field.x = finite_number(x, "x must be finite")?;
+                field.y = finite_number(y, "y must be finite")?;
+                if let Some(angle) = angle {
+                    field.angle =
+                        physics::deg_to_rad(finite_number(angle, "angle must be finite")?);
+                }
+                Ok(true)
+            },
+        );
+        methods.add_method("strength", |_, this, strength: Option<f64>| {
+            let mut draw = this.state.borrow_mut();
+            let field = draw
+                .physics
+                .field_mut(this.id)
+                .ok_or_else(|| Error::RuntimeError(format!("field {} is not defined", this.id)))?;
+            if let Some(strength) = strength {
+                field.strength = finite_number(strength, "strength must be finite")?;
+            }
+            Ok(field.strength)
+        });
+        methods.add_method("enabled", |_, this, enabled: Option<bool>| {
+            let mut draw = this.state.borrow_mut();
+            let field = draw
+                .physics
+                .field_mut(this.id)
+                .ok_or_else(|| Error::RuntimeError(format!("field {} is not defined", this.id)))?;
+            if let Some(enabled) = enabled {
+                field.enabled = enabled;
+            }
+            Ok(field.enabled)
+        });
+        methods.add_method("remove", |_, this, ()| {
+            Ok(this.state.borrow_mut().physics.remove_field(this.id))
         });
     }
 }
@@ -1153,6 +1334,26 @@ fn body_id(value: Value) -> mlua::Result<usize> {
 
 fn body_userdata(lua: &Lua, state: &Rc<RefCell<Draw>>, id: usize) -> mlua::Result<Value> {
     Ok(Value::UserData(lua.create_userdata(BodyHandle {
+        state: state.clone(),
+        id,
+    })?))
+}
+
+fn field_id(value: Value) -> mlua::Result<usize> {
+    if let Some(userdata) = value.as_userdata() {
+        return Ok(userdata.borrow::<FieldHandle>()?.id);
+    }
+    let id = value
+        .as_integer()
+        .ok_or_else(|| Error::RuntimeError("physics field id must be an integer".into()))?;
+    if id <= 0 {
+        return runtime("physics field id must be positive");
+    }
+    Ok(id as usize)
+}
+
+fn field_userdata(lua: &Lua, state: &Rc<RefCell<Draw>>, id: usize) -> mlua::Result<Value> {
+    Ok(Value::UserData(lua.create_userdata(FieldHandle {
         state: state.clone(),
         id,
     })?))
@@ -4775,6 +4976,12 @@ fn parse_physics_body(draw: &Draw, value: Value) -> mlua::Result<Body> {
     body.friction = field_number(table, "friction", 0.5)?;
     body.linear_damping = field_number(table, "lineardamping", 0.0)?;
     body.angular_damping = field_number(table, "angulardamping", 0.0)?;
+    body.gravity_scale = field_number(
+        table,
+        "gravityScale",
+        field_number(table, "gravityscale", 1.0)?,
+    )?;
+    body.can_sleep = field_bool(table, "sleep", true)?;
     let density = field_number(table, "density", 0.001)?;
     let mass = field_number(table, "mass", -1.0)?;
     let scale = field_number(table, "scale", 1.0)?;
@@ -4811,6 +5018,8 @@ fn parse_physics_body(draw: &Draw, value: Value) -> mlua::Result<Body> {
         || scale > 1_000_000.0
         || body.linear_damping < 0.0
         || body.angular_damping < 0.0
+        || !body.gravity_scale.is_finite()
+        || body.gravity_scale.abs() > 1000.0
         || mass < -1.0
     {
         return runtime("draw.physicsbody: invalid body parameters");
@@ -4995,9 +5204,12 @@ fn parse_physics_joint(
     options: Option<Value>,
 ) -> mlua::Result<Joint> {
     let kind = match kind {
-        "distance" => 0,
-        "spring" => 1,
-        "pin" => 2,
+        "distance" => JointKind::Distance,
+        "spring" => JointKind::Spring,
+        "pin" => JointKind::Pin,
+        "rope" => JointKind::Rope,
+        "weld" => JointKind::Weld,
+        "motor" => JointKind::Motor,
         _ => return runtime("draw.physicsjoint: unknown joint type"),
     };
     let body_a = world
@@ -5007,13 +5219,20 @@ fn parse_physics_joint(
         .body(b)
         .ok_or_else(|| Error::RuntimeError(format!("draw.physics: body {} is not defined", b)))?;
     let dist = ((body_b.x - body_a.x).powi(2) + (body_b.y - body_a.y).powi(2)).sqrt();
+    let (stiffness, damping) = match kind {
+        JointKind::Spring => (100.0, 2.0),
+        JointKind::Weld => (1.0, 0.2),
+        JointKind::Motor => (1.0, 0.0),
+        _ => (1.0, 0.0),
+    };
     let mut joint = Joint {
         kind,
         a,
         b,
         rest: dist,
-        stiffness: if kind == 1 { 100.0 } else { 1.0 },
-        damping: if kind == 1 { 2.0 } else { 0.0 },
+        stiffness,
+        damping,
+        rest_angle: body_b.angle - body_a.angle,
         ..Joint::default()
     };
     if let Some(options) = options
@@ -5029,6 +5248,10 @@ fn parse_physics_joint(
         joint.local_a.y = field_number(table, "ay", 0.0)?;
         joint.local_b.x = field_number(table, "bx", 0.0)?;
         joint.local_b.y = field_number(table, "by", 0.0)?;
+        let angle = field_number(table, "angle", physics::rad_to_deg(joint.rest_angle))?;
+        joint.rest_angle = physics::deg_to_rad(angle);
+        joint.motor_speed = physics::deg_to_rad(field_number(table, "speed", 0.0)?);
+        joint.max_torque = field_number(table, "torque", 0.0)?;
     }
     if !joint.rest.is_finite()
         || joint.rest < 0.0
@@ -5036,16 +5259,110 @@ fn parse_physics_joint(
         || joint.stiffness < 0.0
         || !joint.damping.is_finite()
         || joint.damping < 0.0
+        || !joint.rest_angle.is_finite()
+        || !joint.motor_speed.is_finite()
+        || !joint.max_torque.is_finite()
+        || joint.max_torque < 0.0
     {
         return runtime("draw.physicsjoint: invalid joint parameters");
     }
-    if kind != 1 && joint.stiffness > 1.0 {
+    if !matches!(kind, JointKind::Spring | JointKind::Motor) && joint.stiffness > 1.0 {
         return runtime("draw.physicsjoint: stiffness must be 0..1");
     }
-    if kind == 1 && joint.stiffness > 10_000.0 {
+    if kind == JointKind::Spring && joint.stiffness > 10_000.0 {
         return runtime("draw.physicsjoint: stiffness is too large");
     }
+    if joint.max_torque > 1e9 {
+        return runtime("draw.physicsjoint: torque is too large");
+    }
     Ok(joint)
+}
+
+fn parse_physics_field(value: Value) -> mlua::Result<Field> {
+    let table = value
+        .as_table()
+        .ok_or_else(|| Error::RuntimeError("draw.physics.field: expected a table".into()))?;
+    let kind_value: Value = table.get("kind")?;
+    let kind_name = kind_value
+        .as_string()
+        .and_then(|name| name.to_str().ok())
+        .map(|name| name.to_string())
+        .unwrap_or_else(|| "magnet".to_string())
+        .to_ascii_lowercase();
+    let kind = match kind_name.as_str() {
+        "magnet" => FieldKind::Magnet,
+        "vortex" => FieldKind::Vortex,
+        "wind" => FieldKind::Wind,
+        "drag" => FieldKind::Drag,
+        "buoyancy" => FieldKind::Buoyancy,
+        _ => return runtime("draw.physics.field: unknown field kind"),
+    };
+    let shape_value: Value = table.get("shape")?;
+    let shape_name = shape_value
+        .as_string()
+        .and_then(|name| name.to_str().ok())
+        .map(|name| name.to_string())
+        .unwrap_or_else(|| "circle".to_string())
+        .to_ascii_lowercase();
+    let mut field = Field {
+        kind,
+        x: field_number(table, "x", 0.0)?,
+        y: field_number(table, "y", 0.0)?,
+        angle: physics::deg_to_rad(field_number(table, "angle", 0.0)?),
+        strength: field_number(table, "strength", 0.0)?,
+        max_force: field_number(table, "maxForce", field_number(table, "maxforce", 0.0)?)?,
+        direction: physics::deg_to_rad(field_number(table, "direction", 0.0)?),
+        category: field_u32(table, "category", u32::MAX)?,
+        mask: field_u32(table, "mask", u32::MAX)?,
+        enabled: field_bool(table, "enabled", true)?,
+        ..Field::default()
+    };
+    match shape_name.as_str() {
+        "circle" => {
+            field.shape = ShapeKind::Circle;
+            field.radius = field_number(table, "radius", field_number(table, "r", -1.0)?)?;
+            if !field.radius.is_finite() || field.radius <= 0.0 {
+                return runtime("draw.physics.field: radius must be positive");
+            }
+        }
+        "box" | "rect" | "rectangle" => {
+            field.shape = ShapeKind::Box;
+            let width = field_number(table, "width", field_number(table, "w", -1.0)?)?;
+            let height = field_number(table, "height", field_number(table, "h", -1.0)?)?;
+            if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                return runtime("draw.physics.field: box size must be positive");
+            }
+            field.half_w = width * 0.5;
+            field.half_h = height * 0.5;
+        }
+        _ => return runtime("draw.physics.field: shape must be circle or box"),
+    }
+    let falloff_value: Value = table.get("falloff")?;
+    let falloff_name = falloff_value
+        .as_string()
+        .and_then(|name| name.to_str().ok())
+        .map(|name| name.to_string())
+        .unwrap_or_else(|| "linear".to_string())
+        .to_ascii_lowercase();
+    field.falloff = match falloff_name.as_str() {
+        "constant" => Falloff::Constant,
+        "linear" => Falloff::Linear,
+        "inverse" => Falloff::Inverse,
+        _ => return runtime("draw.physics.field: falloff must be constant, linear, or inverse"),
+    };
+    if !field.x.is_finite()
+        || !field.y.is_finite()
+        || !field.angle.is_finite()
+        || !field.strength.is_finite()
+        || field.strength.abs() > 1e12
+        || !field.direction.is_finite()
+        || !field.max_force.is_finite()
+        || field.max_force < 0.0
+        || field.max_force > 1e12
+    {
+        return runtime("draw.physics.field: invalid field parameters");
+    }
+    Ok(field)
 }
 
 fn parse_u32_value(value: &Value, label: &str) -> mlua::Result<u32> {
@@ -7219,6 +7536,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                         return runtime("physicsworld: gravity must be within +/-1e6");
                     }
                     draw.physics.gravity = Vec2::new(x, y);
+                    draw.physics.wake_all();
                 }
                 Ok((draw.physics.gravity.x, draw.physics.gravity.y))
             })?,
@@ -10063,6 +10381,252 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 })?,
             )?;
         }
+        {
+            let base = state.clone();
+            let state = base.clone();
+            physics.set(
+                "field",
+                lua.create_function(move |lua, spec: Value| {
+                    let field = parse_physics_field(spec)?;
+                    let id =
+                        state.borrow_mut().physics.add_field(field).ok_or_else(|| {
+                            Error::RuntimeError("physics field limit reached".into())
+                        })?;
+                    field_userdata(lua, &state, id)
+                })?,
+            )?;
+            let state = base.clone();
+            physics.set(
+                "fieldRemove",
+                lua.create_function(move |_, value: Value| {
+                    let id = field_id(value)?;
+                    Ok(state.borrow_mut().physics.remove_field(id))
+                })?,
+            )?;
+            let state = base.clone();
+            physics.set(
+                "fieldCount",
+                lua.create_function(move |_, ()| Ok(state.borrow().physics.field_count() as i64))?,
+            )?;
+            let state = base.clone();
+            physics.set(
+                "fieldClear",
+                lua.create_function(move |_, ()| {
+                    state.borrow_mut().physics.clear_fields();
+                    Ok(true)
+                })?,
+            )?;
+        }
+        {
+            let base = state.clone();
+            let state = base.clone();
+            physics.set(
+                "applyTorque",
+                lua.create_function(move |_, (body, torque): (Value, f64)| {
+                    let id = body_id(body)?;
+                    let mut draw = state.borrow_mut();
+                    let body = draw.physics.body_mut(id).ok_or_else(|| {
+                        Error::RuntimeError(format!(
+                            "physics.applyTorque: body {} is not defined",
+                            id
+                        ))
+                    })?;
+                    body.torque += finite_number(torque, "torque must be finite")?;
+                    physics::wake_body(body);
+                    Ok(true)
+                })?,
+            )?;
+            let state = base.clone();
+            physics.set(
+                "applyForceAt",
+                lua.create_function(
+                    move |_, (body, fx, fy, px, py): (Value, f64, f64, f64, f64)| {
+                        let id = body_id(body)?;
+                        let mut draw = state.borrow_mut();
+                        let body = draw.physics.body_mut(id).ok_or_else(|| {
+                            Error::RuntimeError(format!(
+                                "physics.applyForceAt: body {} is not defined",
+                                id
+                            ))
+                        })?;
+                        let fx = finite_number(fx, "fx must be finite")?;
+                        let fy = finite_number(fy, "fy must be finite")?;
+                        let px = finite_number(px, "px must be finite")?;
+                        let py = finite_number(py, "py must be finite")?;
+                        body.fx += fx;
+                        body.fy += fy;
+                        body.torque += (px - body.x) * fy - (py - body.y) * fx;
+                        physics::wake_body(body);
+                        Ok(true)
+                    },
+                )?,
+            )?;
+            let state = base.clone();
+            physics.set(
+                "applyImpulseAt",
+                lua.create_function(
+                    move |_, (body, ix, iy, px, py): (Value, f64, f64, f64, f64)| {
+                        let id = body_id(body)?;
+                        let mut draw = state.borrow_mut();
+                        let body = draw.physics.body_mut(id).ok_or_else(|| {
+                            Error::RuntimeError(format!(
+                                "physics.applyImpulseAt: body {} is not defined",
+                                id
+                            ))
+                        })?;
+                        let ix = finite_number(ix, "ix must be finite")?;
+                        let iy = finite_number(iy, "iy must be finite")?;
+                        let px = finite_number(px, "px must be finite")?;
+                        let py = finite_number(py, "py must be finite")?;
+                        body.vx += ix * body.inv_mass;
+                        body.vy += iy * body.inv_mass;
+                        body.omega += ((px - body.x) * iy - (py - body.y) * ix) * body.inv_inertia;
+                        physics::wake_body(body);
+                        Ok(true)
+                    },
+                )?,
+            )?;
+            let state = base.clone();
+            physics.set(
+                "gravityScale",
+                lua.create_function(move |_, (body, scale): (Value, Option<f64>)| {
+                    let id = body_id(body)?;
+                    let mut draw = state.borrow_mut();
+                    let body = draw.physics.body_mut(id).ok_or_else(|| {
+                        Error::RuntimeError(format!(
+                            "physics.gravityScale: body {} is not defined",
+                            id
+                        ))
+                    })?;
+                    if let Some(scale) = scale {
+                        let scale = finite_number(scale, "gravity scale must be finite")?;
+                        if scale.abs() > 1000.0 {
+                            return runtime("gravity scale must be within -1000..1000");
+                        }
+                        body.gravity_scale = scale;
+                        physics::wake_body(body);
+                    }
+                    Ok(body.gravity_scale)
+                })?,
+            )?;
+            let state = base.clone();
+            physics.set(
+                "wake",
+                lua.create_function(move |_, body: Value| {
+                    let id = body_id(body)?;
+                    state.borrow_mut().physics.wake(id);
+                    Ok(true)
+                })?,
+            )?;
+            let state = base.clone();
+            physics.set(
+                "sleeping",
+                lua.create_function(move |_, enabled: Option<bool>| {
+                    let mut draw = state.borrow_mut();
+                    if let Some(enabled) = enabled {
+                        draw.physics.sleep_enabled = enabled;
+                        if !enabled {
+                            draw.physics.wake_all();
+                        }
+                    }
+                    Ok(draw.physics.sleep_enabled)
+                })?,
+            )?;
+        }
+        {
+            let base = state.clone();
+            let state = base.clone();
+            physics.set(
+                "queryCircle",
+                lua.create_function(
+                    move |lua,
+                          (x, y, radius, category, mask): (
+                        f64,
+                        f64,
+                        f64,
+                        Option<Value>,
+                        Option<Value>,
+                    )| {
+                        let category = match category {
+                            Some(value) if !matches!(value, Value::Nil) => {
+                                parse_u32_value(&value, "physics.queryCircle: category")?
+                            }
+                            _ => u32::MAX,
+                        };
+                        let mask = match mask {
+                            Some(value) if !matches!(value, Value::Nil) => {
+                                parse_u32_value(&value, "physics.queryCircle: mask")?
+                            }
+                            _ => u32::MAX,
+                        };
+                        let ids = state.borrow().physics.query_circle(
+                            Vec2::new(x, y),
+                            radius,
+                            category,
+                            mask,
+                        );
+                        let result = lua.create_table()?;
+                        for id in ids {
+                            result.raw_push(body_userdata(lua, &state, id)?)?;
+                        }
+                        Ok(result)
+                    },
+                )?,
+            )?;
+            let state = base.clone();
+            physics.set(
+                "queryBox",
+                lua.create_function(
+                    move |lua,
+                          (x, y, width, height, angle, category, mask): (
+                        f64,
+                        f64,
+                        f64,
+                        f64,
+                        Option<Value>,
+                        Option<Value>,
+                        Option<Value>,
+                    )| {
+                        let angle = match angle {
+                            Some(value) if !matches!(value, Value::Nil) => {
+                                let angle = number_f64(&value).ok_or_else(|| {
+                                    Error::RuntimeError(
+                                        "physics.queryBox: angle must be a number".into(),
+                                    )
+                                })?;
+                                finite_number(angle, "physics.queryBox: angle must be finite")?
+                            }
+                            _ => 0.0,
+                        };
+                        let category = match category {
+                            Some(value) if !matches!(value, Value::Nil) => {
+                                parse_u32_value(&value, "physics.queryBox: category")?
+                            }
+                            _ => u32::MAX,
+                        };
+                        let mask = match mask {
+                            Some(value) if !matches!(value, Value::Nil) => {
+                                parse_u32_value(&value, "physics.queryBox: mask")?
+                            }
+                            _ => u32::MAX,
+                        };
+                        let ids = state.borrow().physics.query_box(
+                            Vec2::new(x, y),
+                            width,
+                            height,
+                            physics::deg_to_rad(angle),
+                            category,
+                            mask,
+                        );
+                        let result = lua.create_table()?;
+                        for id in ids {
+                            result.raw_push(body_userdata(lua, &state, id)?)?;
+                        }
+                        Ok(result)
+                    },
+                )?,
+            )?;
+        }
         if let Ok(function) = table.get::<Function>("physicsjoint") {
             physics.set(
                 "joint",
@@ -10587,6 +11151,95 @@ mod tests {
     }
 
     #[test]
+    fn shadran_control_flow_compiles_to_glsl() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.shader.new("flow", {
+                uniforms = { cutoff = 0.5 },
+                frag = function(s, u)
+                    local color = s.var(s.vec4(0, 0, 0, 1))
+                    local i = s.var(0)
+                    s.if_(s.lt(s.uv.x, u.cutoff), function()
+                        color:set(s.vec4(1, 0, 0, 1))
+                    end, s.elif(s.lt(s.uv.y, 0.5), function()
+                        color:set(s.vec4(0, 1, 0, 1))
+                    end, s.else_(function()
+                        color:set(s.vec4(0, 0, 1, 1))
+                    end)))
+                    s.for_(0, 3, function(n)
+                        color:set(s.vec4(color.r + n * 0.1, color.g, color.b, color.a))
+                    end)
+                    s.while_(s.lt(i, 2), function()
+                        i:set(i + 1)
+                    end)
+                    return color
+                end
+            })
+            local src = draw.shader.source("flow")
+            assert(src:find("if (", 1, true), "missing if")
+            assert(src:find("} else {", 1, true), "missing else")
+            assert(src:find("for (float v2 = 0.0; v2 < 3.0; v2 += 1.0)", 1, true), "missing for")
+            assert(src:find("while (", 1, true), "missing while")
+            assert(src:find("v1 < 2.0", 1, true), "missing while condition")
+            assert(src:find("v0 = t", 1, true), "missing v0 assign")
+            assert(src:find("v1 = t", 1, true), "missing v1 assign")
+            draw.shader.new("reserved", {
+                frag = function(s)
+                    local value = s.var(0)
+                    s["while"](s.lt(value, 2), function()
+                        value:set(value + 1)
+                    end)
+                    s["if"](s.gt(value, 1), function()
+                        value:set(3)
+                    end, s["elif"](s.eq(value, 1), function()
+                        value:set(2)
+                    end, s["else"](function()
+                        value:set(0)
+                    end)))
+                    s["for"](0, 2, 0.5, function(n)
+                        value:set(value + n)
+                    end)
+                    return s.vec4(value, value, value, 1)
+                end
+            })
+            local reserved = draw.shader.source("reserved")
+            assert(reserved:find("while (", 1, true), "missing reserved while")
+            assert(reserved:find("for (float", 1, true), "missing reserved for")
+            assert(reserved:find("+= 0.5)", 1, true), "missing for step")
+            assert(not pcall(function()
+                draw.shader.new("bad_step", {
+                    frag = function(s)
+                        s.for_(0, 1, 0, function() end)
+                        return s.vec4(0, 0, 0, 1)
+                    end
+                })
+            end), "bad_step should fail")
+            assert(not pcall(function()
+                draw.shader.new("bad_flow", {
+                    frag = function(s)
+                        s.if_(1, function() end)
+                        return s.vec4(0, 0, 0, 1)
+                    end
+                })
+            end), "bad_flow should fail")
+            assert(not pcall(function()
+                draw.shader.new("bad_set", {
+                    frag = function(s)
+                        local value = s.var(1)
+                        value:set(s.vec2(0))
+                        return s.vec4(0, 0, 0, 1)
+                    end
+                })
+            end), "bad_set should fail")
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
     fn note_frequency_parses_music_notation() {
         assert!((note_frequency("A4").unwrap() - 440.0).abs() < 0.001);
         assert!((note_frequency("C4").unwrap() - 261.63).abs() < 0.01);
@@ -10732,6 +11385,186 @@ mod tests {
     }
 
     #[test]
+    fn physics_fields_forces_joints_queries_and_sleeping() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.physics.clear()
+            draw.physics.world(0, 0)
+
+            local body = draw.physics.body({ circle = { radius = 5 }, x = 0, y = 0 })
+            local field = draw.physics.field({
+                kind = "magnet", x = 100, y = 0, radius = 200,
+                strength = 100, falloff = "constant"
+            })
+            assert(type(field) == "userdata")
+            assert(tostring(field) == "Field(1)")
+            assert(field:id() == 1)
+            assert(field:alive())
+            assert(draw.physics.fieldCount() == 1)
+            local fx, fy = field:position()
+            assert(fx == 100 and fy == 0)
+            draw.physics.step(1 / 60)
+            local x, y = body:position()
+            assert(x > 0.1 and math.abs(y) < 0.01)
+
+            body:setPosition(0, 0)
+            body:setVelocity(0, 0)
+            assert(field:strength(-100) == -100)
+            draw.physics.step(1 / 60)
+            x, y = body:position()
+            assert(x < -0.1)
+
+            body:setPosition(0, 0)
+            body:setVelocity(0, 0)
+            assert(field:enabled(false) == false)
+            draw.physics.step(1 / 60)
+            x, y = body:position()
+            assert(math.abs(x) < 1e-9 and math.abs(y) < 1e-9)
+            assert(field:enabled(true))
+            assert(draw.physics.fieldRemove(field))
+            assert(not field:alive())
+            assert(draw.physics.fieldCount() == 0)
+
+            local wind = draw.physics.field({
+                kind = "wind", x = 0, y = 0, radius = 50, strength = 10, direction = 0
+            })
+            body:setPosition(0, 0)
+            body:setVelocity(0, 0)
+            draw.physics.step(1 / 60)
+            x, y = body:position()
+            assert(x > 0.01)
+            assert(wind:remove())
+
+            local box_wind = draw.physics.field({
+                kind = "wind", shape = "box", x = 0, y = 0, width = 100, height = 20,
+                strength = 10, direction = 90
+            })
+            body:setPosition(0, 0)
+            body:setVelocity(0, 0)
+            draw.physics.step(1 / 60)
+            x, y = body:position()
+            assert(y > 0.01)
+            assert(box_wind:remove())
+
+            local vortex = draw.physics.field({
+                kind = "vortex", x = 0, y = 0, radius = 50, strength = 10
+            })
+            body:setPosition(10, 0)
+            body:setVelocity(0, 0)
+            draw.physics.step(1 / 60)
+            x, y = body:position()
+            assert(y > 0.01)
+            assert(vortex:remove())
+
+            local drag = draw.physics.field({
+                kind = "drag", x = 0, y = 0, radius = 50, strength = 1
+            })
+            body:setPosition(0, 0)
+            body:setVelocity(10, 0)
+            draw.physics.step(1 / 60)
+            local vx, vy = body:velocity()
+            assert(vx < 10)
+            assert(drag:remove())
+
+            draw.physics.world(0, 600)
+            local buoyancy = draw.physics.field({
+                kind = "buoyancy", x = 0, y = 0, radius = 50, strength = 1
+            })
+            body:setPosition(0, 0)
+            body:setVelocity(0, 0)
+            draw.physics.step(1 / 60)
+            vx, vy = body:velocity()
+            assert(vy < 0)
+            assert(buoyancy:remove())
+            draw.physics.world(0, 0)
+
+            local force_body = draw.physics.body({ circle = { radius = 5 }, x = 0, y = 0 })
+            assert(force_body:gravityScale() == 1)
+            assert(force_body:gravityScale(0) == 0)
+            assert(draw.physics.gravityScale(force_body, 1) == 1)
+            assert(draw.physics.applyTorque(force_body, 100))
+            assert(draw.physics.applyForceAt(force_body, 0, 10, 10, 0))
+            assert(draw.physics.applyImpulseAt(force_body, 0, 10, 10, 0))
+            assert(force_body:applyTorque(10))
+            assert(force_body:applyForceAt(0, 10, 10, 0))
+            assert(force_body:applyImpulseAt(0, 10, 10, 0))
+            draw.physics.step(1 / 60)
+            vx, vy, omega = force_body:velocity()
+            assert(vy > 0 and omega > 0)
+
+            draw.physics.clear()
+            draw.physics.world(0, 0)
+            local sleeper = draw.physics.body({ circle = { radius = 5 }, x = 0, y = 0 })
+            for _ = 1, 40 do draw.physics.step(1 / 60) end
+            assert(not sleeper:sleeping())
+            assert(draw.physics.sleeping(true))
+            for _ = 1, 40 do draw.physics.step(1 / 60) end
+            assert(sleeper:sleeping())
+            assert(draw.physics.wake(sleeper))
+            assert(not sleeper:sleeping())
+            local insomniac = draw.physics.body({
+                circle = { radius = 5 }, x = 200, y = 0, sleep = false
+            })
+            assert(draw.physics.sleeping(true))
+            for _ = 1, 40 do draw.physics.step(1 / 60) end
+            assert(not insomniac:sleeping())
+            assert(not draw.physics.sleeping(false))
+
+            local anchor = draw.physics.body({
+                circle = { radius = 1 }, x = 0, y = 0, type = "static"
+            })
+            local rope_body = draw.physics.body({ circle = { radius = 1 }, x = 10, y = 0 })
+            draw.physics.joint("rope", anchor, rope_body, { length = 5 })
+            for _ = 1, 10 do draw.physics.step(1 / 60) end
+            x, y = rope_body:position()
+            assert(math.sqrt(x * x + y * y) <= 6)
+
+            local weld_anchor = draw.physics.body({
+                circle = { radius = 1 }, x = 20, y = 0,
+                type = "static", sensor = true
+            })
+            local weld_body = draw.physics.body({ circle = { radius = 1 }, x = 23, y = 0 })
+            draw.physics.joint("weld", weld_anchor, weld_body, { angle = 45 })
+            for _ = 1, 10 do draw.physics.step(1 / 60) end
+            x, y, weld_angle = weld_body:position()
+            assert(math.abs(x - 20) < 0.5 and math.abs(y) < 0.5)
+            assert(weld_angle > 10)
+
+            local motor_anchor = draw.physics.body({
+                circle = { radius = 1 }, x = 40, y = 0,
+                type = "static", sensor = true
+            })
+            local motor_body = draw.physics.body({ circle = { radius = 1 }, x = 50, y = 0 })
+            draw.physics.joint("motor", motor_anchor, motor_body, { speed = 90, torque = 100 })
+            draw.physics.step(1 / 60)
+            vx, vy, omega = motor_body:velocity()
+            assert(omega > 80 and omega < 100)
+
+            draw.physics.clear()
+            local left = draw.physics.body({
+                circle = { radius = 5 }, x = -20, y = 0, category = 2
+            })
+            local right = draw.physics.body({
+                circle = { radius = 5 }, x = 20, y = 0, category = 4
+            })
+            local hits = draw.physics.queryCircle(0, 0, 30)
+            assert(#hits == 2)
+            hits = draw.physics.queryCircle(0, 0, 30, 0xffffffff, 4)
+            assert(#hits == 1 and tostring(hits[1]) == "Body(2)")
+            hits = draw.physics.queryBox(0, 0, 100, 20, 0)
+            assert(#hits == 2)
+            hits = draw.physics.queryBox(0, 0, 10, 10, 0)
+            assert(#hits == 0)
+            assert(left:remove() and right:remove())
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
     fn solid_tilemaps_and_contactangle_match_legacy_semantics() -> mlua::Result<()> {
         let lua = Lua::new();
         lua.globals().set("draw", create_module(&lua)?)?;
@@ -10815,6 +11648,13 @@ mod tests {
             assert(overview:find("draw.physics.*", 1, true))
             assert(draw.help("pixel") == "draw.pixel(x, y, color)")
             assert(draw.help("physics"):find("draw.physics.body", 1, true))
+            assert(draw.help("physics"):find("draw.physics.field", 1, true))
+            assert(draw.help("physics"):find("draw.physics.queryCircle", 1, true))
+            assert(draw.help("physics"):find("draw.physics.sleeping", 1, true))
+            assert(draw.help("shader"):find("Shadran", 1, true))
+            assert(draw.help("shader"):find("s.if_", 1, true))
+            assert(draw.help("shader"):find("s.while_", 1, true))
+            assert(draw.help("shader"):find("s.for_", 1, true))
             assert(draw.help("shader"):find("shader:setParam", 1, true))
             assert(draw.help("audio"):find("draw.audio.playSample", 1, true))
             assert(draw.help("canvas"):find("draw.canvas.create", 1, true))

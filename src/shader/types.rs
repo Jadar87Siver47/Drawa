@@ -66,6 +66,36 @@ pub fn common_ty(a: Ty, b: Ty) -> Option<Ty> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Expr(pub usize);
 
+#[derive(Clone, Debug)]
+pub struct VarInfo {
+    pub ty: Ty,
+    pub loop_var: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Assign {
+        var: usize,
+        expr: Expr,
+    },
+    If {
+        cond: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+    },
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+    },
+    For {
+        var: usize,
+        start: Expr,
+        stop: Expr,
+        step: Expr,
+        body: Vec<Stmt>,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,
@@ -209,11 +239,14 @@ pub enum Node {
     Call(Func, Vec<Expr>),
     Swizzle(Expr, Vec<u8>),
     Texture(Expr, Option<usize>, bool),
+    Var(usize),
 }
 
 #[derive(Default, Debug)]
 pub struct Arena {
     nodes: Vec<Node>,
+    vars: Vec<VarInfo>,
+    statements: Vec<Stmt>,
 }
 
 impl Arena {
@@ -225,6 +258,32 @@ impl Arena {
 
     pub fn get(&self, expr: Expr) -> &Node {
         &self.nodes[expr.0]
+    }
+
+    pub fn add_var(&mut self, ty: Ty, loop_var: bool) -> usize {
+        let slot = self.vars.len();
+        self.vars.push(VarInfo { ty, loop_var });
+        slot
+    }
+
+    pub fn vars(&self) -> &[VarInfo] {
+        &self.vars
+    }
+
+    pub fn push_stmt(&mut self, stmt: Stmt) {
+        self.statements.push(stmt);
+    }
+
+    pub fn statements(&self) -> &[Stmt] {
+        &self.statements
+    }
+
+    pub fn take_statements(&mut self) -> Vec<Stmt> {
+        std::mem::take(&mut self.statements)
+    }
+
+    pub fn restore_statements(&mut self, statements: Vec<Stmt>) {
+        self.statements = statements;
     }
 
     pub fn len(&self) -> usize {
@@ -317,6 +376,11 @@ impl Arena {
                     Err("texture coordinate must be vec2".into())
                 }
             }
+            Node::Var(slot) => self
+                .vars
+                .get(*slot)
+                .map(|var| var.ty)
+                .ok_or_else(|| format!("unknown shader variable {}", slot)),
         }
     }
 

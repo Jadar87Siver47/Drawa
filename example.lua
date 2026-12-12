@@ -17,6 +17,21 @@ local spring = d.palette("spring", 255, 90, 120)
 local text = d.palette("text", 220, 240, 255)
 local dim = d.palette("dim", 110, 140, 170)
 local accent = d.palette("accent", 255, 240, 120)
+local void = d.palette("void", 5, 2, 14)
+local void_ring = d.palette("voidring", 165, 92, 255)
+local light = d.palette("light", 255, 252, 225)
+local light_ring = d.palette("lightring", 255, 205, 80)
+
+local GROUP_PLAYER = 1
+local GROUP_OBJECT = 2
+local BLACK_HOLE = {
+    x = W - 188, y = 150, radius = 300,
+    strength = 700, max_force = 260,
+}
+local WHITE_HOLE = {
+    x = 188, y = 210, radius = 260,
+    strength = -600, max_force = 240,
+}
 
 local song_lead = {
     { "E5", 1 }, { "C5", 1 }, { "A4", 1 }, { "C5", 1 },
@@ -165,6 +180,7 @@ local function spawn_orb()
         restitution = 0.82,
         friction = 0.25,
         lineardamping = 0.15,
+        category = GROUP_OBJECT,
         color = color,
     })
     track(id)
@@ -184,10 +200,31 @@ local function spawn_crate()
         restitution = 0.35,
         friction = 0.7,
         lineardamping = 0.1,
+        category = GROUP_OBJECT,
         color = "crate",
     })
     track(id)
     d.play("sfx_spawn", 48, 9, "square")
+end
+
+local function spawn_orbiters(cx, cy, count, distance, speed, radial, radius, color, phase)
+    for i = 1, count do
+        local angle = phase + (i - 1) * math.pi * 2 / count
+        local orbit = distance + (i % 3) * 18
+        local id = d.physics.body({
+            x = cx + math.cos(angle) * orbit,
+            y = cy + math.sin(angle) * orbit,
+            vx = -math.sin(angle) * speed + math.cos(angle) * radial,
+            vy = math.cos(angle) * speed + math.sin(angle) * radial,
+            circle = { radius = radius },
+            restitution = 0.72,
+            friction = 0.2,
+            lineardamping = 0.02,
+            category = GROUP_OBJECT,
+            color = color,
+        })
+        track(id)
+    end
 end
 
 local function jump_and_pulse()
@@ -217,6 +254,19 @@ local function reset_scene()
     spawn_count = 0
     d.physics.world(0, 780)
 
+    d.physics.field({
+        kind = "magnet", x = BLACK_HOLE.x, y = BLACK_HOLE.y,
+        radius = BLACK_HOLE.radius, strength = BLACK_HOLE.strength,
+        falloff = "inverse", maxForce = BLACK_HOLE.max_force,
+        category = GROUP_OBJECT, mask = GROUP_OBJECT,
+    })
+    d.physics.field({
+        kind = "magnet", x = WHITE_HOLE.x, y = WHITE_HOLE.y,
+        radius = WHITE_HOLE.radius, strength = WHITE_HOLE.strength,
+        falloff = "inverse", maxForce = WHITE_HOLE.max_force,
+        category = GROUP_OBJECT, mask = GROUP_OBJECT,
+    })
+
     d.physics.body({
         x = W * 0.5, y = H - 24, type = "static",
         box = { width = W, height = 36 }, friction = 0.9, color = "floor",
@@ -245,7 +295,7 @@ local function reset_scene()
     pendulum_id = d.physics.body({
         x = 372, y = 190,
         circle = { radius = 17 }, restitution = 0.45, friction = 0.3,
-        lineardamping = 0.12, color = "spring",
+        lineardamping = 0.12, category = GROUP_OBJECT, color = "spring",
     })
     spring_id = d.physics.joint("spring", anchor_id, pendulum_id, {
         rest = 120, stiffness = 30, damping = 4,
@@ -255,7 +305,7 @@ local function reset_scene()
     hero_id = d.physics.body({
         x = 120, y = H - 130,
         circle = { radius = 16 }, restitution = 0.2, friction = 0.85,
-        lineardamping = 3.0, color = "hero",
+        lineardamping = 3.0, category = GROUP_PLAYER, color = "hero",
     })
 
     for i = 1, 7 do
@@ -264,7 +314,7 @@ local function reset_scene()
             vx = ((i % 3) - 1) * 35, vy = 0,
             circle = { radius = 8 + (i % 3) * 2 },
             restitution = 0.76, friction = 0.3, lineardamping = 0.15,
-            color = "ball",
+            category = GROUP_OBJECT, color = "ball",
         })
         track(id)
     end
@@ -274,10 +324,13 @@ local function reset_scene()
             x = 590 + i * 34, y = 105 + i * 22,
             angle = i * 13, box = { width = 28, height = 28 },
             restitution = 0.3, friction = 0.75, lineardamping = 0.1,
-            color = "crate",
+            category = GROUP_OBJECT, color = "crate",
         })
         track(id)
     end
+
+    spawn_orbiters(BLACK_HOLE.x, BLACK_HOLE.y, 10, 150, 175, -12, 5, "voidring", 0)
+    spawn_orbiters(WHITE_HOLE.x, WHITE_HOLE.y, 8, 105, 85, 130, 4, "lightring", math.pi)
 end
 
 d.physics.callback(function(_, _, _, _, nx, ny, sensor)
@@ -305,6 +358,19 @@ end
 
 local elapsed = 0
 local typed_text = ""
+
+local function draw_hole(hole, core, ring, phase, inward, time)
+    local pulse = 0.5 + 0.5 * math.sin(time * 2.2 + phase)
+    d.line.circle(hole.x, hole.y, 62 + pulse * 8, ring, 2)
+    d.line.circle(hole.x, hole.y, 86 - pulse * 5, ring, 1)
+    d.circle(hole.x, hole.y, inward and 27 or 21, core)
+    d.line.circle(hole.x, hole.y, inward and 31 or 25, ring, 2)
+    if inward then
+        d.circle(hole.x, hole.y, 13, bg)
+    else
+        d.circle(hole.x, hole.y, 9, ring)
+    end
+end
 
 while true do
     local dt = d.delta()
@@ -387,6 +453,11 @@ while true do
         d.line(0, y, W, y, grid)
     end
 
+    draw_hole(BLACK_HOLE, void, void_ring, 0, true, elapsed)
+    draw_hole(WHITE_HOLE, light, light_ring, math.pi, false, elapsed)
+    d.text(BLACK_HOLE.x - 38, BLACK_HOLE.y + 100, "BLACK HOLE", 1, void_ring)
+    d.text(WHITE_HOLE.x - 38, WHITE_HOLE.y + 98, "WHITE HOLE", 1, light_ring)
+
     local ax, ay = d.physics.position(anchor_id)
     local px, py = d.physics.position(pendulum_id)
     d.line(ax, ay, px, py, spring, 2)
@@ -405,15 +476,17 @@ while true do
     local state_name = slow and "SLOWMO" or "LIVE"
     local sound_name = muted and "MUTED" or "ON"
 
-    d.rect(16, 16, 610, 96, "bg")
-    d.text(26, 24, string.format("PHYSICS  bodies %d  contacts %d  ray %s",
-        d.physics.bodyCount(), contacts_total, aim_hit > 0 and ("hit #" .. aim_hit) or "clear"), 2, text)
+    d.rect(16, 16, 760, 96, "bg")
+    d.text(26, 24, string.format("PHYSICS  bodies %d  fields %d  contacts %d  ray %s",
+        d.physics.bodyCount(), d.physics.fieldCount(), contacts_total,
+        aim_hit > 0 and ("hit #" .. aim_hit) or "clear"), 2, text)
     d.text(26, 46, string.format("GAMEPAD  %s", pad_name), 1, dim)
     d.text(26, 60, string.format("left stick %.2f,%.2f   right stick %.2f,%.2f", lx, ly, rx, ry), 1, dim)
     d.text(26, 74, string.format("A orbit  B jump/pulse  X reset  Y %s  START sound %s", state_name, sound_name), 1, dim)
     d.text(26, 88, string.format("song %d bars  spring joint %d  contacts/frame %d",
         song_bars, spring_id, contacts), 1, dim)
 
+    d.text(26, H - 50, "black hole pulls  white hole pushes  orbiters feel the fields", 1, dim)
     d.text(26, H - 34, "keyboard: WASD move  SPACE orb  J jump/pulse  C crate  P postfx  R reset  F1 slow  M mute", 1, dim)
     d.text(26, H - 18, string.format("F11 fullscreen  buffer %dx%d  text: %s", d.width(), d.height(), typed_text), 1, dim)
 

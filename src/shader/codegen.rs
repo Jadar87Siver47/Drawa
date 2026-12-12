@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use crate::shader::types::{Arena, BinaryOp, Builtin, Expr, Func, Node, Ty, UnaryOp, Uniform};
+use crate::shader::types::{
+    Arena, BinaryOp, Builtin, Expr, Func, Node, Stmt, Ty, UnaryOp, Uniform,
+};
 
 pub const MAX_UNIFORMS: usize = 32;
 pub const MAX_TEXTURES: usize = 8;
@@ -169,11 +171,49 @@ pub fn generate(
     lines.push(SDF_HELPERS.to_string());
     lines.push("void main() {".to_string());
 
+    for (slot, var) in arena.vars().iter().enumerate() {
+        if var.loop_var {
+            continue;
+        }
+        lines.push(format!(
+            "    {} v{} = {};",
+            var.ty.glsl(),
+            slot,
+            initial_value(var.ty)
+        ));
+    }
+
+    let mut next_temp = 0usize;
+    emit_statements(
+        arena,
+        arena.statements(),
+        texture_count,
+        &mut next_temp,
+        &mut lines,
+        1,
+    )?;
     let mut cache = HashMap::new();
-    let result = emit(arena, root, texture_count, &mut cache, &mut lines)?;
+    let result = emit(
+        arena,
+        root,
+        texture_count,
+        &mut cache,
+        &mut next_temp,
+        &mut lines,
+    )?;
     lines.push(format!("    out_color = {};", result));
     lines.push("}".to_string());
     Ok(lines.join("\n"))
+}
+
+fn initial_value(ty: Ty) -> &'static str {
+    match ty {
+        Ty::Bool => "false",
+        Ty::Scalar => "0.0",
+        Ty::Vec2 => "vec2(0.0)",
+        Ty::Vec3 => "vec3(0.0)",
+        Ty::Vec4 => "vec4(0.0)",
+    }
 }
 
 fn emit(
@@ -181,6 +221,7 @@ fn emit(
     expr: Expr,
     texture_count: usize,
     cache: &mut HashMap<Expr, String>,
+    next_temp: &mut usize,
     lines: &mut Vec<String>,
 ) -> Result<String, String> {
     if let Some(name) = cache.get(&expr) {
@@ -188,7 +229,8 @@ fn emit(
     }
     let node = arena.get(expr).clone();
     let ty = arena.ty(expr)?;
-    let name = format!("t{}", cache.len());
+    let name = format!("t{}", *next_temp);
+    *next_temp += 1;
     cache.insert(expr, name.clone());
 
     let value = match node {
@@ -199,16 +241,17 @@ fn emit(
         Node::Builtin(Builtin::Resolution) => "globals.u_resolution.xy".to_string(),
         Node::Builtin(Builtin::Time) => "globals.u_time.x".to_string(),
         Node::Builtin(Builtin::Delta) => "globals.u_time.y".to_string(),
+        Node::Var(slot) => format!("v{}", slot),
         Node::Unary(op, inner) => {
-            let a = emit(arena, inner, texture_count, cache, lines)?;
+            let a = emit(arena, inner, texture_count, cache, next_temp, lines)?;
             match op {
                 UnaryOp::Neg => format!("(-{})", a),
                 UnaryOp::Not => format!("(!{})", a),
             }
         }
         Node::Binary(op, a, b) => {
-            let lhs = emit(arena, a, texture_count, cache, lines)?;
-            let rhs = emit(arena, b, texture_count, cache, lines)?;
+            let lhs = emit(arena, a, texture_count, cache, next_temp, lines)?;
+            let rhs = emit(arena, b, texture_count, cache, next_temp, lines)?;
             match op {
                 BinaryOp::Mod => format!("mod({}, {})", lhs, rhs),
                 _ => format!("({} {} {})", lhs, op.glsl(), rhs),
@@ -217,55 +260,225 @@ fn emit(
         Node::Construct(construct_ty, args) => {
             let mut values = Vec::new();
             for arg in args {
-                values.push(emit(arena, arg, texture_count, cache, lines)?);
+                values.push(emit(arena, arg, texture_count, cache, next_temp, lines)?);
             }
             format!("{}({})", construct_ty.glsl(), values.join(", "))
         }
         Node::Call(Func::Select, args) => {
-            let cond = emit(arena, args[0], texture_count, cache, lines)?;
-            let yes = emit(arena, args[1], texture_count, cache, lines)?;
-            let no = emit(arena, args[2], texture_count, cache, lines)?;
+            let cond = emit(arena, args[0], texture_count, cache, next_temp, lines)?;
+            let yes = emit(arena, args[1], texture_count, cache, next_temp, lines)?;
+            let no = emit(arena, args[2], texture_count, cache, next_temp, lines)?;
             format!("({} ? {} : {})", cond, yes, no)
         }
         Node::Call(func, args) => {
             let mut values = Vec::new();
             for arg in args {
-                values.push(emit(arena, arg, texture_count, cache, lines)?);
+                values.push(emit(arena, arg, texture_count, cache, next_temp, lines)?);
             }
             format!("{}({})", func.glsl(), values.join(", "))
         }
         Node::Swizzle(inner, indices) => {
-            let base = emit(arena, inner, texture_count, cache, lines)?;
-            let suffix: String = indices
-                .iter()
-                .map(|i| match i {
-                    0 => 'x',
-                    1 => 'y',
-                    2 => 'z',
-                    3 => 'w',
-                    _ => 'x',
-                })
-                .collect();
-            format!("{}.{}", base, suffix)
+            let base = emit(arena, inner, texture_count, cache, next_temp, lines)?;
+            format!("{}.{}", base, swizzle_suffix(&indices))
         }
         Node::Texture(coord, slot, linear) => {
-            let uv = emit(arena, coord, texture_count, cache, lines)?;
-            let sampler = if linear {
-                "u_sampler_linear"
-            } else {
-                "u_sampler_nearest"
-            };
-            let texture = match slot {
-                Some(slot) if slot < texture_count => format!("u_tex{}", slot),
-                Some(slot) => return Err(format!("texture slot {} is not declared", slot)),
-                None => "u_frame".to_string(),
-            };
-            format!("texture(sampler2D({}, {}), {})", texture, sampler, uv)
+            let uv = emit(arena, coord, texture_count, cache, next_temp, lines)?;
+            texture_expr(texture_count, slot, linear, &uv)?
         }
     };
 
     lines.push(format!("    {} {} = {};", ty.glsl(), name, value));
     Ok(name)
+}
+
+fn inline_expr(arena: &Arena, expr: Expr, texture_count: usize) -> Result<String, String> {
+    let node = arena.get(expr).clone();
+    Ok(match node {
+        Node::Const(node_ty, values) => format_const(node_ty, &values),
+        Node::Uniform(slot, _) => format!("p_{}", slot),
+        Node::Builtin(Builtin::Uv) => "in_uv".to_string(),
+        Node::Builtin(Builtin::Pixel) => "(in_uv * globals.u_resolution.xy)".to_string(),
+        Node::Builtin(Builtin::Resolution) => "globals.u_resolution.xy".to_string(),
+        Node::Builtin(Builtin::Time) => "globals.u_time.x".to_string(),
+        Node::Builtin(Builtin::Delta) => "globals.u_time.y".to_string(),
+        Node::Var(slot) => format!("v{}", slot),
+        Node::Unary(op, inner) => {
+            let a = inline_expr(arena, inner, texture_count)?;
+            match op {
+                UnaryOp::Neg => format!("(-{})", a),
+                UnaryOp::Not => format!("(!{})", a),
+            }
+        }
+        Node::Binary(op, a, b) => {
+            let lhs = inline_expr(arena, a, texture_count)?;
+            let rhs = inline_expr(arena, b, texture_count)?;
+            match op {
+                BinaryOp::Mod => format!("mod({}, {})", lhs, rhs),
+                _ => format!("({} {} {})", lhs, op.glsl(), rhs),
+            }
+        }
+        Node::Construct(construct_ty, args) => {
+            let mut values = Vec::new();
+            for arg in args {
+                values.push(inline_expr(arena, arg, texture_count)?);
+            }
+            format!("{}({})", construct_ty.glsl(), values.join(", "))
+        }
+        Node::Call(Func::Select, args) => {
+            let cond = inline_expr(arena, args[0], texture_count)?;
+            let yes = inline_expr(arena, args[1], texture_count)?;
+            let no = inline_expr(arena, args[2], texture_count)?;
+            format!("({} ? {} : {})", cond, yes, no)
+        }
+        Node::Call(func, args) => {
+            let mut values = Vec::new();
+            for arg in args {
+                values.push(inline_expr(arena, arg, texture_count)?);
+            }
+            format!("{}({})", func.glsl(), values.join(", "))
+        }
+        Node::Swizzle(inner, indices) => {
+            let base = inline_expr(arena, inner, texture_count)?;
+            format!("{}.{}", base, swizzle_suffix(&indices))
+        }
+        Node::Texture(coord, slot, linear) => {
+            let uv = inline_expr(arena, coord, texture_count)?;
+            texture_expr(texture_count, slot, linear, &uv)?
+        }
+    })
+}
+
+fn texture_expr(
+    texture_count: usize,
+    slot: Option<usize>,
+    linear: bool,
+    uv: &str,
+) -> Result<String, String> {
+    let sampler = if linear {
+        "u_sampler_linear"
+    } else {
+        "u_sampler_nearest"
+    };
+    let texture = match slot {
+        Some(slot) if slot < texture_count => format!("u_tex{}", slot),
+        Some(slot) => return Err(format!("texture slot {} is not declared", slot)),
+        None => "u_frame".to_string(),
+    };
+    Ok(format!(
+        "texture(sampler2D({}, {}), {})",
+        texture, sampler, uv
+    ))
+}
+
+fn swizzle_suffix(indices: &[u8]) -> String {
+    indices
+        .iter()
+        .map(|i| match i {
+            0 => 'x',
+            1 => 'y',
+            2 => 'z',
+            3 => 'w',
+            _ => 'x',
+        })
+        .collect()
+}
+
+fn emit_statements(
+    arena: &Arena,
+    statements: &[Stmt],
+    texture_count: usize,
+    next_temp: &mut usize,
+    lines: &mut Vec<String>,
+    indent: usize,
+) -> Result<(), String> {
+    for stmt in statements {
+        emit_stmt(arena, stmt, texture_count, next_temp, lines, indent)?;
+    }
+    Ok(())
+}
+
+fn emit_stmt(
+    arena: &Arena,
+    stmt: &Stmt,
+    texture_count: usize,
+    next_temp: &mut usize,
+    lines: &mut Vec<String>,
+    indent: usize,
+) -> Result<(), String> {
+    let pad = "    ".repeat(indent);
+    match stmt {
+        Stmt::Assign { var, expr } => {
+            let mut cache = HashMap::new();
+            let value = emit(arena, *expr, texture_count, &mut cache, next_temp, lines)?;
+            lines.push(format!("{}v{} = {};", pad, var, value));
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            let condition = inline_expr(arena, *cond, texture_count)?;
+            lines.push(format!("{}if ({}) {{", pad, condition));
+            emit_statements(
+                arena,
+                then_body,
+                texture_count,
+                next_temp,
+                lines,
+                indent + 1,
+            )?;
+            if else_body.is_empty() {
+                lines.push(format!("{}}}", pad));
+            } else {
+                lines.push(format!("{}}} else {{", pad));
+                emit_statements(
+                    arena,
+                    else_body,
+                    texture_count,
+                    next_temp,
+                    lines,
+                    indent + 1,
+                )?;
+                lines.push(format!("{}}}", pad));
+            }
+        }
+        Stmt::While { cond, body } => {
+            let condition = inline_expr(arena, *cond, texture_count)?;
+            lines.push(format!("{}while ({}) {{", pad, condition));
+            emit_statements(arena, body, texture_count, next_temp, lines, indent + 1)?;
+            lines.push(format!("{}}}", pad));
+        }
+        Stmt::For {
+            var,
+            start,
+            stop,
+            step,
+            body,
+        } => {
+            let var_ty = arena
+                .vars()
+                .get(*var)
+                .ok_or_else(|| format!("unknown loop variable {}", var))?
+                .ty;
+            let start = inline_expr(arena, *start, texture_count)?;
+            let stop = inline_expr(arena, *stop, texture_count)?;
+            let step = inline_expr(arena, *step, texture_count)?;
+            lines.push(format!(
+                "{}for ({} v{} = {}; v{} < {}; v{} += {}) {{",
+                pad,
+                var_ty.glsl(),
+                var,
+                start,
+                var,
+                stop,
+                var,
+                step
+            ));
+            emit_statements(arena, body, texture_count, next_temp, lines, indent + 1)?;
+            lines.push(format!("{}}}", pad));
+        }
+    }
+    Ok(())
 }
 
 fn format_const(ty: Ty, values: &[f32]) -> String {

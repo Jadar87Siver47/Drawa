@@ -3,13 +3,13 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use mlua::{
-    Error, FromLua, Function, IntoLua, Lua, MetaMethod, Table, UserData, UserDataMethods, Value,
-    Variadic,
+    Error, FromLua, Function, IntoLua, Lua, MetaMethod, MultiValue, Table, UserData,
+    UserDataMethods, Value, Variadic,
 };
 
 use crate::shader::codegen::{MAX_TEXTURES, MAX_UNIFORMS, generate};
 use crate::shader::types::{
-    Arena, BinaryOp, Builtin, Expr, Func, Node, Ty, UnaryOp, Uniform, swizzle_index,
+    Arena, BinaryOp, Builtin, Expr, Func, Node, Stmt, Ty, UnaryOp, Uniform, swizzle_index,
 };
 
 type SharedArena = Rc<RefCell<Arena>>;
@@ -79,6 +79,16 @@ struct ExprHandle {
     expr: Expr,
 }
 
+#[derive(Clone)]
+struct BranchHandle {
+    arena: SharedArena,
+    cond: Option<Expr>,
+    body: Vec<Stmt>,
+    next: Option<Box<BranchHandle>>,
+}
+
+impl UserData for BranchHandle {}
+
 struct ShaderEnv {
     arena: SharedArena,
     textures: Rc<HashMap<String, usize>>,
@@ -99,6 +109,17 @@ fn expr_value(lua: &Lua, arena: &SharedArena, expr: Expr) -> mlua::Result<Value>
         expr,
     }
     .into_lua(lua)
+}
+
+fn capture_block<T>(
+    arena: &SharedArena,
+    f: impl FnOnce() -> mlua::Result<T>,
+) -> mlua::Result<(T, Vec<Stmt>)> {
+    let saved = arena.borrow_mut().take_statements();
+    let result = f();
+    let body = arena.borrow_mut().take_statements();
+    arena.borrow_mut().restore_statements(saved);
+    Ok((result?, body))
 }
 
 fn number_value(value: &Value) -> Option<f32> {
@@ -138,6 +159,231 @@ fn to_expr(_lua: &Lua, value: Value, arena: &SharedArena) -> mlua::Result<Expr> 
     runtime("expected shader expression, number, or numeric table")
 }
 
+fn bool_expr(lua: &Lua, value: Value, arena: &SharedArena, context: &str) -> mlua::Result<Expr> {
+    let expr = to_expr(lua, value, arena)?;
+    let ty = arena.borrow().ty(expr).map_err(Error::RuntimeError)?;
+    if ty != Ty::Bool {
+        return runtime(format!(
+            "{} condition must be bool; use s.eq/s.lt/s.gt/...",
+            context
+        ));
+    }
+    Ok(expr)
+}
+
+fn scalar_expr(lua: &Lua, value: Value, arena: &SharedArena, context: &str) -> mlua::Result<Expr> {
+    let expr = to_expr(lua, value, arena)?;
+    let ty = arena.borrow().ty(expr).map_err(Error::RuntimeError)?;
+    if ty != Ty::Scalar {
+        return runtime(format!("{} expects a float", context));
+    }
+    Ok(expr)
+}
+
+fn body_function(value: &Value, context: &str) -> mlua::Result<Function> {
+    value
+        .as_function()
+        .cloned()
+        .ok_or_else(|| Error::RuntimeError(format!("{} body must be a function", context)))
+}
+
+fn run_body(arena: &SharedArena, body: &Function) -> mlua::Result<Vec<Stmt>> {
+    let (_, statements) = capture_block(arena, || {
+        let _ = body.call::<MultiValue>(())?;
+        Ok(())
+    })?;
+    Ok(statements)
+}
+
+fn branch_to_stmts(branch: BranchHandle) -> Vec<Stmt> {
+    match branch.cond {
+        None => branch.body,
+        Some(cond) => {
+            let else_body = branch
+                .next
+                .map(|next| branch_to_stmts(*next))
+                .unwrap_or_default();
+            vec![Stmt::If {
+                cond,
+                then_body: branch.body,
+                else_body,
+            }]
+        }
+    }
+}
+
+fn branch_from_value(arena: &SharedArena, value: Value) -> mlua::Result<Option<BranchHandle>> {
+    if value.is_nil() {
+        return Ok(None);
+    }
+    if let Some(function) = value.as_function() {
+        let body = run_body(arena, function)?;
+        return Ok(Some(BranchHandle {
+            arena: arena.clone(),
+            cond: None,
+            body,
+            next: None,
+        }));
+    }
+    if let Some(userdata) = value.as_userdata() {
+        let branch = userdata.borrow::<BranchHandle>()?.clone();
+        if !Rc::ptr_eq(&branch.arena, arena) {
+            return runtime("shader branch belongs to a different shader");
+        }
+        return Ok(Some(branch));
+    }
+    runtime("if else must be a function, s.elif/s.else, or nil")
+}
+
+fn var_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        if args.len() != 1 {
+            return runtime("var expects one initial value");
+        }
+        let init = to_expr(lua, args[0].clone(), &arena)?;
+        let ty = arena.borrow().ty(init).map_err(Error::RuntimeError)?;
+        let slot = arena.borrow_mut().add_var(ty, false);
+        let expr = arena.borrow_mut().add(Node::Var(slot));
+        arena.borrow_mut().push_stmt(Stmt::Assign {
+            var: slot,
+            expr: init,
+        });
+        expr_value(lua, &arena, expr)
+    })
+}
+
+fn if_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        if !(2..=3).contains(&args.len()) {
+            return runtime("if expects condition, body, [else]");
+        }
+        let cond = bool_expr(lua, args[0].clone(), &arena, "if")?;
+        let body = body_function(&args[1], "if")?;
+        let then_body = run_body(&arena, &body)?;
+        let else_body = match args.get(2) {
+            Some(value) => match branch_from_value(&arena, value.clone())? {
+                Some(branch) => branch_to_stmts(branch),
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        arena.borrow_mut().push_stmt(Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        });
+        Ok(Value::Nil)
+    })
+}
+
+fn elif_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        if !(2..=3).contains(&args.len()) {
+            return runtime("elif expects condition, body, [else]");
+        }
+        let cond = bool_expr(lua, args[0].clone(), &arena, "elif")?;
+        let body = body_function(&args[1], "elif")?;
+        let then_body = run_body(&arena, &body)?;
+        let next = match args.get(2) {
+            Some(value) => branch_from_value(&arena, value.clone())?.map(Box::new),
+            None => None,
+        };
+        let branch = BranchHandle {
+            arena: arena.clone(),
+            cond: Some(cond),
+            body: then_body,
+            next,
+        };
+        branch.into_lua(lua)
+    })
+}
+
+fn else_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        if args.len() != 1 {
+            return runtime("else expects one body function");
+        }
+        let body = body_function(&args[0], "else")?;
+        let statements = run_body(&arena, &body)?;
+        let branch = BranchHandle {
+            arena: arena.clone(),
+            cond: None,
+            body: statements,
+            next: None,
+        };
+        branch.into_lua(lua)
+    })
+}
+
+fn while_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        if args.len() != 2 {
+            return runtime("while expects condition and body");
+        }
+        let cond = bool_expr(lua, args[0].clone(), &arena, "while")?;
+        let body = body_function(&args[1], "while")?;
+        let body = run_body(&arena, &body)?;
+        arena.borrow_mut().push_stmt(Stmt::While { cond, body });
+        Ok(Value::Nil)
+    })
+}
+
+fn for_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        let (start_arg, stop_arg, step_arg, body_arg) = match args.as_slice() {
+            [start, stop, body] => (start.clone(), stop.clone(), None, body.clone()),
+            [start, stop, step, body] => (
+                start.clone(),
+                stop.clone(),
+                Some(step.clone()),
+                body.clone(),
+            ),
+            _ => return runtime("for expects start, stop, body or start, stop, step, body"),
+        };
+        let start = scalar_expr(lua, start_arg, &arena, "for start")?;
+        let stop = scalar_expr(lua, stop_arg, &arena, "for stop")?;
+        let step = match step_arg {
+            Some(value) => scalar_expr(lua, value, &arena, "for step")?,
+            None => arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![1.0])),
+        };
+        let invalid_step = match arena.borrow().get(step) {
+            Node::Const(Ty::Scalar, values) => values.first().copied().unwrap_or(0.0) <= 0.0,
+            _ => false,
+        };
+        if invalid_step {
+            return runtime("for step must be positive");
+        }
+        let body = body_function(&body_arg, "for")?;
+        let slot = arena.borrow_mut().add_var(Ty::Scalar, true);
+        let item = arena.borrow_mut().add(Node::Var(slot));
+        let item_value = expr_value(lua, &arena, item)?;
+        let (_, body) = capture_block(&arena, || {
+            let _ = body.call::<MultiValue>(item_value)?;
+            Ok(())
+        })?;
+        arena.borrow_mut().push_stmt(Stmt::For {
+            var: slot,
+            start,
+            stop,
+            step,
+            body,
+        });
+        Ok(Value::Nil)
+    })
+}
+
 fn binary_expr(
     lua: &Lua,
     args: (Value, Value),
@@ -152,6 +398,30 @@ fn binary_expr(
 
 impl UserData for ExprHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("set", |lua, this, value: Value| {
+            let ty = this
+                .arena
+                .borrow()
+                .ty(this.expr)
+                .map_err(Error::RuntimeError)?;
+            let slot = match this.arena.borrow().get(this.expr) {
+                Node::Var(slot) => *slot,
+                _ => return runtime("set expects a shader variable from s.var"),
+            };
+            let expr = to_expr(lua, value, &this.arena)?;
+            let value_ty = this.arena.borrow().ty(expr).map_err(Error::RuntimeError)?;
+            if value_ty != ty {
+                return runtime(format!(
+                    "shader variable expects {}, got {}",
+                    ty.glsl(),
+                    value_ty.glsl()
+                ));
+            }
+            this.arena
+                .borrow_mut()
+                .push_stmt(Stmt::Assign { var: slot, expr });
+            Ok(())
+        });
         methods.add_meta_function(MetaMethod::Add, |lua, args: (Value, Value)| {
             let arena = match args.0.as_userdata() {
                 Some(ud) => ud.borrow::<ExprHandle>()?.arena.clone(),
@@ -564,6 +834,12 @@ impl UserData for ShaderEnv {
                 "resolution" => builtin_value(lua, &this.arena, Builtin::Resolution),
                 "time" => builtin_value(lua, &this.arena, Builtin::Time),
                 "delta" => builtin_value(lua, &this.arena, Builtin::Delta),
+                "var" | "let" => var_value(lua, &this.arena),
+                "if" | "if_" => if_value(lua, &this.arena),
+                "elif" | "elseif" => elif_value(lua, &this.arena),
+                "else" | "else_" => else_value(lua, &this.arena),
+                "while" | "while_" => while_value(lua, &this.arena),
+                "for" | "for_" => for_value(lua, &this.arena),
                 "vec2" | "v2" => constructor_value(lua, &this.arena, Ty::Vec2),
                 "vec3" | "v3" => constructor_value(lua, &this.arena, Ty::Vec3),
                 "vec4" | "v4" => constructor_value(lua, &this.arena, Ty::Vec4),
@@ -676,6 +952,12 @@ fn resolve_shader_name(
         "resolution" => builtin_value(lua, arena, Builtin::Resolution)?,
         "time" => builtin_value(lua, arena, Builtin::Time)?,
         "delta" => builtin_value(lua, arena, Builtin::Delta)?,
+        "var" | "let" => var_value(lua, arena)?,
+        "if" | "if_" => if_value(lua, arena)?,
+        "elif" | "elseif" => elif_value(lua, arena)?,
+        "else" | "else_" => else_value(lua, arena)?,
+        "while" | "while_" => while_value(lua, arena)?,
+        "for" | "for_" => for_value(lua, arena)?,
         "vec2" | "v2" => constructor_value(lua, arena, Ty::Vec2)?,
         "vec3" | "v3" => constructor_value(lua, arena, Ty::Vec3)?,
         "vec4" | "v4" => constructor_value(lua, arena, Ty::Vec4)?,
