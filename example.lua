@@ -87,14 +87,14 @@ for _ = 1, 16 do
 end
 
 local song_bars = 16
-d.import("song_lead", { notes = song_lead })
-d.import("song_bass", { notes = song_bass })
-d.import("song_arp", { notes = song_arp })
-d.import("song_kick", { notes = song_kick })
-d.import("sfx_jump", { notes = { { "C5", 0.08 }, { "G5", 0.16 } } })
-d.import("sfx_hit", { notes = { { "C3", 0.06 }, { "rest", 0.03 }, { "G2", 0.14 } } })
-d.import("sfx_spawn", { notes = { { "A4", 0.06 }, { "C5", 0.06 }, { "E5", 0.14 } } })
-d.import("sfx_reset", { notes = { { "G3", 0.08 }, { "C4", 0.08 }, { "E4", 0.18 } } })
+d.import.melody("song_lead", { notes = song_lead })
+d.import.melody("song_bass", { notes = song_bass })
+d.import.melody("song_arp", { notes = song_arp })
+d.import.melody("song_kick", { notes = song_kick })
+d.import.melody("sfx_jump", { notes = { { "C5", 0.08 }, { "G5", 0.16 } } })
+d.import.melody("sfx_hit", { notes = { { "C3", 0.06 }, { "rest", 0.03 }, { "G2", 0.14 } } })
+d.import.melody("sfx_spawn", { notes = { { "A4", 0.06 }, { "C5", 0.06 }, { "E5", 0.14 } } })
+d.import.melody("sfx_reset", { notes = { { "G3", 0.08 }, { "C4", 0.08 }, { "E4", 0.18 } } })
 
 d.shader.new("crt", {
     uniforms = { amount = 1.0 },
@@ -299,8 +299,7 @@ local function reset_scene()
     })
     spring_id = d.physics.joint("spring", anchor_id, pendulum_id, {
         rest = 120, stiffness = 30, damping = 4,
-    })
-    track(pendulum_id)
+    }    )
 
     hero_id = d.physics.body({
         x = 120, y = H - 130,

@@ -5,6 +5,7 @@ mod font;
 mod image_gif;
 mod image_png;
 mod image_util;
+mod import;
 mod physics;
 mod runtime;
 #[cfg(feature = "framebuffer")]
@@ -156,7 +157,7 @@ const HELP: &[(&str, &str)] = &[
     ),
     (
         "import",
-        "draw.import(name_or_path, [opts]) -> index | id | sound",
+        "draw.import.* — загрузка изображений, спрайтов, шрифтов, звука, MIDI, мелодий, tilemap и GIF; подробнее draw.help(\"import\")",
     ),
     (
         "frames",
@@ -458,6 +459,28 @@ draw.new.line.*(...)   — как draw.line.*, но без немедленно�
 draw.new.segment(...)
 draw.new.text({ x=, y=, text=, [font] или [size]=, [color]= })
 draw.new.sprite({ sprite=, x=, y=, [scale]=, [angle]=, [flip]=, [tint]=, [pivot]= })"#,
+    ),
+    (
+        "import",
+        r#"draw.import.image(path, [opts])
+draw.import.image(name, path, [opts])
+draw.import.sprite(name, rows, [palette])
+draw.import.sprite(name, { rows=..., palette=... })
+draw.import.font(path, [opts])
+draw.import.font(name, path, [opts])
+draw.import.ttf(path, [opts])
+draw.import.ttf(name, path, [opts])
+draw.import.audio(path, [opts])       -- opts.mode: sound | sample | music
+draw.import.audio(name, path, [opts])
+draw.import.midi(path)
+draw.import.midi(name, path)
+draw.import.melody(name, notes)
+draw.import.melody(name, { notes=... })
+draw.import.tilemap(name, opts)
+draw.import.gif(path, [opts])
+draw.import.gif(name, path, [opts])
+
+draw.import — таблица; старый вызов draw.import(...) удалён."#,
     ),
     (
         "term",
@@ -3488,43 +3511,6 @@ fn save_image(path: &str, image: &LoadedImage) -> bool {
     std::fs::write(path, bytes).is_ok()
 }
 
-fn path_kind(path: &str) -> Option<&'static str> {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".png")
-        || lower.ends_with(".ppm")
-        || lower.ends_with(".pgm")
-        || lower.ends_with(".pbm")
-        || lower.ends_with(".bmp")
-        || lower.ends_with(".qoi")
-        || lower.ends_with(".tga")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-    {
-        Some("sprite")
-    } else if lower.ends_with(".gif") {
-        Some("frames")
-    } else if lower.ends_with(".ttf") || lower.ends_with(".otf") {
-        Some("ttf")
-    } else if lower.ends_with(".mid") || lower.ends_with(".midi") {
-        Some("midi")
-    } else if lower.ends_with(".wav")
-        || lower.ends_with(".ogg")
-        || lower.ends_with(".mp3")
-        || lower.ends_with(".flac")
-        || lower.ends_with(".m4a")
-        || lower.ends_with(".opus")
-        || lower.ends_with(".oga")
-    {
-        Some("audio")
-    } else {
-        None
-    }
-}
-
-fn looks_like_path(value: &str) -> bool {
-    value.contains('/') || value.contains('\\') || path_kind(value).is_some()
-}
-
 fn import_values(table: Option<&Table>) -> mlua::Result<Vec<Value>> {
     let Some(table) = table else {
         return Ok(Vec::new());
@@ -3571,28 +3557,6 @@ fn import_palette(draw: &Draw, value: Option<&Value>) -> mlua::Result<Vec<[f32; 
         colors.push(color_value(draw, entry?)?);
     }
     Ok(colors)
-}
-
-fn import_kind(values: &[Value], table: Option<&Table>) -> Option<String> {
-    if let Some(kind) = import_named(table, "kind").and_then(|value| {
-        value
-            .as_string()
-            .and_then(|text| text.to_str().ok().map(|text| text.to_string()))
-    }) {
-        return Some(kind.to_ascii_lowercase());
-    }
-    values.iter().find_map(|value| {
-        value
-            .as_string()
-            .and_then(|text| text.to_str().ok())
-            .map(|text| text.to_ascii_lowercase())
-            .filter(|text| {
-                matches!(
-                    text.as_str(),
-                    "sprite" | "font" | "ttf" | "audio" | "midi" | "melody" | "tilemap" | "frames"
-                )
-            })
-    })
 }
 
 fn draw_bitmap_text(
@@ -5977,323 +5941,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 };
                 draw.palette_slots[index] = color;
                 Ok(index)
-            })?,
-        )?;
-    }
-
-    {
-        let state = state.clone();
-        table.set(
-            "import",
-            lua.create_function(move |lua, args: Variadic<Value>| {
-                let args: Vec<Value> = args.into_iter().collect();
-                if args.is_empty() || args.len() > 3 {
-                    return runtime("draw.import expects name_or_path, [opts]");
-                }
-                let source = String::from_lua(args[0].clone(), lua)?;
-                if source.is_empty() {
-                    return runtime("draw.import name_or_path must not be empty");
-                }
-                let path = args
-                    .get(1)
-                    .and_then(|value| value.as_string())
-                    .and_then(|text| text.to_str().ok())
-                    .map(|text| text.to_string());
-                let opts_value = if path.is_some() {
-                    args.get(2).cloned()
-                } else {
-                    args.get(1).cloned()
-                };
-                let palette_value = if path.is_some() {
-                    None
-                } else {
-                    args.get(2).cloned()
-                };
-                let opts_table = opts_value.as_ref().and_then(Value::as_table);
-                let values = import_values(opts_table)?;
-                let named = |key: &str, index: usize| {
-                    import_named(opts_table, key).or_else(|| values.get(index).cloned())
-                };
-                let mut kind = import_kind(&values, opts_table)
-                    .or_else(|| path.as_deref().and_then(path_kind).map(str::to_string))
-                    .or_else(|| {
-                        path_kind(&source)
-                            .filter(|kind| *kind != "frames")
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| "sprite".to_string());
-                if kind == "sprite"
-                    && values.len() >= 4
-                    && values[..3].iter().all(|value| number_f64(value).is_some())
-                    && number_f64(&values[3]).is_some()
-                {
-                    kind = "font".to_string();
-                }
-                if kind == "sprite"
-                    && ((matches!(values.first(), Some(Value::Table(_)))
-                        && matches!(values.get(1), Some(Value::Table(_)))
-                        && values.get(2).and_then(|value| value.as_integer()).is_some())
-                        || (import_named(opts_table, "rows").is_some()
-                            && import_named(opts_table, "tiles").is_some()))
-                {
-                    kind = "tilemap".to_string();
-                }
-                if kind == "sprite" && import_named(opts_table, "notes").is_some() {
-                    kind = "melody".to_string();
-                }
-                if kind == "frames" {
-                    return runtime("draw.import: use draw.frames for GIF files");
-                }
-                let name = if path.is_some() {
-                    source.clone()
-                } else if looks_like_path(&source) {
-                    asset_name_from_path(&source).ok_or_else(|| {
-                        Error::RuntimeError("draw.import: invalid asset name from path".into())
-                    })?
-                } else {
-                    source.clone()
-                };
-                if name.is_empty() {
-                    return runtime("draw.import name must not be empty");
-                }
-                let file_path = path.as_deref().unwrap_or(&source);
-                match kind.as_str() {
-                    "sprite" if path.is_some() || path_kind(&source).is_some() => {
-                        let image = load_image(file_path).ok_or_else(|| {
-                            Error::RuntimeError(format!("draw.import: cannot load '{}'", file_path))
-                        })?;
-                        let max_colors = named("maxcolors", 0)
-                            .and_then(|value| number_f64(&value))
-                            .unwrap_or(256.0) as usize;
-                        let alpha = import_bool(named("alpha", 1).as_ref(), true);
-                        let palette_value = named("palette", 2).or(palette_value.clone());
-                        let palette_colors = {
-                            let draw = state.borrow();
-                            import_palette(&draw, palette_value.as_ref())?
-                        };
-                        let mut draw = state.borrow_mut();
-                        let Some((index, _, _)) = register_image_sprite_data(
-                            &mut draw,
-                            &name,
-                            &image,
-                            max_colors,
-                            alpha,
-                            Some(&palette_colors),
-                        ) else {
-                            return runtime("draw.import: too many sprites");
-                        };
-                        Ok(MultiValue::from_vec(vec![Value::Integer(index as i64)]))
-                    }
-                    "sprite" => {
-                        let rows_value = import_named(opts_table, "rows")
-                            .or_else(|| opts_value.clone())
-                            .unwrap_or(Value::Nil);
-                        let palette_value = import_named(opts_table, "palette").or(palette_value);
-                        let parsed = {
-                            let draw = state.borrow();
-                            parse_sprite(&draw, rows_value, palette_value)?
-                        };
-                        let mut draw = state.borrow_mut();
-                        let index = match draw.sprite_order.iter().position(|old| old == &name) {
-                            Some(index) => index,
-                            None => {
-                                draw.sprite_order.push(name.clone());
-                                draw.sprite_order.len() - 1
-                            }
-                        };
-                        draw.sprites.insert(name, parsed);
-                        Ok(MultiValue::from_vec(vec![Value::Integer(index as i64)]))
-                    }
-                    "font" => {
-                        let image = load_image(file_path).ok_or_else(|| {
-                            Error::RuntimeError(format!("draw.import: cannot load '{}'", file_path))
-                        })?;
-                        let palette_value = named("palette", 4);
-                        let palette_colors = {
-                            let draw = state.borrow();
-                            import_palette(&draw, palette_value.as_ref())?
-                        };
-                        let cell_width = import_int(named("cellw", 0).as_ref(), 8).max(1) as usize;
-                        let cell_height = import_int(named("cellh", 1).as_ref(), 8).max(1) as usize;
-                        let first = import_int(named("first", 2).as_ref(), 32).clamp(0, 255) as u8;
-                        let scale = import_int(named("scale", 3).as_ref(), 1).max(1) as usize;
-                        let mut draw = state.borrow_mut();
-                        let Some((index, _, _)) = register_image_sprite_data(
-                            &mut draw,
-                            &name,
-                            &image,
-                            256,
-                            true,
-                            Some(&palette_colors),
-                        ) else {
-                            return runtime("draw.import: too many sprites");
-                        };
-                        if !draw.bitmap_fonts.contains_key(&name) {
-                            draw.bitmap_order.push(name.clone());
-                        }
-                        draw.bitmap_fonts.insert(
-                            name.clone(),
-                            BitmapFont {
-                                sprite: name,
-                                cell_width,
-                                cell_height,
-                                first,
-                                scale,
-                            },
-                        );
-                        Ok(MultiValue::from_vec(vec![Value::Integer(index as i64)]))
-                    }
-                    "ttf" => {
-                        let size = named("ptsize", 0)
-                            .and_then(|value| number_f64(&value))
-                            .or_else(|| named("size", 0).and_then(|value| number_f64(&value)))
-                            .unwrap_or(24.0);
-                        if !size.is_finite() || size <= 0.0 {
-                            return runtime("draw.import: font size must be positive");
-                        }
-                        let bytes = std::fs::read(file_path).map_err(|_| {
-                            Error::RuntimeError(format!("draw.import: cannot open '{}'", file_path))
-                        })?;
-                        let font = FontVec::try_from_vec(bytes).map_err(|_| {
-                            Error::RuntimeError(format!(
-                                "draw.import: invalid font '{}'",
-                                file_path
-                            ))
-                        })?;
-                        let style = named("style", 1)
-                            .and_then(|value| {
-                                value.as_string().and_then(|text| {
-                                    text.to_str().ok().map(|text| text.to_string())
-                                })
-                            })
-                            .unwrap_or_else(|| "normal".to_string());
-                        let outline = named("outline", 2)
-                            .and_then(|value| number_f64(&value))
-                            .unwrap_or(0.0);
-                        let mut draw = state.borrow_mut();
-                        let index = draw.next_id;
-                        draw.next_id += 1;
-                        draw.ids.insert(index, name.clone());
-                        if !draw.ttf_fonts.contains_key(&name) {
-                            draw.ttf_order.push(name.clone());
-                        }
-                        draw.ttf_fonts.insert(
-                            name,
-                            TtfFont {
-                                font,
-                                size: size as f32,
-                                style,
-                                outline: outline as f32,
-                            },
-                        );
-                        Ok(MultiValue::from_vec(vec![Value::Integer(index as i64)]))
-                    }
-                    "audio" => {
-                        let mode = named("mode", 0)
-                            .and_then(|value| {
-                                value.as_string().and_then(|text| {
-                                    text.to_str().ok().map(|text| text.to_string())
-                                })
-                            })
-                            .map(|text| text.to_ascii_lowercase())
-                            .unwrap_or_else(|| "sound".to_string());
-                        let mut draw = state.borrow_mut();
-                        let loaded = match mode.as_str() {
-                            "sample" => draw.audio_extra.sample(&name, file_path),
-                            "music" => draw.audio_extra.music(&name, file_path),
-                            _ => draw.audio_extra.sound(&name, file_path),
-                        };
-                        if !loaded {
-                            return runtime(format!("draw.import: cannot open '{}'", file_path));
-                        }
-                        let id = draw.next_id;
-                        draw.next_id += 1;
-                        draw.ids.insert(id, name);
-                        Ok(MultiValue::from_vec(vec![Value::Integer(id as i64)]))
-                    }
-                    "midi" => {
-                        let Some((notes, speed)) = parse_midi(file_path) else {
-                            return runtime(format!("draw.import: cannot open '{}'", file_path));
-                        };
-                        let mut draw = state.borrow_mut();
-                        let index = draw.melodies.len();
-                        draw.melodies.insert(name.clone(), notes);
-                        draw.midi_speeds.insert(name, speed);
-                        Ok(MultiValue::from_vec(vec![
-                            Value::Integer(index as i64),
-                            Value::Number(speed),
-                        ]))
-                    }
-                    "melody" => {
-                        let notes = if path.is_some() || path_kind(&source).is_some() {
-                            let Some((notes, speed)) = parse_midi(file_path) else {
-                                return runtime(format!(
-                                    "draw.import: cannot open '{}'",
-                                    file_path
-                                ));
-                            };
-                            state.borrow_mut().midi_speeds.insert(name.clone(), speed);
-                            notes
-                        } else {
-                            parse_notes(named("notes", 0).unwrap_or(Value::Nil))?
-                        };
-                        let count = notes.len();
-                        state.borrow_mut().melodies.insert(name, notes);
-                        Ok(MultiValue::from_vec(vec![Value::Integer(count as i64)]))
-                    }
-                    "tilemap" => {
-                        let rows_value = named("rows", 0).ok_or_else(|| {
-                            Error::RuntimeError("draw.import: tilemap rows are required".into())
-                        })?;
-                        let rows = tile_rows(&rows_value)?;
-                        let tiles_value = named("tiles", 1).ok_or_else(|| {
-                            Error::RuntimeError("draw.import: tilemap tiles are required".into())
-                        })?;
-                        let tiles_table = tiles_value.as_table().ok_or_else(|| {
-                            Error::RuntimeError("tilemap tiles must be a table".into())
-                        })?;
-                        let mut tiles = Vec::new();
-                        for tile in tiles_table.clone().sequence_values::<Value>() {
-                            tiles.push(String::from_lua(tile?, lua)?);
-                        }
-                        let size = import_int(named("size", 2).as_ref(), 0);
-                        if size < 1 {
-                            return runtime("draw.import: tilemap size must be positive");
-                        }
-                        let mut solid_all = false;
-                        let mut solid = Vec::new();
-                        if let Some(value) = named("solid", 3) {
-                            if let Some(flag) = value.as_boolean() {
-                                solid_all = flag;
-                            } else if let Some(table) = value.as_table() {
-                                for entry in table.clone().sequence_values::<Value>() {
-                                    solid.push(entry?.as_integer().ok_or_else(|| {
-                                        Error::RuntimeError(
-                                            "solid entries must be tile indices".into(),
-                                        )
-                                    })? as i32);
-                                }
-                            } else {
-                                return runtime(
-                                    "draw.import: tilemap solid must be a boolean or table",
-                                );
-                            }
-                        }
-                        let mut draw = state.borrow_mut();
-                        let index = draw
-                            .tilemaps
-                            .register(name.clone(), rows, tiles, size as i32);
-                        if let Some(map) = draw.tilemaps.get_mut(&name) {
-                            map.solid_all = solid_all;
-                            map.solid = solid;
-                        }
-                        sync_tilemap_bodies(&mut draw, &name);
-                        Ok(MultiValue::from_vec(vec![Value::Integer(
-                            index.saturating_sub(1) as i64,
-                        )]))
-                    }
-                    _ => runtime(format!("draw.import: unknown asset kind '{}'", kind)),
-                }
             })?,
         )?;
     }
@@ -8745,7 +8392,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
     }
 
     {
-        let state = state.clone();
+        let frames_state = state.clone();
         table.set(
             "frames",
             lua.create_function(move |lua, args: Variadic<Value>| {
@@ -8774,7 +8421,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     .unwrap_or(256.0) as usize;
                 let alpha = import_bool(named("alpha", 2).as_ref(), true);
                 let palette_colors = {
-                    let draw = state.borrow();
+                    let draw = frames_state.borrow();
                     import_palette(&draw, named("palette", 3).as_ref())?
                 };
                 let derived_fps = {
@@ -8794,7 +8441,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 }
                 let mut frame_names = Vec::with_capacity(decoded.len());
                 {
-                    let mut draw = state.borrow_mut();
+                    let mut draw = frames_state.borrow_mut();
                     for (index, frame) in decoded.iter().enumerate() {
                         let frame_name = format!("{}_{}", name, index);
                         let Some(_) = register_image_sprite_data(
@@ -8810,7 +8457,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                         frame_names.push(frame_name);
                     }
                 }
-                let count = state
+                let count = frames_state
                     .borrow_mut()
                     .animations
                     .register(name, frame_names, fps);
@@ -8821,6 +8468,8 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 ]))
             })?,
         )?;
+        let frames: Function = table.get("frames")?;
+        import::register(lua, &table, &state, &frames)?;
     }
 
     {
@@ -10779,34 +10428,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
     }
 
     {
-        let state = state.clone();
-        let legacy_import: Function = table.get("import")?;
-        table.set(
-            "import",
-            lua.create_function(move |lua, args: MultiValue| {
-                let values = legacy_import.call::<MultiValue>(args)?;
-                if values.len() == 1
-                    && let Some(id) = values.front().and_then(|value| value.as_integer())
-                {
-                    let draw = state.borrow();
-                    if let Some(name) = draw.ids.get(&(id as usize)).cloned()
-                        && let Some(kind) = draw.audio_extra.assets().kind(&name)
-                    {
-                        return Ok(MultiValue::from_vec(vec![Value::UserData(
-                            lua.create_userdata(SoundHandle {
-                                state: state.clone(),
-                                name,
-                                kind,
-                            })?,
-                        )]));
-                    }
-                }
-                Ok(values)
-            })?,
-        )?;
-    }
-
-    {
         for (new_name, old_name) in [
             ("setCanvas", "setcanvas"),
             ("canvasClear", "canvasclear"),
@@ -11270,10 +10891,10 @@ mod tests {
         lua.globals().set("draw", create_module(&lua)?)?;
         lua.load(
             r##"
-            assert(type(draw.import) == "function")
+            assert(type(draw.import) == "table")
             assert(type(draw.play) == "function")
             assert(type(draw.stop) == "function")
-            local count = draw.import("scale", {notes = {"C4", {"E4", 0.5}, {"G4", 0.5}}})
+            local count = draw.import.melody("scale", {notes = {"C4", {"E4", 0.5}, {"G4", 0.5}}})
             assert(count == 3)
             assert(draw.stop())
             assert(type(draw.gamepadcount()) == "number")
@@ -11375,7 +10996,7 @@ mod tests {
             assert(draw.physics.bodyCount() == 0)
 
             draw.palette("green", 80, 255, 120)
-            local sprite = draw.import("box", { "1,1", "1,1" }, { "green" })
+            local sprite = draw.import.sprite("box", { "1,1", "1,1" }, { "green" })
             assert(sprite == 0)
             assert(draw.draw(10, 10, "box", 2))
             "##,
@@ -11571,7 +11192,7 @@ mod tests {
         lua.load(
             r##"
             assert(draw.physics.bodyCount() == 0)
-            draw.import("map", {rows = {{0, 1}, {1, 0}}, tiles = {}, size = 16, solid = {1}})
+            draw.import.tilemap("map", {rows = {{0, 1}, {1, 0}}, tiles = {}, size = 16, solid = {1}})
             assert(draw.physics.bodyCount() == 2)
             assert(draw.tilemapRemove("map"))
             assert(draw.physics.bodyCount() == 0)
@@ -11598,7 +11219,9 @@ mod tests {
         for (name, _) in super::HELP {
             assert!(!draw.get::<Value>(*name)?.is_nil(), "missing draw.{}", name);
         }
-        for name in ["fill", "new", "line", "physics", "audio", "shader", "term"] {
+        for name in [
+            "fill", "new", "line", "physics", "audio", "shader", "term", "import",
+        ] {
             assert!(
                 draw.get::<mlua::Table>(name).is_ok(),
                 "missing module draw.{}",
@@ -11657,6 +11280,8 @@ mod tests {
             assert(draw.help("shader"):find("s.for_", 1, true))
             assert(draw.help("shader"):find("shader:setParam", 1, true))
             assert(draw.help("audio"):find("draw.audio.playSample", 1, true))
+            assert(draw.help("import"):find("draw.import.image", 1, true))
+            assert(draw.help("import"):find("draw.import.gif", 1, true))
             assert(draw.help("canvas"):find("draw.canvas.create", 1, true))
             assert(draw.help("particle"):find("draw.particle.add", 1, true))
             assert(draw.help("tween"):find("draw.tween.create", 1, true))
@@ -11732,7 +11357,7 @@ mod tests {
             assert(draw.tween.count() == 1)
             assert(draw.tween.clear())
 
-            draw.import("level", {rows = {{0}}, tiles = {}, size = 5000})
+            draw.import.tilemap("level", {rows = {{0}}, tiles = {}, size = 5000})
             assert(draw.tilemap.count() == 1)
             assert(draw.tilemap.draw("level"))
             assert(draw.tilemap.remove("level"))
@@ -11824,12 +11449,12 @@ mod tests {
             assert(draw.writeFile(pgm, "P2\n2 2\n255\n0 128 255 64\n"))
             assert(draw.writeFile(pbm, "P1\n2 2\n0 1 1 0\n"))
             assert(draw.exists(png))
-            local i1 = draw.import("p1", png)
-            local i2 = draw.import("p2", bmp)
-            local i3 = draw.import("p3", qoi)
-            local i4 = draw.import("p4", ppm)
-            local i5 = draw.import("p5", pgm)
-            local i6 = draw.import("p6", pbm)
+            local i1 = draw.import.image("p1", png)
+            local i2 = draw.import.image("p2", bmp)
+            local i3 = draw.import.image("p3", qoi)
+            local i4 = draw.import.image("p4", ppm)
+            local i5 = draw.import.image("p5", pgm)
+            local i6 = draw.import.image("p6", pbm)
             assert(i1 >= 0 and i2 >= 0 and i3 >= 0 and i4 >= 0 and i5 >= 0 and i6 >= 0)
             draw.setCanvas(nil)
             assert(draw.saveImage(base .. "/screen.png"))
@@ -11951,7 +11576,7 @@ mod tests {
             assert(immediate.__primitive == "fill.circle")
             assert(red(4, 4))
 
-            local index = draw.import("obj_spr", {"0,0", "0,0"}, {"obj_green"})
+            local index = draw.import.sprite("obj_spr", {"0,0", "0,0"}, {"obj_green"})
             assert(index >= 0)
             local spr = draw.new.sprite({sprite = index, x = 20, y = 16, scale = 2})
             assert(spr.__primitive == "sprite")
@@ -12037,7 +11662,7 @@ mod tests {
             draw.tweenClear()
 
             draw.palette("gray", 100, 100, 100)
-            local index = draw.import("level", {rows = {{0}}, tiles = {"gray"}, size = 4, solid = true})
+            local index = draw.import.tilemap("level", {rows = {{0}}, tiles = {"gray"}, size = 4, solid = true})
             assert(index == 0)
             assert(draw.tilemapCount() == 1)
             local x, y = draw.camera(10, 20)
@@ -12097,16 +11722,16 @@ mod tests {
             .set("gif_path", gif_path.to_string_lossy().to_string())?;
         lua.load(
             r##"
-            assert(type(draw.import) == "function")
+            assert(type(draw.import) == "table")
             assert(type(draw.frames) == "function")
             assert(type(draw.sprite) == "function")
             assert(type(draw.draw) == "function")
             assert(draw.spriteimage == nil)
             assert(type(draw.tilemap) == "table")
-            local index = draw.import(png_path, {256, 1, {}})
+            local index = draw.import.image(png_path, {256, 1, {}})
             assert(index == 0)
             draw.palette("green", 0, 255, 0)
-            local named = draw.import("box", {"2,2"}, {"green"})
+            local named = draw.import.sprite("box", {"2,2"}, {"green"})
             assert(named == 1)
             assert(draw.draw(0, 0, "box", 2))
             local anim, count, fps = draw.frames("walk", gif_path, {})
@@ -12114,11 +11739,112 @@ mod tests {
             assert(count == 2)
             assert(fps == 10)
             assert(draw.draw(0, 0, "walk_0"))
+            local gif_anim, gif_count, gif_fps = draw.import.gif("walk2", gif_path, {})
+            assert(gif_anim == 2)
+            assert(gif_count == 2)
+            assert(gif_fps == 10)
+            assert(draw.draw(0, 0, "walk2_1"))
+            local old_ok = pcall(draw.import, png_path)
+            assert(not old_ok)
             "##,
         )
         .exec()?;
         let _ = std::fs::remove_file(png_path);
         let _ = std::fs::remove_file(gif_path);
+        Ok(())
+    }
+
+    #[test]
+    fn import_namespace_validates_and_dispatches_types() -> mlua::Result<()> {
+        let png_path =
+            std::env::temp_dir().join(format!("draw_test_{}_import.png", std::process::id()));
+        let midi_path =
+            std::env::temp_dir().join(format!("draw_test_{}_import.mid", std::process::id()));
+        let wav_path =
+            std::env::temp_dir().join(format!("draw_test_{}_import.wav", std::process::id()));
+        std::fs::write(
+            &png_path,
+            [
+                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
+                1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248,
+                207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68,
+                174, 66, 96, 130,
+            ],
+        )
+        .expect("write png");
+        std::fs::write(
+            &midi_path,
+            [
+                77, 84, 104, 100, 0, 0, 0, 6, 0, 0, 0, 1, 0, 96, 77, 84, 114, 107, 0, 0, 0, 19, 0,
+                255, 81, 3, 7, 161, 32, 0, 144, 60, 64, 96, 128, 60, 0, 0, 255, 47, 0,
+            ],
+        )
+        .expect("write midi");
+        std::fs::write(
+            &wav_path,
+            [
+                82, 73, 70, 70, 37, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32, 16, 0, 0, 0, 1, 0,
+                1, 0, 64, 31, 0, 0, 64, 31, 0, 0, 1, 0, 8, 0, 100, 97, 116, 97, 1, 0, 0, 0, 128,
+            ],
+        )
+        .expect("write wav");
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.globals()
+            .set("png_path", png_path.to_string_lossy().to_string())?;
+        lua.globals()
+            .set("midi_path", midi_path.to_string_lossy().to_string())?;
+        lua.globals()
+            .set("wav_path", wav_path.to_string_lossy().to_string())?;
+        lua.load(
+            r##"
+            assert(type(draw.import) == "table")
+            for _, method in ipairs({"image", "sprite", "font", "ttf", "audio", "midi", "melody", "tilemap", "gif"}) do
+                assert(type(draw.import[method]) == "function")
+            end
+
+            local ok, err = pcall(draw.import, png_path)
+            assert(not ok)
+            assert(tostring(err):find("namespace", 1, true))
+
+            local image = draw.import.image("img", png_path)
+            assert(image == 0)
+            local font = draw.import.font("pix", png_path, {cellw = 1, cellh = 1, first = 65})
+            assert(font == 1)
+            local sprite = draw.import.sprite("box", {rows = {"1,1"}, palette = {{255, 255, 255}}})
+            assert(sprite == 2)
+
+            local midi, speed = draw.import.midi("song", midi_path)
+            assert(midi == 0)
+            assert(speed > 0)
+            assert(draw.import.melody("mel", {"C4"}) == 1)
+
+            local sound = draw.import.audio("beep", wav_path, {mode = "sample"})
+            assert(type(sound) == "userdata")
+            assert(sound:name() == "beep")
+            assert(sound:kind() == "sample")
+
+            local bad_audio, audio_err = pcall(draw.import.audio, "bad", png_path, {mode = "broken"})
+            assert(not bad_audio)
+            assert(tostring(audio_err):find("unknown mode", 1, true))
+
+            local bad_ttf, ttf_err = pcall(draw.import.ttf, png_path)
+            assert(not bad_ttf)
+            assert(tostring(ttf_err):find("invalid font", 1, true))
+
+            local bad_gif, gif_err = pcall(draw.import.gif, png_path)
+            assert(not bad_gif)
+            assert(tostring(gif_err):find("GIF", 1, true))
+
+            local bad_map, map_err = pcall(draw.import.tilemap, "bad", {rows = {{0}}, tiles = {}, size = 0})
+            assert(not bad_map)
+            assert(tostring(map_err):find("size", 1, true))
+            "##,
+        )
+        .exec()?;
+        let _ = std::fs::remove_file(png_path);
+        let _ = std::fs::remove_file(midi_path);
+        let _ = std::fs::remove_file(wav_path);
         Ok(())
     }
 

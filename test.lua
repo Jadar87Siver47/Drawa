@@ -12,7 +12,7 @@ local cool = d.palette("cool", 80, 180, 255)
 local gold = d.palette("gold", 255, 210, 90)
 local accent = d.palette("accent", 170, 255, 150)
 
-local object_dot = d.import("object_dot", { "0,0", "0,0" }, { "accent" })
+local object_dot = d.import.sprite("object_dot", { "0,0", "0,0" }, { "accent" })
 local demo_ball = d.new.fill.circle({ x = 340, y = 330, radius = 10, color = "cool" })
 local demo_sprite = d.new.sprite({ sprite = object_dot, x = 380, y = 330, scale = 3 })
 local demo_objects = { demo_ball, demo_sprite }

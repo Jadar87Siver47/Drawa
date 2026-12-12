@@ -21,7 +21,7 @@
 - [Ввод: клавиатура, мышь, геймпад](#ввод-клавиатура-мышь-геймпад)
 - [Объекты и группы](#объекты-и-группы) — создание и повторное рисование
 - [Спрайты, изображения и анимация](#спрайты-изображения-и-анимация)
-  - [Загрузка через `draw.import`](#drawimport-создать-ресурс)
+  - [Загрузка через `draw.import.*`](#drawimport-создать-ресурс)
 - [Карта и камера](#карта-и-камера)
 - [Canvas](#canvas) — отдельная поверхность
 
@@ -252,7 +252,7 @@ draw.text(10, 10, "Score: 42", 1, {255, 255, 255})
 
 ```lua
 -- Один раз после открытия окна (файл должен существовать):
-draw.import("ui", "assets/font.ttf", { size = 24 })
+draw.import.ttf("ui", "assets/font.ttf", { size = 24 })
 -- В цикле:
 draw.ttfText(10, 40, "ui", "Привет!", {255, 255, 255})
 local w, h = draw.ttfSize("ui", "Привет!")
@@ -334,19 +334,19 @@ draw.draw(group, { "-player" })         -- всё, кроме player
 
 ## Спрайты, изображения и анимация
 
-### `draw.import`: создать ресурс
+### `draw.import.*`: создать ресурс
 
 ```lua
 -- Один раз, до цикла:
-draw.import("hero", "assets/hero.png")
+draw.import.image("hero", "assets/hero.png")
 -- В цикле:
 draw.draw(100, 80, "hero", 2) -- x, y, имя, масштаб
 ```
 
-`draw.import(name, path, [options])` загружает файл и связывает его с именем;
-`draw.import(path)` выводит имя из имени файла. Путь отсчитывается от рабочего каталога,
+`draw.import.image(name, path, [options])` загружает файл и связывает его с именем;
+`draw.import.image(path)` выводит имя из имени файла. Путь отсчитывается от рабочего каталога,
 не обязательно от каталога Lua-скрипта. PNG, BMP, PPM/PGM/PBM, TGA, QOI и JPEG поддерживаются
-как изображения; GIF загружается через `draw.frames`.
+как изображения; GIF загружается через `draw.import.gif` или `draw.frames`.
 
 Проверка наличия и обработка ошибки загрузки:
 
@@ -355,7 +355,7 @@ local path = "assets/hero.png"
 if not draw.exists(path) then
     error("Не найден файл: " .. path)
 end
-local ok, result = pcall(draw.import, "hero", path)
+local ok, result = pcall(draw.import.image, "hero", path)
 if not ok then
     error("Не удалось загрузить изображение: " .. tostring(result))
 end
@@ -380,10 +380,11 @@ if frame then draw.draw(100, 80, frame, 2) end
 получаются `walk_0`, `walk_1` и т. д. `walk:frame()` возвращает текущий кадр; также доступны
 `walk:setFps(fps)`, `walk:count()`, `walk:sprite()` и `walk:remove()`.
 
-`draw.import` используется и для других типов ресурсов: возвращаемое значение зависит от
-типа файла. Например, спрайт возвращает индекс, звук — объект `Sound`, а мелодия из таблицы —
-число нот. Не считайте результат каждого импорта одним и тем же типом. Процедурный спрайт и
-параметры импорта показаны [в README](../README.md#спрайты-анимации-и-tilemap).
+`draw.import` — таблица с явными методами: `image`, `sprite`, `font`, `ttf`, `audio`, `midi`,
+`melody`, `tilemap` и `gif`. Возвращаемое значение зависит от метода:
+например, `sprite` возвращает индекс, `audio` — объект `Sound`, `melody` — число нот.
+Старый вызов `draw.import(...)` удалён. Процедурный спрайт и параметры импорта показаны
+[в README](../README.md#спрайты-анимации-и-tilemap).
 
 ## Карта и камера
 
@@ -556,8 +557,8 @@ Callback вызывается при `step`, поэтому не вызывай�
 
 ```lua
 -- Один раз до цикла; подставьте существующие файлы.
-draw.import("hit", "assets/hit.wav", { mode = "sample" })
-draw.import("theme", "assets/theme.ogg", { mode = "music" })
+draw.import.audio("hit", "assets/hit.wav", { mode = "sample" })
+draw.import.audio("theme", "assets/theme.ogg", { mode = "music" })
 draw.audio.playMusic("theme", 0, 160)   -- 0 повторов = бесконечно, громкость 160
 -- В цикле при событии:
 if draw.keypress("space") then
@@ -581,7 +582,7 @@ draw.stop()
 | `draw.audio.mixerRemove(name)`, `draw.audio.mixerCount()` | Удалить загруженный звук / узнать количество. |
 | `draw.play(name, [volume], [speed], [wave])`, `draw.stop()` | Воспроизвести процедурную мелодию или импортированный звук / остановить проигрывание. |
 
-`draw.import` аудиофайла также возвращает `Sound`, у которого есть `:play`, `:stop`,
+`draw.import.audio` также возвращает `Sound`, у которого есть `:play`, `:stop`,
 `:volume`, `:remove`, `:name`, `:kind`. У сэмпла `:stop()` и `:volume()` не управляют
 отдельным проигрыванием: используйте канал. Подробнее и пример нот — [в README](../README.md#звук).
 

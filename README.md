@@ -274,7 +274,7 @@ Y — вниз. Размеры окна и фигур задаются в пик
 не входят в репозиторий: замените пути на свои файлы.
 
 Загружайте ресурсы до цикла, а не при каждом кадре. После загрузки используйте имя или
-возвращённый идентификатор согласно соответствующему API: например, `draw.import` возвращает
+возвращённый идентификатор согласно соответствующему API: например, методы `draw.import.*` возвращают
 разные типы в зависимости от ресурса. Индексы палитры и спрайтов начинаются с **0**, хотя
 обычные последовательности Lua начинаются с **1**. В процедурном спрайте `0` в строке означает
 первый цвет переданной таблицы `palette`, `1` — второй, а `-1` — прозрачность.
@@ -493,8 +493,8 @@ draw.text(x, y, text, [size], [color])
 - Поддерживается только ASCII `0x20..0x7E`; байты вне диапазона пропускаются. Перенос строки —
   `\n`.
 - Цвет по умолчанию — белый.
-- Если вместо `size` передать строку, это имя bitmap-шрифта, загруженного через `draw.import`
-  (см. ниже).
+- Если вместо `size` передать строку, это имя bitmap-шрифта, загруженного через
+  `draw.import.font` (см. ниже).
 
 ```lua
 local ink = draw.palette("ink", 235, 240, 255)
@@ -513,7 +513,7 @@ draw.text(20, 80, "LINE 1\nLINE 2", 1, ink)
 local ink = draw.palette("ink", 235, 240, 255)
 
 -- name, path, options
-draw.import("ui", "assets/Inter.ttf", { size = 24 })
+draw.import.ttf("ui", "assets/Inter.ttf", { size = 24 })
 
 draw.ttfText(24, 24, "ui", "Привет, Drawa!", ink)
 local width, height = draw.ttfSize("ui", "Привет, Drawa!")
@@ -522,16 +522,15 @@ local width, height = draw.ttfSize("ui", "Привет, Drawa!")
 - `draw.ttfText(x, y, font, text, [color], [alpha])` — `alpha` `0..1` или `0..255`.
 - `draw.ttfSize(font, text) -> width, height`.
 - `draw.ttfRemove(font) -> boolean`, `draw.ttfCount() -> number`.
-- Если путь заканчивается на `.ttf`/`.otf`, `draw.import` создаёт шрифт. Одноаргументная форма
-  `draw.import("assets/Inter.ttf")` берёт имя из имени файла (`Inter`).
+- `draw.import.ttf(name, path, [opts])` создаёт TTF/OTF-шрифт. Одноаргументная форма
+  `draw.import.ttf("assets/Inter.ttf")` берёт имя из имени файла (`Inter`).
 
 ### Bitmap-шрифт
 
 ```lua
 local ink = draw.palette("ink", 235, 240, 255)
 
-draw.import("pixel", "assets/font.png", {
-    kind = "font",
+draw.import.font("pixel", "assets/font.png", {
     cellw = 8, cellh = 8, first = 32, scale = 1,
     palette = { ink },
 })
@@ -652,7 +651,7 @@ local ink   = draw.palette("ink", 235, 240, 255)
 local skin  = draw.palette("skin", 255, 190, 130)
 local shine = draw.palette("shine", 255, 230, 200)
 
-local index = draw.import("hero", {
+local index = draw.import.sprite("hero", {
     rows = {
         "0,0,1,1,1,1,0,0",
         "0,0,1,2,2,1,0,0",
@@ -667,22 +666,23 @@ draw.draw(320, 180, "hero", 4)          -- x, y, name, scale
 draw.sprite{ sprite = "hero", x = 100, y = 100, scale = 2 }
 ```
 
-`draw.import("hero", ...)` возвращает 0-based индекс спрайта. Обращаться к спрайту можно по имени
+`draw.import.sprite("hero", ...)` возвращает 0-based индекс спрайта. Обращаться к спрайту можно по имени
 или по этому индексу.
 
 ### Изображение
 
 ```lua
-draw.import("hero", "assets/hero.png", { maxcolors = 32, alpha = true })
-draw.import("assets/hero.png") -- имя "hero" из имени файла
+draw.import.image("hero", "assets/hero.png", { maxcolors = 32, alpha = true })
+draw.import.image("assets/hero.png") -- имя "hero" из имени файла
 ```
 
-Поддерживаются PNG, BMP, PPM/PGM/PBM, TGA, QOI и JPEG. Для GIF используйте `draw.frames`.
+Поддерживаются PNG, BMP, PPM/PGM/PBM, TGA, QOI и JPEG. Для GIF используйте `draw.import.gif`
+или `draw.frames`.
 
 ### GIF и анимация
 
 ```lua
-local index, frames, fps = draw.frames("walk", "assets/walk.gif", { fps = 8 })
+local index, frames, fps = draw.import.gif("walk", "assets/walk.gif", { fps = 8 })
 print(index, frames, fps)          -- кадры называются walk_0, walk_1, ...
 
 local walk = draw.animation("walk_loop", { "walk_0", "walk_1" }, 8)
@@ -694,8 +694,8 @@ if frame then
 end
 ```
 
-- `draw.frames(name, path, [opts]) -> index, count, fps`. Если `fps` не задан, он вычисляется по
-  задержкам GIF (по умолчанию 10).
+- `draw.import.gif(name, path, [opts]) -> index, count, fps`; `draw.frames` — прежний алиас.
+  Если `fps` не задан, он вычисляется по задержкам GIF (по умолчанию 10).
 - `draw.animation(name, frames, [fps]) -> animation`; методы: `frame()`, `sprite()`, `setFps(fps)`,
   `count()`, `remove()`. `fps` по умолчанию `10`.
 
@@ -706,10 +706,10 @@ local grass = draw.palette("grass", 70, 160, 90)
 local dirt  = draw.palette("dirt", 140, 100, 60)
 
 -- Тайлы tilemap — это обычные спрайты; здесь 1x1 спрайты нужных цветов.
-draw.import("grass", { rows = { "0" }, palette = { grass } })
-draw.import("dirt",  { rows = { "0" }, palette = { dirt } })
+draw.import.sprite("grass", { rows = { "0" }, palette = { grass } })
+draw.import.sprite("dirt",  { rows = { "0" }, palette = { dirt } })
 
-draw.import("level", {
+draw.import.tilemap("level", {
     rows = {
         "000000",
         "011110",
@@ -1268,18 +1268,18 @@ draw.audio.masterVolume(200)
 draw.audio.listener(320, 180, 400) -- x, y, spread
 
 -- Процедурная мелодия из нот: import возвращает количество нот
-local notes = draw.import("jump", {
+local notes = draw.import.melody("jump", {
     notes = { { "C5", 0.08 }, { "G5", 0.16 } },
 })
 print(notes) -- 2
 draw.play("jump", 180, 2.0, "square") -- volume, speed, wave
 
 -- Файл: WAV/OGG/MP3/FLAC/M4A/Opus/OGA
-local theme = draw.import("theme", "assets/theme.ogg", { mode = "music" })
+local theme = draw.import.audio("theme", "assets/theme.ogg", { mode = "music" })
 draw.audio.playMusic("theme", 0, 160) -- 0 = бесконечно
 -- theme:play(160, 0) — то же через userdata
 
-local hit = draw.import("hit", "assets/hit.wav", { mode = "sample" })
+local hit = draw.import.audio("hit", "assets/hit.wav", { mode = "sample" })
 local channel = draw.audio.playSample("hit", 200, 1, 320, 180, 0)
 draw.audio.channelVolume(channel, 128)
 
@@ -1307,11 +1307,12 @@ hit:remove()
 именем уже импортирован звук — его). Волны: `sine` (по умолчанию), `square`, `triangle`,
 `saw`/`sawtooth`. `draw.stop()` останавливает процедурные мелодии, сэмплы и музыку микшера.
 
-`draw.import` возвращает:
+`draw.import.*` возвращает:
 
-- `{ notes = ... }` или `kind = "melody"` → **количество нот** (number);
-- `.mid`/`.midi` → `index, speed`;
-- аудиофайл (`.wav`, `.ogg`, `.mp3`, `.flac`, `.m4a`, `.opus`, `.oga`) → userdata `Sound`.
+- `draw.import.melody(name, notes)` → **количество нот** (number);
+- `draw.import.midi(name, path)` → `index, speed`;
+- `draw.import.audio(name, path, [opts])` → userdata `Sound` (`.wav`, `.ogg`, `.mp3`,
+  `.flac`, `.m4a`, `.opus`, `.oga`).
 
 Методы `Sound`: `name()`, `kind()` (`sample`, `music`, `sound`),
 `play([volume], [loops], [x], [y], [pan])`, `stop()`, `volume([value])`, `remove()`.
@@ -1343,7 +1344,7 @@ print(draw.help("physics"))     -- печатает справку по моду
 | Команда | Возврат | Описание |
 |---|---|---|
 | `draw.palette(name_or_index, r, g, b[, a])` | index | Регистрирует цвет. |
-| `draw.import(name, [opts])`, `draw.import(path)`, `draw.import(name, path, [opts])` | index, id, count или Sound | Импорт спрайта, шрифта, tilemap, мелодии или звука. |
+| `draw.import.image`, `.sprite`, `.font`, `.ttf`, `.audio`, `.midi`, `.melody`, `.tilemap`, `.gif` | index, id, count или Sound | Явный импорт ресурса по типу. |
 | `draw.frames(name, path, [opts])` | `index, count, fps` | GIF-кадры и анимация. |
 | `draw.animation(name, frames, [fps])` | animation | Явная анимация из имён кадров. |
 | `draw.saveImage(path, [source])` | boolean | PNG/BMP/PPM/QOI по расширению. `source`: `nil`, `"screen"`/`"frame"`/`"window"` или id canvas. |
@@ -1352,20 +1353,22 @@ print(draw.help("physics"))     -- печатает справку по моду
 | `draw.exists(path)` | boolean | |
 | `draw.listDir([path])` | table | Отсортированные имена (1-based). |
 
-Формы `draw.import`:
+Формы импорта:
 
-- `draw.import("hero", "assets/hero.png")` — имя и путь;
-- `draw.import("assets/hero.png")` — имя из имени файла;
-- `draw.import("hero", { rows = ..., palette = ... })` — процедурный спрайт;
-- `draw.import("hit", "assets/hit.wav", { mode = "sample" })` — звук.
+- `draw.import.image("hero", "assets/hero.png")` — изображение;
+- `draw.import.image("assets/hero.png")` — имя из имени файла;
+- `draw.import.sprite("hero", { rows = ..., palette = ... })` — процедурный спрайт;
+- `draw.import.audio("hit", "assets/hit.wav", { mode = "sample" })` — звук;
+- `draw.import.melody("jump", { "C5", "G5" })` — процедурная мелодия.
 
-Возврат зависит от типа: спрайт/tilemap — 0-based индекс, TTF/аудио — id (аудио часто
-превращается в userdata `Sound`), мелодия — количество нот, MIDI — `index, speed`.
+Возврат зависит от типа: спрайт/tilemap — 0-based индекс, TTF — id, аудио — userdata
+`Sound`, мелодия — количество нот, MIDI — `index, speed`, GIF — `index, count, fps`.
+Старый вызов `draw.import(...)` удалён.
 
 ### Остальные группы
 
 - **Шрифты**: `draw.ttfText`, `draw.ttfSize`, `draw.ttfRemove`, `draw.ttfCount` (шрифт создаётся
-  через `draw.import`).
+  через `draw.import.ttf`).
 - **Сцена**: `draw.tilemap.*` (`draw`, `remove`, `count`), `draw.camera`, `draw.screenToWorld`,
   `draw.collision`, `draw.contactangle`; корневые `draw.drawTileMap`, `draw.tilemapRemove` и
   `draw.tilemapCount` — deprecated-алиасы.
@@ -1423,9 +1426,9 @@ print(draw.help("physics"))     -- печатает справку по моду
 
 - `draw.square` и `draw.roundrect` удалены (`nil`); используйте `draw.rect`/`draw.new.fill.rect`
   и `draw.roundRect`/`draw.new.fill.roundRect`.
-- `draw.ttf` как отдельная команда не существует; используйте `draw.import`, `draw.frames`,
+- `draw.ttf` как отдельная команда не существует; используйте `draw.import.ttf`, `draw.import.gif`,
   `draw.ttfText`. `draw.tilemap` теперь модуль: `draw.tilemap.draw`, `.remove`, `.count`.
-- `draw.melody` как команда не существует; мелодии импортируются через `draw.import`.
+- `draw.melody` как команда не существует; мелодии импортируются через `draw.import.melody`.
 - `draw.clear()` без цвета — ошибка; цвет обязателен.
 - `draw.physics.step()` возвращает число контактов, а не таблицу: таблица — `draw.physics.contacts()`.
 
