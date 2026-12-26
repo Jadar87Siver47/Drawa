@@ -134,6 +134,8 @@ local hero_id
 local anchor_id
 local pendulum_id
 local spring_id
+local powder_system
+local fluid_system
 local contacts_total = 0
 local contact_cooldown = 0
 local spawn_count = 0
@@ -264,7 +266,8 @@ local function reset_scene()
         kind = "magnet", x = WHITE_HOLE.x, y = WHITE_HOLE.y,
         radius = WHITE_HOLE.radius, strength = WHITE_HOLE.strength,
         falloff = "inverse", maxForce = WHITE_HOLE.max_force,
-        category = GROUP_OBJECT, mask = GROUP_OBJECT,
+        category = GROUP_OBJECT | GROUP_PLAYER,
+        mask = GROUP_OBJECT | GROUP_PLAYER,
     })
 
     d.physics.body({
@@ -329,7 +332,30 @@ local function reset_scene()
     end
 
     spawn_orbiters(BLACK_HOLE.x, BLACK_HOLE.y, 10, 150, 175, -12, 5, "voidring", 0)
-    spawn_orbiters(WHITE_HOLE.x, WHITE_HOLE.y, 8, 105, 85, 130, 4, "lightring", math.pi)
+    spawn_orbiters(WHITE_HOLE.x, WHITE_HOLE.y, 8, 105, 30, -45, 4, "lightring", math.pi)
+
+    powder_system = d.physics.powder({
+        x = W * 0.5 - 155, y = 78, count = 120,
+        radius = 2, spacing = 4.2, mass = 1,
+        friction = 0.8, cohesion = 3.5, fluidity = 0.9,
+        coupling = 0.35, color = { 225, 190, 130 },
+    })
+    fluid_system = d.physics.fluid({
+        x = W * 0.5 + 125, y = 64, count = 80,
+        radius = 2.5, spacing = 5, mass = 1,
+        viscosity = 0.9, pressure = 18, fluidity = 1.4,
+        coupling = 0.5, color = { 90, 165, 255 },
+    })
+    assert(powder_system:alive() and fluid_system:alive())
+    assert(powder_system:kind() == "powder")
+    assert(fluid_system:kind() == "fluid")
+    assert(powder_system:count() == 120)
+    assert(fluid_system:count() == 80)
+    local px, py, pvx, pvy, pmass = powder_system:particle(1)
+    assert(type(px) == "number" and type(py) == "number")
+    assert(type(pvx) == "number" and type(pvy) == "number" and pmass > 0)
+    local pstats = d.physics.stats()
+    assert(pstats.particles == 200 and pstats.particleSystems == 2)
 end
 
 d.physics.callback(function(_, _, _, _, nx, ny, sensor)
@@ -482,10 +508,10 @@ while true do
     d.text(26, 46, string.format("GAMEPAD  %s", pad_name), 1, dim)
     d.text(26, 60, string.format("left stick %.2f,%.2f   right stick %.2f,%.2f", lx, ly, rx, ry), 1, dim)
     d.text(26, 74, string.format("A orbit  B jump/pulse  X reset  Y %s  START sound %s", state_name, sound_name), 1, dim)
-    d.text(26, 88, string.format("song %d bars  spring joint %d  contacts/frame %d",
-        song_bars, spring_id, contacts), 1, dim)
+    d.text(26, 88, string.format("song %d bars  spring %d  contacts/frame %d  powder %d  fluid %d",
+        song_bars, spring_id, contacts, powder_system:count(), fluid_system:count()), 1, dim)
 
-    d.text(26, H - 50, "black hole pulls  white hole pushes  orbiters feel the fields", 1, dim)
+    d.text(26, H - 50, "black hole pulls  white hole pushes  all dynamic bodies feel the fields", 1, dim)
     d.text(26, H - 34, "keyboard: WASD move  SPACE orb  J jump/pulse  C crate  P postfx  R reset  F1 slow  M mute", 1, dim)
     d.text(26, H - 18, string.format("F11 fullscreen  buffer %dx%d  text: %s", d.width(), d.height(), typed_text), 1, dim)
 

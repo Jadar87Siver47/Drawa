@@ -61,6 +61,7 @@
 - [Терминальный режим](#терминальный-режим)
 - [Физика](#физика)
   - [Тела и команды физики](#тела)
+  - [Порошки и жидкости](#порошки-и-жидкости)
 - [Звук](#звук)
 
 **Справочная информация**
@@ -103,7 +104,7 @@ Drawa — это не отдельная программа и не движок
 - Ввод с клавиатуры, мыши и геймпада; Unicode-ввод и IME; изменение размера окна, fullscreen,
   курсоры.
 - Звук: WAV/OGG/MP3/FLAC/M4A/Opus, музыка, микшер, панорама и listener; процедурные мелодии из нот.
-- Физика внутри Drawa (без внешней библиотеки): тела, контакты, фильтры, соединения и raycast.
+- Физика на Rapier2D: тела, составные формы, CCD, контакты и сенсоры, фильтры, соединения, поля, электричество, магнетизм и raycast.
 - Терминальный буфер с 24-bit ANSI-цветом, градиентами, alternate screen и визуализацией физики.
 - Шейдеры на Shadran (Lua DSL), компилируемые в GLSL 450; uniform-параметры и цепочки post-processing.
 - Импорт PNG, BMP, PPM (`P3`/`P6`), PGM (`P2`/`P5`), PBM (`P1`/`P4`), TGA, QOI и JPEG;
@@ -849,41 +850,43 @@ end
 ### Управление в Shadran
 
 Условия, ветвления и циклы строятся функциями DSL и компилируются в настоящие GLSL-конструкции.
-Переменные создаются через `s.var(value)` и меняются методом `:set(expr)`. Так как `if`, `else`,
-`while` и `for` — зарезервированные слова Lua, используйте варианты с подчёркиванием
-(`s.if_`, `s.else_`, `s.while_`, `s.for_`) или доступ через скобки (`s["if"]`, `s["for"]`).
-`elif` доступен как `s.elif`/`s["elif"]` и строит else-if цепочку.
+Переменные создаются через `var(value)` (или `s.var`) и меняются методом `:set(expr)`.
+`if/else/while/for` — зарезервированные слова Lua, поэтому для точки есть безопасные имена:
+`s.when`, `s.loop_while`, `s.loop` (а также `s["if"]` / старые `s.if_`).
+
+Внутри `frag` доступны глобальные имена DSL (`when`, `loop`, `uv`, `v4`, `lt`, ...), поэтому
+можно писать почти как обычный Lua-код:
 
 ```lua
-frag = function(s, u)
-    local color = s.var(s.vec4(0, 0, 0, 1))
-    local i = s.var(0)
+frag = function()
+    local color = var(v4(0, 0, 0, 1))
+    local i = var(0)
 
-    s.if_(s.lt(s.uv.x, 0.5), function()
-        color:set(s.vec4(1, 0, 0, 1))
-    end, s.elif(s.lt(s.uv.y, 0.5), function()
-        color:set(s.vec4(0, 1, 0, 1))
-    end, s.else_(function()
-        color:set(s.vec4(0, 0, 1, 1))
-    end)))
+    when(lt(uv.x, 0.5), function()
+        color:set(v4(1, 0, 0, 1))
+    end, lt(uv.y, 0.5), function()          -- else-if
+        color:set(v4(0, 1, 0, 1))
+    end, function()                         -- else
+        color:set(v4(0, 0, 1, 1))
+    end)
 
-    s.while_(s.lt(i, 3), function()
+    loop_while(lt(i, 3), function()
         i:set(i + 1)
     end)
 
-    s.for_(0, 4, 0.5, function(n)
-        color:set(color + s.vec4(n * 0.01, 0, 0, 0))
+    loop(0, 4, 0.5, function(n)            -- start, stop, step, body
+        color:set(color + v4(n * 0.01, 0, 0, 0))
     end)
 
     return color
 end
 ```
 
-- `s.if_(cond, then_body[, else])`, `s.elif(cond, then_body[, else])` и `s.else_(body)` образуют
-  цепочку; `else` можно передать и просто функцией.
-- `s.while_(cond, body)` создаёт GLSL `while`.
-- `s.for_(start, stop[, step], function(i) ... end)` создаёт цикл с float-переменной:
-  от `start`, пока `i < stop`, с шагом `step` (по умолчанию `1`).
+- `s.when(cond, body, [cond2, body2, ...], [else_body])` — цепочка условий; `else` можно передать
+  просто функцией последним аргументом. Старый вариант `s.if_(..., s.elif(..., s.else_(...)))` тоже работает.
+- `s.loop_while(cond, body)` создаёт GLSL `while`.
+- `s.loop(stop, body)`, `s.loop(start, stop, body)` или `s.loop(start, stop, step, body)` создаёт
+  цикл с float-переменной: от `start` (по умолчанию `0`), пока `i < stop`, с шагом `step` (по умолчанию `1`).
 - `s.var(value)` возвращает типизированную переменную; `var:set(expr)` проверяет тип и
   записывает новое значение. Тело `frag` в итоге возвращает финальный `vec4`.
 
@@ -1033,6 +1036,8 @@ draw.term.close()
 Единицы — пиксели и секунды; углы — градусы; ось Y направлена вниз. Тела имеют целочисленный
 `id` (1-based). `draw.physics.body` возвращает userdata `Body`; функции принимают и `Body`, и
 числовой id. `draw.open` и `draw.close` очищают физический мир; палитра и спрайты сохраняются.
+Симуляция выполняется на Rapier2D (`rapier2d`), а Lua API `draw.physics.*` и стабильные id
+сохраняют совместимость со старыми скриптами.
 
 ```lua
 local draw = require("draw")
@@ -1094,6 +1099,22 @@ draw.close()
 
 ### Тела
 
+Короткие конструкторы создают тело без вложенных `shape`/`circle`/`box`-таблиц. Позиционные
+аргументы задают положение и размеры, последний аргумент — обычные параметры тела:
+
+```lua
+local ball  = draw.physics.circle(320, 100, 16, { mass = 1, restitution = 0.6 })
+local floor = draw.physics.box(320, 330, 480, 24, { static = true })
+local ramp  = draw.physics.polygon(420, 260, { -40, 0, 40, 0, 40, 20, -40, 20 })
+local wall  = draw.physics.capsule(40, 180, 8, 120, { static = true })
+local rail  = draw.physics.line(80, 220, 560, 220, { static = true })
+```
+
+Те же функции принимают одну таблицу: `draw.physics.circle({ x = 320, y = 100, radius = 16 })`.
+Для `polygon` можно передать только точки и отдельные параметры:
+`draw.physics.polygon(points, { x = 320, y = 180 })`. Алиасы: `rect`/`rectangle`,
+`poly`, `line`/`segment`. В параметрах доступны `static = true` и `kinematic = true`.
+
 Формы:
 
 ```lua
@@ -1102,16 +1123,44 @@ local forms = {
     { shape = "box", width = 20, height = 12 },
     { shape = "sprite", sprite = "hero", scale = 2 },
     { shape = "triangle", x1 = 0, y1 = -8, x2 = 8, y2 = 8, x3 = -8, y3 = 8 },
+    { shape = "capsule", radius = 6, height = 30, axis = "vertical" },
+    { shape = "polygon", points = { -10, -6, 10, -6, 12, 6, -12, 6 } },
+    { shape = "edge", points = { { -20, 0 }, { 20, 0 } } },
+    { shape = "polyline", points = { { -20, 0 }, { 0, 10 }, { 20, 0 } } },
 }
 ```
 
+`polygon` выпуклый (Rapier строит convex hull), `edge` — один отрезок, `polyline` — цепочка
+отрезков. Для `capsule` `height` — полная высота вместе с полукругами, `axis` — `vertical`
+(по умолчанию) или `horizontal`. `points` принимает плоский список `x, y, ...` или таблицы
+`{x, y}` / `{x = , y = }`.
+
+Составное тело задаётся через `parts`; у каждой части локальные `x`, `y`, `angle`, а форма —
+такая же, как у обычного тела:
+
+```lua
+local ship = draw.physics.body({
+    parts = {
+        { shape = "polygon", points = { -12, -8, 12, -8, 0, 16 } },
+        { shape = "box", width = 8, height = 6, x = 0, y = -12 },
+        { circle = { radius = 4 }, x = -16, y = 0 },
+    },
+    x = 320, y = 180,
+    bullet = true, -- CCD
+})
+```
+
 Старые вложенные формы `{ circle = { radius = 10 } }`, `{ box = { width = 20, height = 12 } }`,
-`{ sprite = "hero", scale = 2 }` и `{ triangle = { ... } }` тоже поддерживаются.
+`{ sprite = "hero", scale = 2 }` и `{ triangle = { ... } }` тоже поддерживаются; так же можно
+задавать `capsule`, `polygon`, `edge`, `polyline` и `parts`.
 
 Общие поля: `x`, `y`, `angle`, `vx`, `vy`, `omega`, `type` (`dynamic` по умолчанию, `static`,
-`kinematic`), `mass`, `density`, `restitution`, `friction`, `lineardamping`, `angulardamping`,
+`kinematic`), `mass` (алиас `weight`), `density`, `restitution`, `friction`,
+`linearDamping` (или `lineardamping`), `angularDamping` (или `angulardamping`),
 `gravityScale` (или `gravityscale`), `sleep` (`false` запрещает телу засыпать), `sensor`,
-`category`, `mask`, `color`.
+`ccd` (или `bullet`), `category`, `mask`, `charge`, `resistance`, `pole` (или `magneticPole`),
+`color`. Вместо `type = "static"` можно указать `static = true`, вместо
+`type = "kinematic"` — `kinematic = true`.
 
 `Body`:
 
@@ -1121,14 +1170,27 @@ local forms = {
 | `body:alive()` | boolean | Тело ещё существует. |
 | `body:position()` | `x, y, angle` | Угол в градусах. |
 | `body:velocity()` | `vx, vy, omega` | `omega` в градусах/с. |
+| `body:mass()` | number | Масса тела. |
+| `body:weight()` | number | Вес: `mass * gravity_length` при текущей гравитации мира. |
+| `body:inertia()` | number | Момент инерции. |
+| `body:energy()` | number | Кинетическая энергия. |
+| `body:containsPoint(x, y)` | boolean | Точка внутри любого collider тела. |
 | `body:setPosition(x, y[, angle])` | boolean | |
 | `body:setVelocity(vx, vy[, omega])` | boolean | |
 | `body:applyForce(fx, fy)` | boolean | Сила суммируется до следующего шага. |
 | `body:applyImpulse(ix, iy)` | boolean | Импульс меняет скорость на `impulse / mass`. |
 | `body:applyTorque(torque)` | boolean | Добавляет угловой момент до следующего шага. |
+| `body:applyAngularImpulse(impulse)` | boolean | Мгновенно меняет `omega`. |
 | `body:applyForceAt(fx, fy, px, py)` | boolean | Сила в мировой точке `(px, py)`, создаёт момент `r × F`. |
 | `body:applyImpulseAt(ix, iy, px, py)` | boolean | Импульс в мировой точке, сразу меняет скорость и `omega`. |
 | `body:gravityScale([scale])` | number | Множитель гравитации; без аргумента возвращает текущий. |
+| `body:linearDamping([v])`, `body:angularDamping([v])` | number | Замедление линейной/угловой скорости (`>= 0`). |
+| `body:friction([v])`, `body:restitution([v])` | number | Трение (`>= 0`) и упругость (`0..1`). |
+| `body:sensor([enabled])` | boolean | Включает/выключает sensor без пересоздания collider. |
+| `body:charge([value])` | number | Электрический заряд; без аргумента возвращает текущий. |
+| `body:resistance([value])` | number | Сопротивление `>= 0`; влияет на разряд дуги. |
+| `body:pole([value])` | number | Магнитный полюс (знак задаёт полярность). |
+| `body:ccd([enabled])` | boolean | Включает/выключает continuous collision detection; без аргумента возвращает состояние. |
 | `body:sleeping()` | boolean | Тело спит. |
 | `body:wake()` | boolean | Будит тело. |
 | `body:filter([category[, mask]])` | `category, mask` | Без аргументов возвращает текущие значения. |
@@ -1140,9 +1202,15 @@ local forms = {
 | Команда | Возврат | Описание |
 |---|---|---|
 | `draw.physics.world([gx, gy])` | `gx, gy` | Задаёт/возвращает гравитацию. |
-| `draw.physics.clear()` | boolean | Удаляет все тела, соединения и поля сил. |
+| `draw.physics.gravity([gx, gy])` | `gx, gy` | Алиас `world`. |
+| `draw.physics.clear()` | boolean | Удаляет все тела, соединения, поля сил и системы частиц; гравитация, автосон и `breakdown` сохраняются (полный сброс при `draw.open`/`draw.close`). |
 | `draw.physics.sleeping([enabled])` | boolean | Включает/выключает автосон; без аргумента возвращает состояние. |
 | `draw.physics.body(shape)` | Body | Создаёт тело. |
+| `draw.physics.circle(x, y, radius[, opts])` | Body | Круг; также форма-таблица. |
+| `draw.physics.box(x, y, width, height[, opts])` | Body | Прямоугольник; алиасы `rect`, `rectangle`. |
+| `draw.physics.capsule(x, y, radius, height[, opts])` | Body | Капсула. |
+| `draw.physics.polygon(x, y, points[, opts])` | Body | Выпуклый полигон; алиас `poly`. |
+| `draw.physics.edge(x1, y1, x2, y2[, opts])` | Body | Отрезок по мировым концам; алиасы `line`, `segment`. |
 | `draw.physics.step([dt])` | number | Шаг физики; возвращает **количество контактов**, не таблицу. `dt` в секундах; без аргумента — время с прошлого `present()`. |
 | `draw.physics.draw([color])` | boolean | Рисует тела (своим цветом или заданным). |
 | `draw.physics.position(body)` | `x, y, angle` | |
@@ -1152,9 +1220,21 @@ local forms = {
 | `draw.physics.applyForce(body, fx, fy)` | boolean | |
 | `draw.physics.applyImpulse(body, ix, iy)` | boolean | |
 | `draw.physics.applyTorque(body, torque)` | boolean | |
+| `draw.physics.applyAngularImpulse(body, impulse)` | boolean | |
 | `draw.physics.applyForceAt(body, fx, fy, px, py)` | boolean | |
 | `draw.physics.applyImpulseAt(body, ix, iy, px, py)` | boolean | |
 | `draw.physics.gravityScale(body[, scale])` | number | |
+| `draw.physics.linearDamping(body[, v])`, `draw.physics.angularDamping(body[, v])` | number | |
+| `draw.physics.friction(body[, v])`, `draw.physics.restitution(body[, v])` | number | |
+| `draw.physics.sensor(body[, enabled])` | boolean | |
+| `draw.physics.charge(body[, value])` | number | |
+| `draw.physics.resistance(body[, value])` | number | |
+| `draw.physics.pole(body[, value])` | number | |
+| `draw.physics.ccd(body[, enabled])` | boolean | CCD для тела. |
+| `draw.physics.stats()` | table | Счётчики и тайминги последнего шага: `bodies`, `activeBodies`, `sleepingBodies`, `colliders`, `joints`, `fields`, `softBodies`, `particles`, `particleSystems`, `contacts`, `arcs`, `emPairs`, `emArcs`, `stepMs`, `emMs`, `syncMs`, `contactsMs`, `particlesMs`. |
+| `draw.physics.breakdown([value])` | number | Порог пробоя воздуха; без аргумента возвращает текущий. |
+| `draw.physics.arcs()` | table | Дуги последнего шага: `{a=Body, b=Body, x1=, y1=, x2=, y2=, current=, voltage=, resistance=}`. |
+| `draw.physics.drawArcs([color])` | boolean | Рисует дуги последнего шага. |
 | `draw.physics.wake(body)` | boolean | |
 | `draw.physics.filter(body[, category[, mask]])` | `category, mask` | |
 | `draw.physics.remove(body)` | boolean | |
@@ -1164,13 +1244,33 @@ local forms = {
 | `draw.physics.fieldClear()` | boolean | |
 | `draw.physics.contacts()` | table | Контакты последнего шага: `{a=Body, b=Body, x=, y=, nx=, ny=, sensor=}`. |
 | `draw.physics.callback([fn])` | boolean | Колбэк на каждый контакт; `nil` отключает. Аргументы: `Body a, Body b, x, y, nx, ny, sensor`. |
-| `draw.physics.joint(kind, a, b[, opts])` | id | Соединение `distance`, `spring`, `pin`, `rope`, `weld` или `motor`. |
+| `draw.physics.joint(kind, a, b[, opts])` | id | Соединение `distance`, `spring`, `pin`, `prismatic`, `pinSlot`, `rope`, `weld` или `motor`. |
+| `draw.physics.spring(a, b[, opts])` | id | Короткие формы: `distance`, `spring`, `pin`, `prismatic`, `pinSlot`, `rope`, `weld`, `motor`. |
 | `draw.physics.jointRemove(id)` | boolean | |
+| `draw.physics.queryPoint(x, y[, cat[, mask]])` | table<Body> | Тела, содержащие точку; включает `sensor`. |
 | `draw.physics.queryCircle(x, y, radius[, cat[, mask]])` | table<Body> | Точный overlap-запрос; включает `sensor`. |
 | `draw.physics.queryBox(x, y, width, height[, angle[, cat[, mask]]])` | table<Body> | `angle` в градусах. |
-| `draw.physics.raycast(x1, y1, x2, y2[, cat[, mask]])` | `Body, x, y, nx, ny, t` или `nil` | |
+| `draw.physics.raycast(x1, y1, x2, y2[, cat[, mask]])` | `Body, x, y, nx, ny, t` или `nil` | Ближайшее попадание. |
+| `draw.physics.raycastAll(x1, y1, x2, y2[, cat[, mask]])` | table | Все попадания по пути, отсортированы по `t`. |
+| `draw.physics.raycastReflect(x, y, dx, dy, length, bounces[, cat[, mask]])` | table | Луч с отражениями; `t` — доля пройденного пути. |
 | `draw.physics.bodyCount()` | number | |
 | `draw.physics.jointCount()` | number | |
+| `draw.physics.softBody(spec[, color])` | SoftBody | Создаёт мягкое тело `rope`, `disk`, `grid` или `polygon`. |
+| `draw.physics.softBodyRemove(body_or_id)` | boolean | |
+| `draw.physics.softBodyCount()` | number | |
+| `draw.physics.softBodies()` | table<SoftBody> | |
+| `draw.physics.particles(spec)` | Particles | Создаёт систему порошка или жидкости. |
+| `draw.physics.powder(spec)` | Particles | То же, но `kind = "powder"` принудительно. |
+| `draw.physics.fluid(spec)` | Particles | То же, но `kind = "fluid"` принудительно. |
+| `draw.physics.particlesRemove(sys_or_id)` | boolean | Удаляет систему частиц. |
+| `draw.physics.particlesCount()` | number | Общее число частиц. |
+| `draw.physics.particleSystemCount()` | number | Число систем частиц. |
+| `draw.physics.particleSystems()` | table<Particles> | Все живые системы. |
+| `draw.physics.particlesClear()` | boolean | Удаляет все частицы, сохраняя системы. |
+| `draw.physics.drawParticles([color])` | boolean | Рисует только частицы. |
+
+Сенсорные тела дают контакты с `sensor=true`, в том числе пары сенсор-сенсор и
+сенсор-статическое тело. Для сенсоров `nx` и `ny` в таблице контакта равны нулю.
 
 ### Поля сил
 
@@ -1185,6 +1285,8 @@ local forms = {
 | `wind` | Постоянное направление `direction` (градусы). |
 | `drag` | `-velocity * strength`; положительное значение тормозит. |
 | `buoyancy` | `-gravity * strength`; положительное значение толкает против гравитации. |
+| `electric` | Радиальная сила на `body.charge`; положительный `strength` направляет положительный заряд от центра. |
+| `magnetic` | Радиальная сила на `body.pole`; одинаковые полюса отталкиваются, противоположные притягиваются. |
 
 Параметры: `kind`, `x`, `y`, `shape` (`circle` по умолчанию или `box`), `radius`/`r` для круга
 или `width`/`height` для прямоугольника (можно `w`/`h`), `angle` (градусы, для box), `strength`,
@@ -1202,6 +1304,42 @@ magnet:enabled(false)
 magnet:remove()
 ```
 
+### Электричество и магнетизм
+
+Заряды и полюса взаимодействуют попарно: `charge` даёт электрическую силу, `pole` — магнитную.
+Поля `kind = "electric"` и `kind = "magnetic"` действуют на эти свойства. Сопротивление
+`resistance` (по умолчанию `1`) уменьшает ток и перенос заряда при дуге.
+
+Если разность зарядов и расстояние между поверхностями тел создают поле выше
+`draw.physics.breakdown` (по умолчанию `500`), между телами возникает дуга: заряды частично
+выравниваются, а тела получают импульс. Дуги живут один шаг и доступны через
+`draw.physics.arcs()`.
+
+```lua
+local a = draw.physics.body({
+    shape = "circle", radius = 12, x = 120, y = 180,
+    charge = 80, resistance = 0.5,
+})
+local b = draw.physics.body({
+    shape = "circle", radius = 12, x = 260, y = 180,
+    charge = -80, resistance = 0.5,
+    pole = 1,
+})
+
+draw.physics.breakdown(400)
+local field = draw.physics.field({
+    kind = "magnetic", x = 320, y = 180, radius = 260,
+    strength = 120, falloff = "inverse",
+})
+
+-- после шага
+draw.physics.step(1 / 60)
+for _, arc in ipairs(draw.physics.arcs()) do
+    print(arc.a, arc.b, arc.voltage, arc.current)
+end
+draw.physics.drawArcs() -- рисует дуги последнего шага
+```
+
 | Метод `Field` | Возврат | Описание |
 |---|---|---|
 | `field:id()` | number | Идентификатор. |
@@ -1214,14 +1352,16 @@ magnet:remove()
 
 ### Запросы и сон
 
-`draw.physics.queryCircle` и `draw.physics.queryBox` возвращают таблицу userdata `Body` (включая
-`sensor`) и используют ту же семантику фильтра, что и столкновения: тело попадает в результат,
-если `(body.category & mask) ~= 0` и `(category & body.mask) ~= 0`. Угол `queryBox` — в градусах.
+`draw.physics.queryPoint`, `draw.physics.queryCircle` и `draw.physics.queryBox` возвращают
+таблицу userdata `Body` (включая `sensor`) и используют ту же семантику фильтра, что и
+столкновения: тело попадает в результат, если `(body.category & mask) ~= 0` и
+`(category & body.mask) ~= 0`. Угол `queryBox` — в градусах.
 
 Автосон по умолчанию выключен. Включайте его через `draw.physics.sleeping(true)`; тело с
-`sleep=false` не засыпает. Порог: линейная скорость `<= 2`, угловая `<= 0.05 рад/с` в течение
-`0.5` секунды. Силы, импульсы, контакты и активные соединения будят тела; `body:wake()` и
-`draw.physics.wake(body)` будят принудительно, `body:sleeping()` сообщает состояние.
+`sleep=false` не засыпает. Тело засыпает, если скорость его крайней точки не превышает `2` ед/с
+в течение `0.5` секунды (Rapier учитывает линейную и угловую скорость вместе). Силы, импульсы,
+контакты и активные соединения будят тела; `body:wake()` и `draw.physics.wake(body)` будят
+принудительно, `body:sleeping()` сообщает состояние.
 
 Соединения и raycast:
 
@@ -1234,18 +1374,37 @@ local ball = draw.physics.body({
     shape = "circle", radius = 10, x = 320, y = 120,
 })
 
-local joint = draw.physics.joint("spring", ball, anchor, {
+local joint = draw.physics.spring(ball, anchor, {
     rest = 40,        -- длина покоя (альтернатива — length)
-    stiffness = 120,  -- для spring до 10000; для distance/pin/rope/weld 0..1
+    stiffness = 120,  -- для spring до 10000; для distance/rope 0..1
     damping = 3,
     -- ax, ay, bx, by — локальные точки крепления на телах A и B
 })
 
--- rope стягивает только при растяжении; weld фиксирует точку и угол;
--- motor задаёт относительную угловую скорость (speed в градусах/с, torque — предел момента).
-local rope  = draw.physics.joint("rope",  ball, anchor, { length = 80 })
-local weld  = draw.physics.joint("weld",  ball, anchor, { angle = 0 })
-local motor = draw.physics.joint("motor", ball, anchor, { speed = 90, torque = 5000 })
+-- distance — пружина фиксированной длины (stiffness/damping 0..1);
+-- rope стягивает только при растяжении (stiffness < 1 — мягкое ограничение, 1 — жёсткое);
+-- weld жёстко фиксирует точку и угол; pin/prismatic/pinSlot — жёсткие шарниры,
+-- их damping 0..1 задаёт демпфирование мотора (force/torque — предел силы/момента);
+-- motor не создаёт якорь, а задаёт относительную угловую скорость
+-- (speed в градусах/с, torque — предел момента); неподдерживаемые stiffness/damping отклоняются.
+local rope  = draw.physics.rope(ball, anchor, { length = 80 })
+local weld  = draw.physics.weld(ball, anchor, { angle = 0 })
+local motor = draw.physics.motor(ball, anchor, { speed = 90, torque = 5000 })
+
+-- Призматический сустав: скольжение по оси x с ограничением 0..120.
+local slider = draw.physics.joint("prismatic", ball, anchor, {
+    axis = "x", min = 0, max = 120, speed = 30, force = 500,
+})
+-- pinSlot/groove: скольжение по оси и свободное вращение.
+local groove = draw.physics.joint("pinSlot", ball, anchor, {
+    axis = "y", min = -80, max = 80,
+})
+-- Для pin/prismatic/pinSlot: min/max включают лимиты (для pin — градусы),
+-- speed — целевая скорость (для pin — градусы/с, для prismatic — ед/с),
+-- force (или torque) — предел силы/момента мотора.
+local limited_pin = draw.physics.joint("pin", ball, anchor, {
+    min = -45, max = 45, speed = 90, torque = 2000,
+})
 
 draw.physics.jointRemove(joint)
 
@@ -1253,7 +1412,141 @@ local hit, hx, hy, nx, ny, t = draw.physics.raycast(320, 0, 320, 360)
 if hit then
     print(hit:id(), hx, hy, nx, ny, t)
 end
+
+-- все попадания по лучу, от ближнего к дальнему
+for _, item in ipairs(draw.physics.raycastAll(320, 0, 320, 360)) do
+    print(item.body:id(), item.x, item.y, item.t)
+end
+
+-- луч с одним отражением; length — общий бюджет пути
+local bounces = draw.physics.raycastReflect(320, 0, 1, 1, 500, 1)
+for _, item in ipairs(bounces) do
+    print(item.body:id(), item.x, item.y, item.t)
+end
 ```
+
+
+### Мягкие тела
+
+`draw.physics.softBody(spec)` создаёт деформируемое тело Rapier и возвращает userdata
+`SoftBody`. Поддерживаются `kind = "rope"`, `"disk"`, `"grid"` и `"polygon"`. Общие поля:
+`stiffness` (частота, по умолчанию `60`), `damping`, `linearDamping`, `gravityScale`, `mass`
+(масса частицы), `pinned`, `collision`, `friction`, `restitution`, `volumePreservation`,
+`volumeFactor`, `shapeMatching`, `selfContacts`, `color`, `width`, `filled`.
+
+`pinned` принимает `"start"`, `"end"`, `"both"`, `true`/`false` или таблицу индексов частиц
+(нумерация с `1`). Для `rope` также есть `pinStart`/`pinEnd`. Формы:
+
+- `rope`: `x1`, `y1`, `x2`, `y2`, `segments` (по умолчанию `16`).
+- `disk`: `x`, `y`, `radius`/`r`, `segments` (по умолчанию `24`).
+- `grid`: `x`, `y`, `width`, `height`, `nx`, `ny` (по умолчанию `6×6`).
+- `polygon`: `points` — таблица точек в формате `{x, y, ...}` или `{{x=, y=}, ...}`.
+
+```lua
+local rope = draw.physics.softBody({
+    kind = "rope", x1 = 320, y1 = 40, x2 = 320, y2 = 260,
+    segments = 24, pinned = "start", stiffness = 80, linearDamping = 1,
+})
+
+local cloth = draw.physics.softBody({
+    kind = "grid", x = 320, y = 160, width = 120, height = 90,
+    nx = 10, ny = 8, pinStart = true, stiffness = 40,
+    color = { 120, 200, 255 },
+})
+
+draw.physics.step(1 / 60)
+draw.physics.draw()
+
+-- particle() и setParticle() используют индексы с 1.
+local px, py = rope:particle(12)
+cloth:setParticle(5, 360, 100)
+print(rope:center())
+```
+
+| Метод `SoftBody` | Возврат | Описание |
+|---|---|---|
+| `body:id()` | number | Идентификатор. |
+| `body:alive()` | boolean | Тело ещё существует. |
+| `body:remove()` | boolean | Удаляет мягкое тело и его colliders. |
+| `body:wake()` | boolean | Будит мягкое тело. |
+| `body:center()` | `x, y` | Центр масс частиц. |
+| `body:particleCount()` | number | Число частиц. |
+| `body:particle(index)` | `x, y` | Позиция частицы, индекс с `1`. |
+| `body:setParticle(index, x, y)` | boolean | Телепортирует частицу. |
+| `body:volume()` | `volume, restVolume` | Текущий и rest-объём (площадь в 2D). |
+| `body:volumeFactor([value])` | number | Множитель целевого объёма. |
+
+`draw.physics.draw()` и `draw.physicsdraw()` рисуют мягкие тела заливкой (для `grid` — по
+треугольникам, для замкнутых `disk`/`polygon` — по контуру) и линиями границы.
+
+### Порошки и жидкости
+
+`draw.physics.particles(spec)` создаёт лёгкую систему частиц: песок и жидкости считаются
+точечными частицами с массой, а не отдельными Rapier-телами. Частицы взаимодействуют друг с
+другом через spatial hash и SPH-подобные силы, а с обычными телами — через запросы формы и
+импульсы. `powder(spec)` и `fluid(spec)` — короткие формы с принудительным `kind`.
+
+```lua
+draw.physics.world(0, 900)
+local floor = draw.physics.box(320, 330, 480, 24, { static = true })
+
+local sand = draw.physics.powder({
+    x = 320, y = 80, count = 300,
+    radius = 2, spacing = 4.2, mass = 1,
+    friction = 0.75, cohesion = 4,
+    color = { 210, 180, 120 },
+})
+
+local water = draw.physics.fluid({
+    x = 100, y = 60, count = 200,
+    radius = 2.5, spacing = 5, mass = 1,
+    viscosity = 0.9, pressure = 18,
+    color = { 90, 165, 255 },
+})
+
+draw.physics.step(1 / 60)
+draw.physics.draw()
+
+-- Управление системой:
+sand:emit(50, 320, 40)      -- добавить частиц в точке
+sand:setParticle(1, 300, 20)
+print(sand:count(), sand:kind(), sand:radius())
+print(water:particle(1))
+```
+
+Поля `spec`: `kind` (`"powder"` по умолчанию или `"fluid"`), `x`, `y`, `count`, `vx`, `vy`,
+`radius`, `spacing`, `smoothing`, `mass` (масса одной частицы), `pressure` (расталкивание
+жидкости), `viscosity`, `fluidity` (текучесть, `0..4`; выше — легче течёт), `friction`,
+`cohesion` (сцепление порошка), `damping`,
+`gravityScale`, `restitution`, `collision` (столкновения с телами), `coupling` (насколько
+сильно частицы толкают тела), `category`/`mask` (фильтры взаимодействия), `maxVelocity`
+(ограничение скорости частицы, `0` отключает), `maxParticles`, `color`.
+
+Поля сил (`draw.physics.field`) действуют и на частицы: например, `wind` уносит песок,
+`drag` тормозит жидкость, а `magnet` с отрицательной `strength` отталкивает частицы.
+`electric` и `magnetic` действуют только на тела с `charge`/`pole`, так как у частиц
+заряд и полюс равны нулю. Фильтры `category`/`mask` управляют и столкновениями частиц
+с телами, и откликом на поля; `p:filter(...)` меняет оба фильтра.
+`clear()` мира удаляет и частицы.
+
+| Метод `Particles` | Возврат | Описание |
+|---|---|---|
+| `p:id()`, `p:alive()` | number, boolean | Идентификатор и жизнь системы. |
+| `p:remove()` | boolean | Удаляет систему. |
+| `p:count()`, `p:clear()` | number, boolean | Число частиц; удалить частицы. |
+| `p:emit(count[, x, y, vx, vy])` | number | Добавляет частицы сеткой; возвращает новое число. |
+| `p:particle(index)` | `x, y, vx, vy, mass` | Индекс с `1`. |
+| `p:setParticle(index, x, y[, vx, vy])` | boolean | Телепортирует частицу. |
+| `p:kind([kind])` | string | `"powder"` или `"fluid"`. |
+| `p:radius([r])`, `p:viscosity([v])`, `p:fluidity([f])` | number | Параметры системы. |
+| `p:friction([f])` | number | Трение частиц. |
+| `p:cohesion([c])`, `p:gravityScale([s])` | number | Параметры системы. |
+| `p:pressure([p])`, `p:damping([d])` | number | Давление (жидкость) и демпфирование скорости. |
+| `p:coupling([c])`, `p:restitution([r])` | number | Передача импульса телам и упругость контакта. |
+| `p:collision([bool])` | boolean | Включает/выключает столкновения с телами. |
+| `p:filter([category, mask])` | `category, mask` | Фильтры столкновений с телами и полей сил. |
+| `p:maxVelocity([limit])` | number | Ограничение скорости частицы; `0` отключает. |
+| `p:color([color])` | `r, g, b, a` | Цвет частиц. |
 
 ## Звук
 

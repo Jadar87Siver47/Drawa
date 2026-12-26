@@ -226,13 +226,16 @@ fn branch_from_value(arena: &SharedArena, value: Value) -> mlua::Result<Option<B
         }));
     }
     if let Some(userdata) = value.as_userdata() {
-        let branch = userdata.borrow::<BranchHandle>()?.clone();
-        if !Rc::ptr_eq(&branch.arena, arena) {
-            return runtime("shader branch belongs to a different shader");
+        if let Ok(branch) = userdata.borrow::<BranchHandle>() {
+            let branch = branch.clone();
+            if !Rc::ptr_eq(&branch.arena, arena) {
+                return runtime("shader branch belongs to a different shader");
+            }
+            return Ok(Some(branch));
         }
-        return Ok(Some(branch));
+        return Ok(None);
     }
-    runtime("if else must be a function, s.elif/s.else, or nil")
+    Ok(None)
 }
 
 fn var_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
@@ -258,19 +261,80 @@ fn if_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
     let arena = arena.clone();
     make_fn(lua, move |lua, args| {
         let args: Vec<Value> = args.into_iter().collect();
-        if !(2..=3).contains(&args.len()) {
-            return runtime("if expects condition, body, [else]");
+        if args.len() < 2 {
+            return runtime("if expects condition and body");
         }
         let cond = bool_expr(lua, args[0].clone(), &arena, "if")?;
         let body = body_function(&args[1], "if")?;
         let then_body = run_body(&arena, &body)?;
-        let else_body = match args.get(2) {
-            Some(value) => match branch_from_value(&arena, value.clone())? {
+
+        let else_body = if args.len() == 2 {
+            Vec::new()
+        } else if args.len() == 3 {
+            match &args[2] {
+                Value::Function(func) => run_body(&arena, func)?,
+                value => match branch_from_value(&arena, value.clone())? {
+                    Some(branch) => branch_to_stmts(branch),
+                    None => Vec::new(),
+                },
+            }
+        } else {
+            // Chain form: (cond, body, cond2, body2, ..., [elseBody])
+            let mut index = 2usize;
+            let mut pending: Option<Expr> = None;
+            let mut current: Option<BranchHandle> = None;
+            while index < args.len() {
+                let value = args[index].clone();
+                index += 1;
+                if index == args.len()
+                    && let Value::Function(func) = &value
+                {
+                    let statements = run_body(&arena, func)?;
+                    let else_branch = BranchHandle {
+                        arena: arena.clone(),
+                        cond: None,
+                        body: statements,
+                        next: None,
+                    };
+                    current = Some(match current {
+                        Some(prev) => append_branch(prev, else_branch),
+                        None => else_branch,
+                    });
+                    break;
+                }
+                if pending.is_none() {
+                    if let Some(branch) = branch_from_value(&arena, value.clone())? {
+                        current = Some(match current {
+                            Some(prev) => append_branch(prev, branch),
+                            None => branch,
+                        });
+                    } else {
+                        pending = Some(bool_expr(lua, value, &arena, "if")?);
+                    }
+                } else {
+                    let func = body_function(&value, "if")?;
+                    let statements = run_body(&arena, &func)?;
+                    let branch = BranchHandle {
+                        arena: arena.clone(),
+                        cond: pending.take(),
+                        body: statements,
+                        next: None,
+                    };
+                    current = Some(match current {
+                        Some(prev) => append_branch(prev, branch),
+                        None => branch,
+                    });
+                }
+            }
+            if pending.is_some() {
+                return runtime("if chain is missing a body function");
+            }
+            match current {
                 Some(branch) => branch_to_stmts(branch),
                 None => Vec::new(),
-            },
-            None => Vec::new(),
+            }
         };
+
         arena.borrow_mut().push_stmt(Stmt::If {
             cond,
             then_body,
@@ -278,6 +342,15 @@ fn if_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
         });
         Ok(Value::Nil)
     })
+}
+
+fn append_branch(mut head: BranchHandle, tail: BranchHandle) -> BranchHandle {
+    let mut next_slot = &mut head.next;
+    while next_slot.is_some() {
+        next_slot = &mut next_slot.as_mut().unwrap().next;
+    }
+    *next_slot = Some(Box::new(tail));
+    head
 }
 
 fn elif_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
@@ -343,14 +416,23 @@ fn for_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
     make_fn(lua, move |lua, args| {
         let args: Vec<Value> = args.into_iter().collect();
         let (start_arg, stop_arg, step_arg, body_arg) = match args.as_slice() {
-            [start, stop, body] => (start.clone(), stop.clone(), None, body.clone()),
+            [stop, body] if body.as_function().is_some() => {
+                (Value::Number(0.0), stop.clone(), None, body.clone())
+            }
+            [start, stop, body] if body.as_function().is_some() => {
+                (start.clone(), stop.clone(), None, body.clone())
+            }
             [start, stop, step, body] => (
                 start.clone(),
                 stop.clone(),
                 Some(step.clone()),
                 body.clone(),
             ),
-            _ => return runtime("for expects start, stop, body or start, stop, step, body"),
+            _ => {
+                return runtime(
+                    "for expects (stop, body), (start, stop, body), or (start, stop, step, body)",
+                );
+            }
         };
         let start = scalar_expr(lua, start_arg, &arena, "for start")?;
         let stop = scalar_expr(lua, stop_arg, &arena, "for stop")?;
@@ -835,11 +917,11 @@ impl UserData for ShaderEnv {
                 "time" => builtin_value(lua, &this.arena, Builtin::Time),
                 "delta" => builtin_value(lua, &this.arena, Builtin::Delta),
                 "var" | "let" => var_value(lua, &this.arena),
-                "if" | "if_" => if_value(lua, &this.arena),
+                "if" | "if_" | "when" | "cond" => if_value(lua, &this.arena),
                 "elif" | "elseif" => elif_value(lua, &this.arena),
                 "else" | "else_" => else_value(lua, &this.arena),
-                "while" | "while_" => while_value(lua, &this.arena),
-                "for" | "for_" => for_value(lua, &this.arena),
+                "while" | "while_" | "loop_while" | "loopwhile" => while_value(lua, &this.arena),
+                "for" | "for_" | "loop" | "repeat_n" => for_value(lua, &this.arena),
                 "vec2" | "v2" => constructor_value(lua, &this.arena, Ty::Vec2),
                 "vec3" | "v3" => constructor_value(lua, &this.arena, Ty::Vec3),
                 "vec4" | "v4" => constructor_value(lua, &this.arena, Ty::Vec4),
@@ -953,11 +1035,11 @@ fn resolve_shader_name(
         "time" => builtin_value(lua, arena, Builtin::Time)?,
         "delta" => builtin_value(lua, arena, Builtin::Delta)?,
         "var" | "let" => var_value(lua, arena)?,
-        "if" | "if_" => if_value(lua, arena)?,
+        "if" | "if_" | "when" | "cond" => if_value(lua, arena)?,
         "elif" | "elseif" => elif_value(lua, arena)?,
         "else" | "else_" => else_value(lua, arena)?,
-        "while" | "while_" => while_value(lua, arena)?,
-        "for" | "for_" => for_value(lua, arena)?,
+        "while" | "while_" | "loop_while" | "loopwhile" => while_value(lua, arena)?,
+        "for" | "for_" | "loop" | "repeat_n" => for_value(lua, arena)?,
         "vec2" | "v2" => constructor_value(lua, arena, Ty::Vec2)?,
         "vec3" | "v3" => constructor_value(lua, arena, Ty::Vec3)?,
         "vec4" | "v4" => constructor_value(lua, arena, Ty::Vec4)?,
@@ -1108,6 +1190,93 @@ pub fn compile_shader(lua: &Lua, name: String, spec: Table) -> mlua::Result<Shad
     let arena_for_env = arena.clone();
     let slots_for_env = slots.clone();
     let textures_for_env = texture_slots.clone();
+    for key in [
+        "uv",
+        "pixel",
+        "resolution",
+        "time",
+        "delta",
+        "var",
+        "let",
+        "when",
+        "cond",
+        "loop",
+        "loop_while",
+        "loopwhile",
+        "repeat_n",
+        "vec2",
+        "vec3",
+        "vec4",
+        "v2",
+        "v3",
+        "v4",
+        "tex",
+        "sample",
+        "texlinear",
+        "samplelinear",
+        "sin",
+        "cos",
+        "tan",
+        "atan",
+        "atan2",
+        "abs",
+        "sign",
+        "floor",
+        "ceil",
+        "fract",
+        "sqrt",
+        "exp",
+        "log",
+        "pow",
+        "min",
+        "max",
+        "clamp",
+        "mix",
+        "lerp",
+        "smoothstep",
+        "step",
+        "dot",
+        "cross",
+        "length",
+        "len",
+        "distance",
+        "normalize",
+        "reflect",
+        "sat",
+        "saturate",
+        "eq",
+        "ne",
+        "lt",
+        "lte",
+        "gt",
+        "gte",
+        "select",
+        "sel",
+        "sum",
+        "range",
+        "sdfcircle",
+        "sdfbox",
+        "sdfroundbox",
+        "sdfsegment",
+        "sdfcapsule",
+        "sdfring",
+        "sdfellipse",
+        "sdftriangle",
+        "sdfhexagon",
+        "sdfstar",
+        "sdfrhombus",
+        "smin",
+        "smax",
+        "sdffill",
+        "sdfoutline",
+    ] {
+        if let Some(value) =
+            resolve_shader_name(lua, &arena_for_env, &slots_for_env, &textures_for_env, key)?
+        {
+            env_table.set(key, value)?;
+        }
+    }
+    // Lua-like names without underscores in shader env (keywords can't be used as globals in source).
     let meta = lua.create_table()?;
     meta.set(
         "__index",

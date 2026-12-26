@@ -30,6 +30,7 @@
 - [Частицы и tween](#частицы-и-tween)
 - [Физика](#физика)
   - [Как прочитать контакты](#как-прочитать-контакты)
+  - [Порошки и жидкости](#порошки-и-жидкости)
 - [Звук](#звук)
 - [Шейдеры](#шейдеры)
 - [Терминал](#терминал)
@@ -489,19 +490,19 @@ draw.circle(x, 100, 10, {255, 100, 50})
 -- До цикла:
 draw.palette("ball", 255, 120, 40)
 draw.physics.world(0, 900)             -- гравитация направлена вниз
-local ball = draw.physics.body {
-    shape = "circle", x = 100, y = 40, radius = 12,
-    mass = 1, color = "ball",
-}
-local floor = draw.physics.body {
-    shape = "box", x = 160, y = 220, width = 300, height = 20,
-    type = "static", color = "ball",
-}
+local ball = draw.physics.circle(100, 40, 12, { mass = 1, color = "ball" })
+local floor = draw.physics.box(160, 220, 300, 20, { static = true })
 -- В цикле:
 if draw.keypress("space") then ball:applyImpulse(0, -200) end
 local contactCount = draw.physics.step(dt)
 draw.physics.draw()
 ```
+
+Короткие конструкторы принимают позиционные координаты/размеры и таблицу параметров:
+`circle(x, y, r, opts)`, `box(x, y, w, h, opts)`, `capsule(x, y, r, h, opts)`,
+`polygon(x, y, points, opts)`, `edge(x1, y1, x2, y2, opts)`. Алиасы: `rect`/`rectangle`,
+`poly`, `line`/`segment`. В `opts` можно писать `static = true` или `kinematic = true` вместо
+`type = "..."`. Любая из функций также принимает одну таблицу параметров.
 
 ### Как прочитать контакты
 
@@ -532,23 +533,65 @@ Callback вызывается при `step`, поэтому не вызывай�
 
 | Команда / метод | Действие |
 |---|---|
-| `draw.physics.world([gx, gy])` | Установить или узнать гравитацию. |
+| `draw.physics.world([gx, gy])` / `gravity(...)` | Установить или узнать гравитацию. |
 | `draw.physics.body(spec) -> Body` | Создать тело по таблице параметров. Цвет тела — имя зарегистрированного цвета. |
+| `draw.physics.circle(...)`, `box(...)`, `capsule(...)`, `polygon(...)`, `edge(...)` | Короткие конструкторы тел. |
+| `draw.physics.spring(a, b, [opts])` и аналоги | Короткая запись `joint("spring", ...)`, `rope`, `pin`, `weld`, `motor` и др. |
 | `body:position()` / `body:velocity()` | Получить положение `x, y, angle` / скорость `vx, vy, omega`. |
 | `body:setPosition(x, y, [angle])` / `body:setVelocity(vx, vy, [omega])` | Изменить положение / скорость. |
 | `body:applyForce(fx, fy)` | Добавить силу до следующего шага. |
-| `body:applyImpulse(ix, iy)` | Сразу изменить скорость импульсом. |
+| `body:applyImpulse(ix, iy)` / `body:applyAngularImpulse(i)` | Сразу изменить скорость / `omega`. |
+| `body:linearDamping([v])` / `body:angularDamping([v])` | Линейное / угловое демпфирование. |
+| `body:friction([v])` / `body:restitution([v])` | Трение и упругость collider без пересоздания тела. |
+| `body:sensor([enabled])` | Включить / выключить sensor. |
 | `body:id()` / `body:alive()` / `body:remove()` | Получить id, проверить существование, удалить тело. |
 | `body:draw([color])` / `draw.physics.draw([color])` | Нарисовать одно тело / все тела. |
 | `draw.physics.callback(fn)` | Вызывать функцию при контактах; `nil` отключает callback. |
 | `draw.physics.raycast(x1, y1, x2, y2, [category], [mask])` | Найти первое пересечение луча с телом; возвращает тело и данные попадания либо `nil`. |
-| `draw.physics.joint(kind, a, b, [options])` | Соединить два тела; тип `"distance"`, `"spring"` или `"pin"`. |
-| `draw.physics.jointRemove(id)` / `draw.physics.clear()` | Удалить соединение / очистить мир. |
+| `draw.physics.joint(kind, a, b, [options])` | Соединить два тела; тип `"distance"`, `"spring"`, `"pin"`, `"prismatic"`, `"pinSlot"`, `"rope"`, `"weld"` или `"motor"`. `stiffness`/`damping` поддерживаются для `spring`, `distance`, `rope`, а для `pin`/`prismatic`/`pinSlot` доступен `damping` мотора; для остальных типов эти опции отклоняются. |
+| `draw.physics.jointRemove(id)` / `draw.physics.clear()` | Удалить соединение / очистить мир (`clear` сохраняет гравитацию, автосон и `breakdown`). |
 | `draw.physics.bodyCount()` / `draw.physics.jointCount()` | Получить количество тел / соединений. |
+| `draw.physics.particles(spec)` / `powder(spec)` / `fluid(spec)` | Создать систему частиц песка или жидкости. |
+| `draw.physics.particlesCount()` / `particleSystemCount()` | Получить число частиц / систем. |
+| `draw.physics.particlesRemove(sys_or_id)` / `particlesClear()` | Удалить систему / очистить все частицы. |
 
 Большинство методов `Body` также доступны как `draw.physics.position(body)`,
 `draw.physics.applyImpulse(body, ...)` и т. д. Поля тел, фильтры, контакты и соединения
 подробно перечислены [в README](../README.md#физика).
+
+### Порошки и жидкости
+
+`draw.physics.particles(spec)` создаёт дешёвую систему точечных частиц: песок и жидкость
+взаимодействуют друг с другом и с обычными телами, но не являются отдельными rigid body.
+`draw.physics.powder(spec)` и `draw.physics.fluid(spec)` принудительно задают `kind`.
+
+```lua
+local sand = draw.physics.powder({
+    x = 320, y = 80, count = 300, radius = 2, spacing = 4.2,
+    friction = 0.75, cohesion = 4, color = { 210, 180, 120 },
+})
+local water = draw.physics.fluid({
+    x = 100, y = 60, count = 200, radius = 2.5, spacing = 5,
+    viscosity = 0.9, pressure = 18, color = { 90, 165, 255 },
+})
+
+sand:emit(50, 320, 40)
+print(sand:count(), sand:kind())
+print(water:particle(1)) -- x, y, vx, vy, mass
+draw.physics.draw()
+```
+
+Основные поля: `x`, `y`, `count`, `radius`, `spacing`, `smoothing`, `mass`, `pressure`,
+`viscosity`, `fluidity`, `friction`, `cohesion`, `damping`, `gravityScale`, `restitution`, `collision`,
+`coupling`, `category`, `mask`, `maxVelocity`, `maxParticles`, `color`. Методы `Particles`: `count`,
+`clear`, `emit`, `particle`, `setParticle`, `kind`, `radius`, `viscosity`, `fluidity`, `friction`,
+`cohesion`, `gravityScale`, `pressure`, `damping`, `coupling`, `restitution`, `collision`,
+`filter`, `maxVelocity`, `color`, `remove`.
+
+Поля сил (`wind`, `drag`, `magnet`, `vortex`, `buoyancy`) действуют и на частицы;
+`electric` и `magnetic` влияют только на тела с `charge`/`pole`. Фильтры
+`category`/`mask` и `p:filter(...)` управляют и столкновениями частиц с телами,
+и откликом на поля. Подробные таблицы — [в README](../README.md#порошки-и-жидкости).
 
 ## Звук
 
