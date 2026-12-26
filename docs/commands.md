@@ -583,15 +583,16 @@ draw.physics.draw()
 
 Основные поля: `x`, `y`, `count`, `radius`, `spacing`, `smoothing`, `mass`, `pressure`,
 `viscosity`, `fluidity`, `friction`, `cohesion`, `damping`, `gravityScale`, `restitution`, `collision`,
-`coupling`, `category`, `mask`, `maxVelocity`, `maxParticles`, `color`. Методы `Particles`: `count`,
-`clear`, `emit`, `particle`, `setParticle`, `kind`, `radius`, `viscosity`, `fluidity`, `friction`,
-`cohesion`, `gravityScale`, `pressure`, `damping`, `coupling`, `restitution`, `collision`,
-`filter`, `maxVelocity`, `color`, `remove`.
+`coupling`, `charge`, `pole` (`magneticPole`), `category`, `mask`, `maxVelocity`, `maxParticles`, `color`.
+Методы `Particles`: `count`, `clear`, `emit`, `particle`, `setParticle`, `kind`, `radius`,
+`viscosity`, `fluidity`, `friction`, `cohesion`, `gravityScale`, `pressure`, `damping`, `coupling`,
+`restitution`, `collision`, `charge`, `pole`, `filter`, `maxVelocity`, `color`, `remove`.
 
 Поля сил (`wind`, `drag`, `magnet`, `vortex`, `buoyancy`) действуют и на частицы;
-`electric` и `magnetic` влияют только на тела с `charge`/`pole`. Фильтры
+`electric` и `magnetic` используют `charge`/`pole` систем частиц. Фильтры
 `category`/`mask` и `p:filter(...)` управляют и столкновениями частиц с телами,
-и откликом на поля. Подробные таблицы — [в README](../README.md#порошки-и-жидкости).
+и откликом на поля. Быстрые частицы не проходят сквозь тонкие стенки благодаря swept-проверке.
+Подробные таблицы — [в README](../README.md#порошки-и-жидкости).
 
 ## Звук
 
@@ -631,11 +632,42 @@ draw.stop()
 
 ## Шейдеры
 
-Шейдер применяется к уже нарисованному кадру. Lua-функция `frag` строит выражение при
-создании шейдера, а не выполняется Lua-интерпретатором для каждого пикселя.
+Шейдер применяется к уже нарисованному кадру. Lua-код строит выражение при создании шейдера,
+а не выполняется Lua-интерпретатором для каждого пикселя. Проще всего передать обычный Lua:
 
 ```lua
--- До цикла:
+draw.shader.new("plain", [[
+    local c = tex(uv)
+    local i = 0
+    if uv.x < 0.5 and uv.y >= 0.2 then
+        c += vec4(1, 0, 0, 0)
+    elseif not (uv.x > 0.8) or uv.y ~= 0.0 then
+        c += vec4(0, 1, 0, 0)
+    else
+        c += vec4(0, 0, 1, 0)
+    end
+    while i < 3 do
+        i += 1
+    end
+    repeat
+        i -= 1
+    until i <= 0
+    for n = 2, 0, -0.5 do
+        c += vec4(n * 0.01, 0, 0, 0)
+    end
+    return c
+]])
+draw.shader.use("plain")
+```
+
+Работают `if/elseif/else`, `while`, `repeat/until`, числовой `for` (в том числе с
+отрицательным шагом), `< <= > >= == ~=`, `and/or/not`, `+= -= *= /= %=`, `local`,
+присваивания и `return`; доступны global-имена и `s.*`/`u.*`. Результат компилируется
+в настоящие GLSL-конструкции без потери производительности. Строка с `#version`
+берётся как raw GLSL.
+
+```
+-- С uniform и DSL-функцией:
 local fade = draw.shader.new("fade", {
     uniforms = { amount = 0.5 },
     frag = function(s, u)
@@ -649,8 +681,8 @@ fade:setParam("amount", 0.8)
 -- Для отключения: draw.shader.use(nil)
 ```
 
-`draw.shader.new(name, spec)` создаёт шейдер; `get(name)` ищет его, `source(name)` возвращает
-сгенерированный код, `param` / `params` меняют uniform, `use` выбирает эффект,
+`draw.shader.new(name, source_or_spec)` создаёт шейдер; `get(name)` ищет его, `source(name)`
+возвращает сгенерированный код, `param` / `params` меняют uniform, `use` выбирает эффект,
 `postFx` задаёт цепочку, `remove` удаляет шейдер. У объекта есть аналогичные методы
 `:source()`, `:setParam()`, `:setParams()`, `:use()`, `:remove()` и `:name()`.
 Подробности DSL, типы выражений и пример цепочки — [в README](../README.md#шейдеры-и-постобработка).

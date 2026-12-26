@@ -117,8 +117,30 @@ d.shader.new("bloom", {
     end,
 })
 
+d.shader.new("lua_tint", {
+    uniforms = { pulse = 0.05 },
+    frag = [[
+        local c = s.tex(s.uv)
+        local n = 2
+        if uv.x < 0.5 and uv.y < 0.5 then
+            c += vec4(u.pulse, 0, 0, 0)
+        elseif uv.x > 0.75 or uv.y > 0.75 then
+            c += vec4(0, 0, pulse, 0)
+        else
+            c += vec4(0, pulse * 0.4, 0, 0)
+        end
+        repeat
+            n -= 1
+        until n <= 0
+        for k = 2, 0, -0.5 do
+            c += vec4(0.002 * k, 0, 0, 0)
+        end
+        return c
+    ]],
+})
+
 local post_mode = 0
-local post_sets = { {}, { "crt" }, { "crt", "bloom" }, { "bloom" } }
+local post_sets = { {}, { "crt" }, { "crt", "bloom" }, { "bloom" }, { "lua_tint" } }
 
 local function apply_post()
     local set = post_sets[post_mode + 1]

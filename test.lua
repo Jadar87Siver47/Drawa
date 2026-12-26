@@ -51,6 +51,72 @@ local function run(name, fn)
     end
 end
 
+run("shader lua syntax", function()
+    local sh = d.shader.new("lua_syntax", [[
+        local c = v4(0, 0, 0, 1)
+        local i = 0
+        if uv.x < 0.5 and uv.y >= 0.2 then
+            c = v4(1, 0, 0, 1)
+        elseif not (uv.x > 0.8) or uv.y ~= 0.0 then
+            c = v4(0, 1, 0, 1)
+        else
+            c = v4(0, 0, 1, 1)
+        end
+        while i < 3 do
+            i = i + 1
+        end
+        for n = 0, 2, 0.5 do
+            c = c + v4(n * 0.01, 0, 0, 0)
+        end
+        return c
+    ]])
+    local src = sh:source()
+    check(src:find("#version 450", 1, true) ~= nil, "missing version")
+    check(src:find("if (", 1, true) ~= nil, "missing if")
+    check(src:find("&&", 1, true) ~= nil, "missing and")
+    check(src:find("||", 1, true) ~= nil, "missing or")
+    check(src:find("} else {", 1, true) ~= nil, "missing else")
+    check(src:find("for (float ", 1, true) ~= nil, "missing for")
+    check(src:find("while (", 1, true) ~= nil, "missing while")
+    local spec = d.shader.new("lua_spec", {
+        frag = [[
+            if uv.x < 0.5 then
+                return v3(1, 0, 0)
+            else
+                return v3(0, 0, 1)
+            end
+        ]],
+    })
+    check(spec:source():find("out_color = ", 1, true) ~= nil, "missing output")
+    sh:remove()
+    spec:remove()
+end)
+
+run("shader lua syntax modern", function()
+    local sh = d.shader.new("lua_modern", {
+        uniforms = { tint = { 1, 0.5, 0.25 } },
+        frag = [[
+            local c = s.tex(s.uv)
+            c += vec4(u.tint, 0)
+            local n = 3
+            n %= 4
+            repeat
+                n -= 1
+            until n <= 0
+            for k = 3, 0, -1 do
+                c *= vec4(1.0 + 0.01 * k, 1, 1, 1)
+            end
+            return c
+        ]],
+    })
+    local src = sh:source()
+    check(src:find("> 0.0;", 1, true) ~= nil, "missing descending for")
+    check(src:find("while (", 1, true) ~= nil, "missing repeat")
+    check(src:find("mod(", 1, true) ~= nil, "missing modulo")
+    check(src:find("p_0", 1, true) ~= nil, "missing uniform")
+    sh:remove()
+end)
+
 run("api surface", function()
     local names = {
         "world", "gravity", "clear", "step", "draw", "sleeping", "body", "circle", "box",
@@ -514,7 +580,21 @@ run("force fields", function()
     steps(1)
     x, y = charged:position()
     check(x < -0.1 and math.abs(y) < 0.01)
-    check(electric:remove())
+    local charged_dust = d.physics.particles({
+        kind = "powder", x = 0, y = 0, count = 1, radius = 1,
+        collision = false, gravityScale = 0, damping = 0,
+        pressure = 0, viscosity = 0, cohesion = 0, charge = 1,
+    })
+    check(charged_dust:charge() == 1)
+    steps(1)
+    local _, _, edx = charged_dust:particle(1)
+    check(edx < -0.1, "electric particle: " .. tostring(edx))
+    check(charged_dust:charge(-1) == -1)
+    charged_dust:setParticle(1, 0, 0, 0, 0)
+    steps(1)
+    _, _, edx = charged_dust:particle(1)
+    check(edx > 0.1, "electric particle reversed: " .. tostring(edx))
+    check(charged_dust:remove() and charged:remove() and electric:remove())
 
     local magnetic = d.physics.field({
         kind = "magnetic", x = 100, y = 0, radius = 200,
@@ -526,7 +606,16 @@ run("force fields", function()
     steps(1)
     x, y = magnet:position()
     check(x < -0.1 and math.abs(y) < 0.01)
-    check(magnetic:remove())
+    local polarized = d.physics.particles({
+        kind = "powder", x = 0, y = 0, count = 1, radius = 1,
+        collision = false, gravityScale = 0, damping = 0,
+        pressure = 0, viscosity = 0, cohesion = 0, magneticPole = 1,
+    })
+    check(polarized:pole() == 1 and polarized:pole(-1) == -1)
+    steps(1)
+    local _, _, mdx = polarized:particle(1)
+    check(mdx > 0.1, "magnetic particle: " .. tostring(mdx))
+    check(polarized:remove() and magnet:remove() and magnetic:remove())
 
     local clear_field = d.physics.field({
         kind = "wind", x = 0, y = 0, radius = 20, strength = 1,
@@ -760,6 +849,27 @@ run("particles and fluids", function()
     _, gy = grits:particle(1)
     check(gy > 1, "particle-wall filter: " .. tostring(gy))
     check(grits:remove() and wall:remove())
+
+    local thin = d.physics.body({
+        shape = "box", width = 2, height = 400, x = 300, y = 0,
+        type = "static", category = 8, mask = 8,
+    })
+    local fast = d.physics.particles({
+        kind = "powder", x = 100, y = 0, count = 1, radius = 2,
+        gravityScale = 0, pressure = 0, viscosity = 0, cohesion = 0,
+        damping = 0, restitution = 0, collision = true,
+        category = 8, mask = 8, maxVelocity = 0,
+    })
+    fast:setParticle(1, 100, 0, 3000, 0)
+    steps(4)
+    local fx, _, fvx = fast:particle(1)
+    check(fx < 299 and fvx <= 0, "swept wall: " .. tostring(fx))
+    fast:filter(16, 16)
+    fast:setParticle(1, 100, 0, 3000, 0)
+    steps(8)
+    fx, _, fvx = fast:particle(1)
+    check(fx > 301 and fvx > 0, "swept filter: " .. tostring(fx))
+    check(fast:remove() and thin:remove())
 end)
 
 run("stats and reset", function()

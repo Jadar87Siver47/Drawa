@@ -115,6 +115,8 @@ pub enum BinaryOp {
     Le,
     Gt,
     Ge,
+    And,
+    Or,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +330,17 @@ impl Arena {
                         } else {
                             Err(format!(
                                 "comparison requires scalars, got {} and {}",
+                                ta.glsl(),
+                                tb.glsl()
+                            ))
+                        }
+                    }
+                    BinaryOp::And | BinaryOp::Or => {
+                        if ta == Ty::Bool && tb == Ty::Bool {
+                            Ok(Ty::Bool)
+                        } else {
+                            Err(format!(
+                                "logical operator requires bool, got {} and {}",
                                 ta.glsl(),
                                 tb.glsl()
                             ))
@@ -581,6 +594,8 @@ impl BinaryOp {
             BinaryOp::Le => "<=",
             BinaryOp::Gt => ">",
             BinaryOp::Ge => ">=",
+            BinaryOp::And => "&&",
+            BinaryOp::Or => "||",
         }
     }
 }

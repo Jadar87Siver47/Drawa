@@ -3,8 +3,8 @@
 **Drawa** — Lua-модуль на Rust для небольших 2D-программ, демо и игр. Он открывает окно,
 рисует пиксели, линии, фигуры, текст и спрайты, принимает ввод с клавиатуры, мыши и геймпада,
 проигрывает звук и музыку, содержит встроенную физику, canvas, tilemap, частицы и tween-анимации.
-Постобработка описывается fragment shader'ом на Shadran (Lua DSL): Drawa проверяет типы выражений
-и генерирует GLSL 450 для `wgpu`.
+Постобработка описывается fragment shader'ом на Shadran (обычный Lua или Lua DSL): Drawa проверяет
+типы выражений и генерирует GLSL 450 для `wgpu`.
 
 > Проект в активной разработке: API расширяется. Всегда актуальный список команд доступен из
 > Lua через `draw.help()`, а справку по модулю — через `draw.help("physics")`, `draw.help("shader")`,
@@ -843,19 +843,56 @@ while true do
 end
 ```
 
-Сравнения нельзя записывать обычными операторами Lua: `==` вернёт обычный `boolean`, а `<`
-вызовет ошибку сравнения userdata. Используйте `s.eq`, `s.ne`, `s.lt`, `s.lte`, `s.gt`, `s.gte`,
-а для выбора — `s.select`.
+### Управление в Shadran: обычный Lua
 
-### Управление в Shadran
+Нулевой порог входа: `draw.shader.new(name, source)` принимает строку Lua-кода и один раз при
+создании транспилирует её в тот же Shadran IR → GLSL 450. Работают `if/elseif/else`, `while`,
+`repeat/until`, числовой `for` (в том числе с отрицательным шагом), операторы
+`< <= > >= == ~=`, `and/or/not`, `+= -= *= /= %=`, `local`, присваивания и `return`.
+Глобальные имена (`uv`, `tex`, `v4`, имена `uniforms`) можно смешивать с `s.*` и `u.*`:
 
-Условия, ветвления и циклы строятся функциями DSL и компилируются в настоящие GLSL-конструкции.
-Переменные создаются через `var(value)` (или `s.var`) и меняются методом `:set(expr)`.
-`if/else/while/for` — зарезервированные слова Lua, поэтому для точки есть безопасные имена:
-`s.when`, `s.loop_while`, `s.loop` (а также `s["if"]` / старые `s.if_`).
+```lua
+draw.shader.new("plain", {
+    uniforms = { tint = { 1, 0.5, 0.25 } },
+    frag = [[
+        local c = s.tex(uv)
+        c += vec4(u.tint, 0)
+        local i = 0
+        if uv.x < 0.5 and uv.y >= 0.2 then
+            c += v4(1, 0, 0, 0)
+        elseif not (uv.x > 0.8) or uv.y ~= 0.0 then
+            c += v4(0, 1, 0, 0)
+        else
+            c += v4(0, 0, 1, 0)
+        end
+        while i < 3 do
+            i += 1
+        end
+        repeat
+            i -= 1
+        until i <= 0
+        for n = 4, 0, -0.5 do
+            c += v4(n * 0.01, 0, 0, 0)
+        end
+        return c
+    ]],
+})
+```
 
-Внутри `frag` доступны глобальные имена DSL (`when`, `loop`, `uv`, `v4`, `lt`, ...), поэтому
-можно писать почти как обычный Lua-код:
+Ограничения транспайлера: `for ... in`, `break`, несколько переменных в
+`local`/присваивании/return, изменение счётчика цикла и mutable `local` без начального
+значения не поддерживаются. Строка, начинающаяся с `#version`, передаётся как raw GLSL
+без транспайлинга.
+
+### Управление в Shadran: DSL-функция
+
+В `function(s, u)` сравнения обычными операторами Lua писать нельзя (`==` вернёт `boolean`,
+`<` вызовет ошибку сравнения userdata): используйте `s.eq`, `s.ne`, `s.lt`, `s.lte`, `s.gt`,
+`s.gte` и `s.select`. Переменные создаются через `var(value)` (или `s.var`) и меняются
+методом `:set(expr)`. Для точки есть безопасные имена `s.when`, `s.loop_while`, `s.loop`
+(а также `s["if"]` / старые `s.if_`).
+
+Внутри `frag` доступны глобальные имена DSL (`when`, `loop`, `uv`, `v4`, `lt`, ...):
 
 ```lua
 frag = function()
@@ -971,8 +1008,9 @@ draw.shader.postFx("bloom")            -- один эффект
 draw.shader.postFx(nil)                -- выключить
 ```
 
-- `draw.shader.new(name, spec) -> shader`; обязательные поля: `frag` (функция Shadran);
-  необязательные: `uniforms` и `textures`.
+- `draw.shader.new(name, source_or_spec) -> shader`; строка — Lua-код Shadran (или raw GLSL
+  с `#version`), таблица — `frag` (функция Shadran или Lua-строка), необязательные `uniforms`
+  и `textures`.
 - `draw.shader.get(name) -> shader | nil`, `draw.shader.source(name)`, `draw.shader.param(...)`,
   `draw.shader.params(...)`, `draw.shader.remove(name)`, `draw.shader.use([name])`,
   `draw.shader.postFx([name | list | nil]) -> count`, `draw.shader.postFxCount()`,
@@ -1519,15 +1557,17 @@ print(water:particle(1))
 жидкости), `viscosity`, `fluidity` (текучесть, `0..4`; выше — легче течёт), `friction`,
 `cohesion` (сцепление порошка), `damping`,
 `gravityScale`, `restitution`, `collision` (столкновения с телами), `coupling` (насколько
-сильно частицы толкают тела), `category`/`mask` (фильтры взаимодействия), `maxVelocity`
+сильно частицы толкают тела), `charge`/`pole` (алиас `magneticPole`; заряд и магнитный полюс
+для полей `electric`/`magnetic`), `category`/`mask` (фильтры взаимодействия), `maxVelocity`
 (ограничение скорости частицы, `0` отключает), `maxParticles`, `color`.
 
 Поля сил (`draw.physics.field`) действуют и на частицы: например, `wind` уносит песок,
-`drag` тормозит жидкость, а `magnet` с отрицательной `strength` отталкивает частицы.
-`electric` и `magnetic` действуют только на тела с `charge`/`pole`, так как у частиц
-заряд и полюс равны нулю. Фильтры `category`/`mask` управляют и столкновениями частиц
-с телами, и откликом на поля; `p:filter(...)` меняет оба фильтра.
-`clear()` мира удаляет и частицы.
+`drag` тормозит жидкость, `magnet` с отрицательной `strength` отталкивает частицы,
+а `electric`/`magnetic` используют `charge`/`pole` системы. Фильтры `category`/`mask`
+управляют и столкновениями частиц с телами, и откликом на поля; `p:filter(...)` меняет оба
+фильтра. Быстрые частицы не проходят сквозь тонкие стенки: при движении больше половины
+радиуса за подшаг используется непрерывная проверка (swept ball cast, до 8 подшагов на
+шаг физики). `clear()` мира удаляет и частицы.
 
 | Метод `Particles` | Возврат | Описание |
 |---|---|---|
@@ -1544,6 +1584,7 @@ print(water:particle(1))
 | `p:pressure([p])`, `p:damping([d])` | number | Давление (жидкость) и демпфирование скорости. |
 | `p:coupling([c])`, `p:restitution([r])` | number | Передача импульса телам и упругость контакта. |
 | `p:collision([bool])` | boolean | Включает/выключает столкновения с телами. |
+| `p:charge([v])` / `p:pole([v])` | number | Заряд / магнитный полюс системы для `electric`/`magnetic` (`-1e12..1e12`). |
 | `p:filter([category, mask])` | `category, mask` | Фильтры столкновений с телами и полей сил. |
 | `p:maxVelocity([limit])` | number | Ограничение скорости частицы; `0` отключает. |
 | `p:color([color])` | `r, g, b, a` | Цвет частиц. |

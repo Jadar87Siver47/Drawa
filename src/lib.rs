@@ -498,18 +498,31 @@ draw.term.physics([scale], [color], [symbol])"#,
     ),
     (
         "shader",
-        r#"Shadran (Lua DSL, GLSL 450):
-  local x = var(0)                   -- или s.var(0)
-  x:set(expr)
-  when(cond, function() ... end,     -- или s.when / s["if"]
-       cond2, function() ... end,
-       function() ... end)           -- else
-  loop_while(cond, function() ... end)
-  loop(stop, function(i) ... end)    -- также (start, stop[, step], body)
-  также работают старые имена: s.if_/s.else_/s.while_/s.for_ и скобки
+        r#"Shadran (обычный Lua → GLSL 450, нулевой порог входа):
+  draw.shader.new(name, [[
+      local c = v4(0, 0, 0, 1)
+      if uv.x < 0.5 and uv.y >= 0.2 then
+          c = v4(1, 0, 0, 1)
+      elseif not (uv.x > 0.8) or uv.y ~= 0.0 then
+          c = v4(0, 1, 0, 1)
+      else
+          c = v4(0, 0, 1, 1)
+      end
+      while i < 3 do i += 1 end
+      repeat i -= 1 until i <= 0
+      for n = 0, 4, 0.5 do c += v4(n * 0.01, 0, 0, 0) end
+      return c
+  ]])
+  Работают if/elseif/else, while, repeat/until, числовой for (шаг может быть
+  отрицательным), < <= > >= == ~=, and/or/not, += -= *= /= %=, локальные
+  переменные и return; транспайлинг один раз при создании.
+  Доступны и глобальные имена (uv, tex, v4, tint), и префиксы s.*/u.*.
+  Строка, начинающаяся с #version, берётся как raw GLSL; spec.frag — функция
+  или строка. В function-форме доступен DSL: var, :set, when, loop_while,
+  loop, lt/lte/gt/gte/eq/ne, and_/or_/not_, s.if_/s.else_/s.while_/s.for_.
 
 Модуль:
-  draw.shader.new(name, spec) -> shader
+  draw.shader.new(name, source_or_spec) -> shader
   draw.shader.get(name) -> shader | nil
   draw.shader.source(name)
   draw.shader.param(name, uniform, x[, y[, z[, w]]])
@@ -691,13 +704,15 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
   spec: kind, x, y, count, radius, spacing, smoothing, mass,
         pressure (fluid), viscosity, fluidity, friction,
         cohesion (powder), damping, gravityScale, restitution, collision, coupling,
+        charge, pole (alias magneticPole),
         category, mask, maxVelocity, maxParticles, color
   particles: powder and fluid use SPH-like pressure, viscosity, cohesion
-  particles collide with bodies by category/mask; coupling controls push transferred to bodies
-  force fields (magnet, wind, drag, buoyancy, vortex) also act on particles
-  electric/magnetic fields affect only bodies with charge/pole
+  particles collide with bodies by category/mask; swept CCD stops fast particles tunneling
+  coupling controls push transferred to bodies
+  force fields act on particles; electric uses charge, magnetic uses pole
   p:filter([category, mask]); p:maxVelocity([limit]); p:pressure([v])
   p:damping([v]); p:coupling([v]); p:restitution([v]); p:collision([bool])
+  p:charge([v]); p:pole([v])
 
 Body userdata:
   body:id(); body:alive(); body:position(); body:velocity()
@@ -1770,6 +1785,34 @@ impl UserData for ParticleSystemUserData {
                 system.collision = value;
             }
             Ok(system.collision)
+        });
+        methods.add_method("charge", |_, this, charge: Option<f64>| {
+            let mut draw = this.state.borrow_mut();
+            let system = draw.physics.particle_system_mut(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            if let Some(charge) = charge {
+                let charge = finite_number(charge, "charge must be finite")?;
+                if charge.abs() > 1_000_000_000_000.0 {
+                    return runtime("charge must be within -1e12..1e12");
+                }
+                system.charge = charge;
+            }
+            Ok(system.charge)
+        });
+        methods.add_method("pole", |_, this, pole: Option<f64>| {
+            let mut draw = this.state.borrow_mut();
+            let system = draw.physics.particle_system_mut(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            if let Some(pole) = pole {
+                let pole = finite_number(pole, "magnetic pole must be finite")?;
+                if pole.abs() > 1_000_000_000_000.0 {
+                    return runtime("magnetic pole must be within -1e12..1e12");
+                }
+                system.pole = pole;
+            }
+            Ok(system.pole)
         });
         methods.add_method("color", |_, this, value: Option<Value>| {
             let mut draw = this.state.borrow_mut();
@@ -6757,6 +6800,22 @@ fn parse_particle_system(draw: &Draw, table: &Table) -> mlua::Result<ParticleSys
         )?,
         "particle max velocity must be finite",
     )?;
+    let charge = finite_number(field_number(table, "charge", 0.0)?, "charge must be finite")?;
+    let pole = finite_number(
+        field_number(
+            table,
+            "pole",
+            field_number(
+                table,
+                "magneticPole",
+                field_number(table, "magneticpole", 0.0)?,
+            )?,
+        )?,
+        "magnetic pole must be finite",
+    )?;
+    if charge.abs() > 1_000_000_000_000.0 || pole.abs() > 1_000_000_000_000.0 {
+        return runtime("charge and pole must be within -1e12..1e12");
+    }
     if pressure < 0.0
         || viscosity < 0.0
         || !(0.0..=4.0).contains(&fluidity)
@@ -6810,6 +6869,8 @@ fn parse_particle_system(draw: &Draw, table: &Table) -> mlua::Result<ParticleSys
         coupling,
         category: field_u32(table, "category", u32::MAX)?,
         mask: field_u32(table, "mask", u32::MAX)?,
+        charge,
+        pole,
         max_velocity,
         color,
         ..ParticleSystem::default()
@@ -10328,7 +10389,13 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     compile_shader(lua, name.clone(), spec.clone())?
                 } else {
                     let source = String::from_lua(args[1].clone(), lua)?;
-                    ShaderSpec::raw(name.clone(), source)
+                    if source.trim_start().starts_with("#version") {
+                        ShaderSpec::raw(name.clone(), source)
+                    } else {
+                        let spec = lua.create_table()?;
+                        spec.set("frag", source)?;
+                        compile_shader(lua, name.clone(), spec)?
+                    }
                 };
                 let mut draw = state.borrow_mut();
                 let existing_id = draw
@@ -13414,6 +13481,106 @@ mod tests {
     }
 
     #[test]
+    fn shadran_lua_syntax_has_zero_boilerplate() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.shader.new("plain", [[
+                local c = v4(0, 0, 0, 1)
+                local i = 0
+                if uv.x < 0.5 and uv.y >= 0.2 then
+                    c = v4(1, 0, 0, 1)
+                elseif not (uv.x > 0.8) or uv.y ~= 0.0 then
+                    c = v4(0, 1, 0, 1)
+                else
+                    c = v4(0, 0, 1, 1)
+                end
+                while i < 3 do
+                    i = i + 1
+                end
+                for n = 0, 4, 0.5 do
+                    c = c + v4(n * 0.01, 0, 0, 0)
+                end
+                return c
+            ]])
+            local src = draw.shader.source("plain")
+            assert(src:find("#version 450", 1, true), "missing version")
+            assert(src:find("if (", 1, true), "missing if")
+            assert(src:find("&&", 1, true), "missing and")
+            assert(src:find("||", 1, true), "missing or")
+            assert(src:find("! (", 1, true) or src:find("(!", 1, true), "missing not")
+            assert(src:find("!=", 1, true), "missing ne")
+            assert(src:find("} else {", 1, true), "missing else")
+            assert(src:find("for (float ", 1, true), "missing for")
+            assert(src:find("+= 0.5)", 1, true), "missing step")
+            assert(src:find("while (", 1, true), "missing while")
+
+            draw.shader.new("returns", {
+                uniforms = { tint = { 1.0, 0.5, 0.0 } },
+                frag = [[
+                    if uv.x < 0.5 then
+                        return v3(1, 0, 0)
+                    else
+                        return v3(0, 0, 1)
+                    end
+                ]]
+            })
+            local rsrc = draw.shader.source("returns")
+            assert(rsrc:find("if (", 1, true), "missing return if")
+            assert(rsrc:find("vec4(", 1, true), "missing vec4 coercion")
+            assert(rsrc:find("out_color = ", 1, true), "missing output")
+
+            assert(not pcall(function()
+                draw.shader.new("bad_generic", "for k, v in pairs({1}) do end")
+            end))
+            assert(not pcall(function()
+                draw.shader.new("bad_local", "local a, b = 1, 2 return v4(a, b, 0, 1)")
+            end))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn shadran_lua_syntax_supports_prefixes_compound_and_repeat() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.shader.new("modern", {
+                uniforms = { tint = { 1, 0.5, 0.25 } },
+                frag = [[
+                    local c = s.tex(s.uv)
+                    c += vec4(u.tint, 0)
+                    local n = 3
+                    n %= 4
+                    for k = 3, 0, -1 do
+                        c *= vec4(1.0 + 0.01 * k, 1, 1, 1)
+                    end
+                    repeat
+                        n -= 1
+                    until n <= 0
+                    return c
+                ]],
+            })
+            local src = draw.shader.source("modern")
+            assert(src:find("p_0", 1, true), "missing uniform")
+            assert(src:find("> 0.0;", 1, true), "missing descending for")
+            assert(src:find("while (", 1, true), "missing repeat-until")
+            assert(src:find("mod(", 1, true), "missing modulo")
+
+            assert(not pcall(function()
+                draw.shader.new("bad_zero_step", "for i = 0, 2, 0 do end return v4(0, 0, 0, 1)")
+            end), "zero step should fail")
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
     fn shadran_control_flow_compiles_to_glsl() -> mlua::Result<()> {
         let lua = Lua::new();
         lua.globals().set("draw", create_module(&lua)?)?;
@@ -14455,6 +14622,132 @@ mod tests {
             local bx, by = b:position()
             local dist = math.sqrt((bx - ax) ^ 2 + (by - ay) ^ 2)
             assert(dist < 60 and dist >= 19.9, "softRopeDist "..tostring(dist))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn physics_particle_charge_pole_and_swept_collisions() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.physics.clear()
+            draw.physics.world(0, 0)
+
+            local electric = draw.physics.field({
+                kind = "electric", x = 0, y = 0, radius = 200,
+                strength = 100, falloff = "constant"
+            })
+            local base = {
+                kind = "powder", y = 0, count = 1, radius = 1, spacing = 2.1,
+                damping = 0, gravityScale = 0, pressure = 0, viscosity = 0,
+                cohesion = 0, collision = false
+            }
+            base.x = 100
+            base.charge = 1
+            local positive = draw.physics.particles(base)
+            base.charge = -1
+            local negative = draw.physics.particles(base)
+            assert(positive:charge() == 1 and negative:charge() == -1)
+            draw.physics.step(1 / 120)
+            local _, _, pvx = positive:particle(1)
+            local _, _, nvx = negative:particle(1)
+            assert(pvx > 0 and nvx < 0, "electricParticles "..tostring(pvx).." "..tostring(nvx))
+            assert(positive:charge(0) == 0)
+            draw.physics.step(1 / 120)
+            local _, _, idle = positive:particle(1)
+            assert(math.abs(idle - pvx) < 1e-9, "electricChargeDisabled")
+            assert(electric:remove() and positive:remove() and negative:remove())
+
+            local magnetic = draw.physics.field({
+                kind = "magnetic", x = 0, y = 0, radius = 200,
+                strength = 100, falloff = "constant"
+            })
+            base.charge = 0
+            base.magneticPole = -1
+            local polarized = draw.physics.particles(base)
+            assert(polarized:pole() == -1 and polarized:pole(2) == 2)
+            assert(polarized:pole(-1) == -1)
+            draw.physics.step(1 / 120)
+            local _, _, mpvx = polarized:particle(1)
+            assert(mpvx < 0, "magneticParticles "..tostring(mpvx))
+            local ok = pcall(function() return polarized:charge(1e13) end)
+            assert(not ok, "particleChargeRange")
+            assert(magnetic:remove() and polarized:remove())
+
+            draw.physics.clear()
+            local wall = draw.physics.body({
+                shape = "box", width = 2, height = 400,
+                x = 300, y = 0, type = "static", category = 2, mask = 2
+            })
+            assert(#draw.physics.queryCircle(300, 0, 5, 2, 2) == 1, "wallQuery")
+            assert(draw.physics.raycast(100, 0, 400, 0, 2, 2) ~= nil, "wallRay")
+            local fast = draw.physics.particles({
+                kind = "powder", x = 100, y = 0, count = 1, radius = 2,
+                spacing = 4.1, damping = 0, gravityScale = 0,
+                pressure = 0, viscosity = 0, cohesion = 0,
+                restitution = 0, collision = true,
+                category = 2, mask = 2, maxVelocity = 0
+            })
+            fast:setParticle(1, 100, 0, 3000, 0)
+            for i = 1, 2 do draw.physics.step(1 / 30) end
+            local fx, _, fvx = fast:particle(1)
+            assert(fx < 299 and fvx <= 0, "sweptWall "..tostring(fx).." "..tostring(fvx))
+
+            fast:filter(4, 4)
+            fast:setParticle(1, 100, 0, 3000, 0)
+            for i = 1, 4 do draw.physics.step(1 / 30) end
+            fx, _, fvx = fast:particle(1)
+            assert(fx > 301 and fvx > 0, "sweptFilter "..tostring(fx))
+            assert(fast:remove() and wall:remove())
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn fluid_levels_out_unlike_powder() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            local function settle(kind, params)
+                draw.physics.clear()
+                draw.physics.world(0, 600)
+                draw.physics.body({ shape = "box", width = 500, height = 20, x = 0, y = 200, type = "static" })
+                draw.physics.body({ shape = "box", width = 20, height = 200, x = -250, y = 100, type = "static" })
+                draw.physics.body({ shape = "box", width = 20, height = 200, x = 250, y = 100, type = "static" })
+                local opts = {
+                    kind = kind, x = 0, y = 0, count = 144, radius = 2.5, spacing = 5.2,
+                    collision = true, maxVelocity = 2000
+                }
+                for k, v in pairs(params or {}) do opts[k] = v end
+                local sys = draw.physics.particles(opts)
+                for _ = 1, 180 do draw.physics.step(1 / 60) end
+                local minx, maxx, miny, maxy = 1e9, -1e9, 1e9, -1e9
+                for i = 1, sys:count() do
+                    local x, y = sys:particle(i)
+                    minx = math.min(minx, x)
+                    maxx = math.max(maxx, x)
+                    miny = math.min(miny, y)
+                    maxy = math.max(maxy, y)
+                end
+                sys:remove()
+                return { width = maxx - minx, height = maxy - miny, miny = miny, maxy = maxy }
+            end
+            local water = settle("fluid", {})
+            local sand = settle("powder", {})
+            assert(water.width > sand.width * 2.0, "fluidSpread "..tostring(water.width).." vs "..tostring(sand.width))
+            assert(water.height < sand.height * 0.85, "fluidFlat "..tostring(water.height).." vs "..tostring(sand.height))
+            assert(water.miny > 100 and water.miny < 190, "fluidFloor "..tostring(water.miny))
+            assert(sand.miny > 140 and sand.maxy < 200, "powderFloor "..tostring(sand.miny)..".."..tostring(sand.maxy))
+            local stiff = settle("fluid", { pressure = 100, viscosity = 0.1 })
+            assert(stiff.miny > 0 and stiff.maxy < 195, "fluidStiffBounds "..tostring(stiff.miny)..".."..tostring(stiff.maxy))
+            assert(stiff.width > 300, "fluidStiffSpread "..tostring(stiff.width))
             "##,
         )
         .exec()?;

@@ -462,14 +462,20 @@ fn emit_stmt(
                 .ty;
             let start = inline_expr(arena, *start, texture_count)?;
             let stop = inline_expr(arena, *stop, texture_count)?;
+            let descending = matches!(
+                arena.get(*step),
+                Node::Const(Ty::Scalar, values) if values.first().is_some_and(|value| *value < 0.0)
+            );
             let step = inline_expr(arena, *step, texture_count)?;
+            let cmp = if descending { '>' } else { '<' };
             lines.push(format!(
-                "{}for ({} v{} = {}; v{} < {}; v{} += {}) {{",
+                "{}for ({} v{} = {}; v{} {} {}; v{} += {}) {{",
                 pad,
                 var_ty.glsl(),
                 var,
                 start,
                 var,
+                cmp,
                 stop,
                 var,
                 step

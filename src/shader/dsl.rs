@@ -8,6 +8,7 @@ use mlua::{
 };
 
 use crate::shader::codegen::{MAX_TEXTURES, MAX_UNIFORMS, generate};
+use crate::shader::transpile::transpile_shader_source;
 use crate::shader::types::{
     Arena, BinaryOp, Builtin, Expr, Func, Node, Stmt, Ty, UnaryOp, Uniform, swizzle_index,
 };
@@ -441,11 +442,11 @@ fn for_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
             None => arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![1.0])),
         };
         let invalid_step = match arena.borrow().get(step) {
-            Node::Const(Ty::Scalar, values) => values.first().copied().unwrap_or(0.0) <= 0.0,
+            Node::Const(Ty::Scalar, values) => values.first().copied().unwrap_or(0.0) == 0.0,
             _ => false,
         };
         if invalid_step {
-            return runtime("for step must be positive");
+            return runtime("for step must not be zero");
         }
         let body = body_function(&body_arg, "for")?;
         let slot = arena.borrow_mut().add_var(Ty::Scalar, true);
@@ -624,6 +625,53 @@ fn compare_value(lua: &Lua, arena: &SharedArena, op: BinaryOp) -> mlua::Result<V
         let expr = arena.borrow_mut().add(Node::Binary(op, lhs, rhs));
         arena.borrow().ty(expr).map_err(Error::RuntimeError)?;
         expr_value(lua, &arena, expr)
+    })
+}
+
+fn not_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |lua, args| {
+        let args: Vec<Value> = args.into_iter().collect();
+        if args.len() != 1 {
+            return runtime("not expects one argument");
+        }
+        let inner = to_expr(lua, args[0].clone(), &arena)?;
+        let expr = arena.borrow_mut().add(Node::Unary(UnaryOp::Not, inner));
+        arena.borrow().ty(expr).map_err(Error::RuntimeError)?;
+        expr_value(lua, &arena, expr)
+    })
+}
+
+fn coerce_vec4(lua: &Lua, value: Value, arena: &SharedArena) -> mlua::Result<Expr> {
+    let root = to_expr(lua, value, arena)?;
+    let root_ty = arena.borrow().ty(root).map_err(Error::RuntimeError)?;
+    Ok(match root_ty {
+        Ty::Vec4 => root,
+        Ty::Vec3 => {
+            let one = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![1.0]));
+            let r = arena.borrow_mut().add(Node::Swizzle(root, vec![0]));
+            let g = arena.borrow_mut().add(Node::Swizzle(root, vec![1]));
+            let b = arena.borrow_mut().add(Node::Swizzle(root, vec![2]));
+            arena
+                .borrow_mut()
+                .add(Node::Construct(Ty::Vec4, vec![r, g, b, one]))
+        }
+        Ty::Vec2 => {
+            let zero = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![0.0]));
+            let one = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![1.0]));
+            let x = arena.borrow_mut().add(Node::Swizzle(root, vec![0]));
+            let y = arena.borrow_mut().add(Node::Swizzle(root, vec![1]));
+            arena
+                .borrow_mut()
+                .add(Node::Construct(Ty::Vec4, vec![x, y, zero, one]))
+        }
+        Ty::Scalar => {
+            let one = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![1.0]));
+            arena
+                .borrow_mut()
+                .add(Node::Construct(Ty::Vec4, vec![root, root, root, one]))
+        }
+        Ty::Bool => return runtime("fragment shader must return vec4, got bool"),
     })
 }
 
@@ -976,6 +1024,9 @@ impl UserData for ShaderEnv {
                 "lte" => compare_value(lua, &this.arena, BinaryOp::Le),
                 "gt" => compare_value(lua, &this.arena, BinaryOp::Gt),
                 "gte" => compare_value(lua, &this.arena, BinaryOp::Ge),
+                "and_" => compare_value(lua, &this.arena, BinaryOp::And),
+                "or_" => compare_value(lua, &this.arena, BinaryOp::Or),
+                "not_" => not_value(lua, &this.arena),
                 "select" | "sel" => func_value(lua, &this.arena, Func::Select, 3),
                 "sum" => sum_value(lua, &this.arena),
                 "range" => range_value(lua, &this.arena),
@@ -1092,6 +1143,9 @@ fn resolve_shader_name(
         "lte" => compare_value(lua, arena, BinaryOp::Le)?,
         "gt" => compare_value(lua, arena, BinaryOp::Gt)?,
         "gte" => compare_value(lua, arena, BinaryOp::Ge)?,
+        "and_" => compare_value(lua, arena, BinaryOp::And)?,
+        "or_" => compare_value(lua, arena, BinaryOp::Or)?,
+        "not_" => not_value(lua, arena)?,
         "select" | "sel" => func_value(lua, arena, Func::Select, 3)?,
         "sum" => sum_value(lua, arena)?,
         "range" => range_value(lua, arena)?,
@@ -1172,7 +1226,7 @@ pub fn compile_shader(lua: &Lua, name: String, spec: Table) -> mlua::Result<Shad
         }
     }
 
-    let frag: Function = spec.get("frag")?;
+    let frag_value: Value = spec.get("frag")?;
     let arena = Rc::new(RefCell::new(Arena::default()));
     let texture_slots = Rc::new(texture_slots);
     let env = ShaderEnv {
@@ -1250,6 +1304,9 @@ pub fn compile_shader(lua: &Lua, name: String, spec: Table) -> mlua::Result<Shad
         "lte",
         "gt",
         "gte",
+        "and_",
+        "or_",
+        "not_",
         "select",
         "sel",
         "sum",
@@ -1290,39 +1347,34 @@ pub fn compile_shader(lua: &Lua, name: String, spec: Table) -> mlua::Result<Shad
         })?,
     )?;
     let _ = env_table.set_metatable(Some(meta));
-    let _ = frag.set_environment(env_table);
+    let arena_for_coerce = arena.clone();
+    env_table.set(
+        "__shadran_vec4",
+        lua.create_function(move |lua, value: Value| {
+            let expr = coerce_vec4(lua, value, &arena_for_coerce)?;
+            expr_value(lua, &arena_for_coerce, expr)
+        })?,
+    )?;
+
+    let frag = match frag_value {
+        Value::Function(function) => {
+            let _ = function.set_environment(env_table);
+            function
+        }
+        Value::String(source) => {
+            let source = source.to_str()?;
+            let transpiled = transpile_shader_source(&source).map_err(Error::RuntimeError)?;
+            let wrapped = format!("return function (s, u)\n{}\nend", transpiled);
+            lua.load(&wrapped)
+                .set_environment(env_table)
+                .into_function()?
+                .call(())?
+        }
+        _ => return runtime("fragment shader must be a function or source string"),
+    };
 
     let result: Value = frag.call((env, proxy))?;
-    let mut root = to_expr(lua, result, &arena)?;
-    let root_ty = arena.borrow().ty(root).map_err(Error::RuntimeError)?;
-    root = match root_ty {
-        Ty::Vec4 => root,
-        Ty::Vec3 => {
-            let one = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![1.0]));
-            let r = arena.borrow_mut().add(Node::Swizzle(root, vec![0]));
-            let g = arena.borrow_mut().add(Node::Swizzle(root, vec![1]));
-            let b = arena.borrow_mut().add(Node::Swizzle(root, vec![2]));
-            arena
-                .borrow_mut()
-                .add(Node::Construct(Ty::Vec4, vec![r, g, b, one]))
-        }
-        Ty::Vec2 => {
-            let zero = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![0.0]));
-            let one = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![1.0]));
-            let x = arena.borrow_mut().add(Node::Swizzle(root, vec![0]));
-            let y = arena.borrow_mut().add(Node::Swizzle(root, vec![1]));
-            arena
-                .borrow_mut()
-                .add(Node::Construct(Ty::Vec4, vec![x, y, zero, one]))
-        }
-        Ty::Scalar => {
-            let one = arena.borrow_mut().add(Node::Const(Ty::Scalar, vec![1.0]));
-            arena
-                .borrow_mut()
-                .add(Node::Construct(Ty::Vec4, vec![root, root, root, one]))
-        }
-        Ty::Bool => return runtime("fragment shader must return vec4, got bool"),
-    };
+    let root = coerce_vec4(lua, result, &arena)?;
     let glsl =
         generate(&arena.borrow(), root, &uniforms, textures.len()).map_err(Error::RuntimeError)?;
     let values = uniforms.iter().map(|u| u.default).collect();
