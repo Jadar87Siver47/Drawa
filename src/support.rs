@@ -474,8 +474,9 @@ impl Animations {
             fps,
             started: Instant::now(),
         };
+        let index = self.order.iter().position(|entry| entry == &name).unwrap() + 1;
         self.map.insert(name, animation);
-        self.count()
+        index
     }
 
     pub fn frame(&self, name: &str, now: Instant) -> Option<&str> {
@@ -835,5 +836,87 @@ impl TileMaps {
             .filter(|name| self.map.contains_key(name.as_str()))
             .cloned()
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn canvases_manage_active_selection_and_resize() {
+        let mut canvases = Canvases::new();
+        assert_eq!(canvases.active_id(), 0);
+        assert_eq!(canvases.count(), 0);
+        let first = canvases.create(2, 2, [1.0, 0.0, 0.0, 1.0]);
+        let second = canvases.create(3, 2, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!((first, second), (1, 2));
+        assert_eq!(canvases.count(), 2);
+        assert_eq!(canvases.get(first).unwrap().pixels[..4], [255, 0, 0, 255]);
+        assert!(canvases.set_active(second));
+        assert!(!canvases.set_active(99));
+        assert_eq!(canvases.active_id(), second);
+        assert_eq!(canvases.size(second), Some((3, 2)));
+        let mut window = vec![0u8; 2 * 2 * 4];
+        canvases.clear_target(4, 1, &mut window, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(canvases.size(second), Some((4, 1)));
+        assert_eq!(canvases.get(second).unwrap().pixels[..4], [0, 0, 255, 255]);
+        assert!(canvases.remove(second));
+        assert_eq!(canvases.active_id(), 0);
+        assert!(!canvases.remove(0));
+        assert!(!canvases.remove(second));
+    }
+
+    #[test]
+    fn animations_register_one_based_and_advance() {
+        let mut animations = Animations::new();
+        assert_eq!(
+            animations.register("walk", vec!["a".into(), "b".into()], 2.0),
+            1
+        );
+        assert_eq!(animations.register("idle", vec!["i".into()], 0.0), 2);
+        assert_eq!(
+            animations.register("walk", vec!["a".into(), "b".into()], 4.0),
+            1
+        );
+        assert_eq!(animations.count(), 2);
+        assert_eq!(animations.names(), vec!["walk", "idle"]);
+        let started = Instant::now();
+        assert_eq!(animations.frame("walk", started), Some("a"));
+        assert_eq!(
+            animations.frame("walk", started + Duration::from_millis(400)),
+            Some("b")
+        );
+        assert_eq!(
+            animations.frame("idle", started + Duration::from_secs(10)),
+            Some("i")
+        );
+        assert_eq!(animations.frame("missing", started), None);
+        assert!(animations.remove("walk"));
+        assert!(!animations.remove("walk"));
+        assert_eq!(animations.names(), vec!["idle"]);
+    }
+
+    #[test]
+    fn easings_and_tweens_respect_delay_and_removal() {
+        assert_eq!(Easing::Linear.apply(-1.0), 0.0);
+        assert_eq!(Easing::Linear.apply(2.0), 1.0);
+        assert!((Easing::QuadOut.apply(0.5) - 0.75).abs() < 1e-9);
+        assert_eq!(Easing::ElasticOut.apply(0.0), 0.0);
+        assert_eq!(Easing::ElasticOut.apply(1.0), 1.0);
+        let mut tweens = Tweens::new();
+        let id = tweens.create(0.0, 10.0, 1.0, Easing::Linear, 0.5);
+        assert_eq!(tweens.value(id), Some((0.0, false)));
+        assert_eq!(tweens.update(0.25), 1);
+        assert_eq!(tweens.value(id), Some((0.0, false)));
+        assert_eq!(tweens.update(0.5), 1);
+        assert_eq!(tweens.value(id), Some((2.5, false)));
+        assert_eq!(tweens.update(0.75), 0);
+        assert_eq!(tweens.value(id), Some((10.0, true)));
+        assert_eq!(tweens.count(), 1);
+        assert!(tweens.remove(id));
+        assert!(!tweens.remove(id));
+        assert_eq!(tweens.value(id), None);
     }
 }

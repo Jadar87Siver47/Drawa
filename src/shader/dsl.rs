@@ -196,6 +196,42 @@ fn run_body(arena: &SharedArena, body: &Function) -> mlua::Result<Vec<Stmt>> {
     Ok(statements)
 }
 
+fn capture_loop_body<T>(
+    arena: &SharedArena,
+    f: impl FnOnce() -> mlua::Result<T>,
+) -> mlua::Result<T> {
+    arena.borrow_mut().enter_loop();
+    let result = f();
+    arena.borrow_mut().exit_loop();
+    result
+}
+
+fn loop_control_value(lua: &Lua, arena: &SharedArena, is_break: bool) -> mlua::Result<Value> {
+    let arena = arena.clone();
+    make_fn(lua, move |_, args| {
+        if !args.is_empty() {
+            return runtime(if is_break {
+                "loop_break takes no arguments"
+            } else {
+                "loop_continue takes no arguments"
+            });
+        }
+        if !arena.borrow().in_loop() {
+            return runtime(if is_break {
+                "loop_break outside loop"
+            } else {
+                "loop_continue outside loop"
+            });
+        }
+        arena.borrow_mut().push_stmt(if is_break {
+            Stmt::Break
+        } else {
+            Stmt::Continue
+        });
+        Ok(Value::Nil)
+    })
+}
+
 fn branch_to_stmts(branch: BranchHandle) -> Vec<Stmt> {
     match branch.cond {
         None => branch.body,
@@ -406,7 +442,7 @@ fn while_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
         }
         let cond = bool_expr(lua, args[0].clone(), &arena, "while")?;
         let body = body_function(&args[1], "while")?;
-        let body = run_body(&arena, &body)?;
+        let body = capture_loop_body(&arena, || run_body(&arena, &body))?;
         arena.borrow_mut().push_stmt(Stmt::While { cond, body });
         Ok(Value::Nil)
     })
@@ -452,9 +488,12 @@ fn for_value(lua: &Lua, arena: &SharedArena) -> mlua::Result<Value> {
         let slot = arena.borrow_mut().add_var(Ty::Scalar, true);
         let item = arena.borrow_mut().add(Node::Var(slot));
         let item_value = expr_value(lua, &arena, item)?;
-        let (_, body) = capture_block(&arena, || {
-            let _ = body.call::<MultiValue>(item_value)?;
-            Ok(())
+        let body = capture_loop_body(&arena, || {
+            let (_, body) = capture_block(&arena, || {
+                let _ = body.call::<MultiValue>(item_value)?;
+                Ok(())
+            })?;
+            Ok(body)
         })?;
         arena.borrow_mut().push_stmt(Stmt::For {
             var: slot,
@@ -970,6 +1009,8 @@ impl UserData for ShaderEnv {
                 "else" | "else_" => else_value(lua, &this.arena),
                 "while" | "while_" | "loop_while" | "loopwhile" => while_value(lua, &this.arena),
                 "for" | "for_" | "loop" | "repeat_n" => for_value(lua, &this.arena),
+                "loop_break" => loop_control_value(lua, &this.arena, true),
+                "loop_continue" => loop_control_value(lua, &this.arena, false),
                 "vec2" | "v2" => constructor_value(lua, &this.arena, Ty::Vec2),
                 "vec3" | "v3" => constructor_value(lua, &this.arena, Ty::Vec3),
                 "vec4" | "v4" => constructor_value(lua, &this.arena, Ty::Vec4),
@@ -1091,6 +1132,8 @@ fn resolve_shader_name(
         "else" | "else_" => else_value(lua, arena)?,
         "while" | "while_" | "loop_while" | "loopwhile" => while_value(lua, arena)?,
         "for" | "for_" | "loop" | "repeat_n" => for_value(lua, arena)?,
+        "loop_break" => loop_control_value(lua, arena, true)?,
+        "loop_continue" => loop_control_value(lua, arena, false)?,
         "vec2" | "v2" => constructor_value(lua, arena, Ty::Vec2)?,
         "vec3" | "v3" => constructor_value(lua, arena, Ty::Vec3)?,
         "vec4" | "v4" => constructor_value(lua, arena, Ty::Vec4)?,
@@ -1257,6 +1300,8 @@ pub fn compile_shader(lua: &Lua, name: String, spec: Table) -> mlua::Result<Shad
         "loop",
         "loop_while",
         "loopwhile",
+        "loop_break",
+        "loop_continue",
         "repeat_n",
         "vec2",
         "vec3",

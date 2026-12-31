@@ -13,6 +13,7 @@ use rapier2d::math::{Pose, Vector};
 use rapier2d::parry::query::ShapeCastOptions;
 use rapier2d::pipeline::{PhysicsPipeline, QueryFilter, QueryFilterFlags, QueryPipeline};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Instant;
 
 const ELECTRIC_K: f64 = 2_000.0;
@@ -21,6 +22,13 @@ const MAX_EM_FORCE: f64 = 1_000_000.0;
 const ARC_K: f64 = 1_000.0;
 const ARC_IMPULSE: f64 = 0.25;
 const DEFAULT_BREAKDOWN: f64 = 500.0;
+const MAX_FIELDS: usize = 1024;
+
+pub type CustomFieldFn = Rc<dyn Fn(f64, f64, f64, f64, f64, f64) -> (f64, f64, f64)>;
+pub type ModelForceFn = Rc<dyn Fn(&Particle, f64) -> (f64, f64, f64)>;
+pub type ModelBodyForceFn = Rc<dyn Fn(&Body, f64) -> (f64, f64, f64)>;
+pub type ModelPhaseFn = Rc<dyn Fn(&Particle) -> Option<ParticlePhase>>;
+pub type PhaseEventFn = Rc<dyn Fn(&Particle, ParticlePhase, ParticlePhase)>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec2 {
@@ -139,6 +147,8 @@ pub struct Body {
     pub charge: f64,
     pub resistance: f64,
     pub pole: f64,
+    pub temperature: f64,
+    pub thermal_conductivity: f64,
     pub radius: f64,
     pub half_w: f64,
     pub half_h: f64,
@@ -189,6 +199,8 @@ impl Default for Body {
             charge: 0.0,
             resistance: 1.0,
             pole: 0.0,
+            temperature: 20.0,
+            thermal_conductivity: 1.0,
             radius: 1.0,
             half_w: 1.0,
             half_h: 1.0,
@@ -238,6 +250,7 @@ pub struct Joint {
     pub limits_enabled: bool,
     pub limit_min: f64,
     pub limit_max: f64,
+    pub break_force: f64,
 }
 
 impl Default for Joint {
@@ -260,6 +273,7 @@ impl Default for Joint {
             limits_enabled: false,
             limit_min: 0.0,
             limit_max: 0.0,
+            break_force: 0.0,
         }
     }
 }
@@ -312,6 +326,8 @@ pub enum FieldKind {
     Buoyancy,
     Electric,
     Magnetic,
+    Heat,
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -320,6 +336,18 @@ pub enum Falloff {
     #[default]
     Linear,
     Inverse,
+    Gaussian,
+    Smooth,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Effect {
+    pub x: f64,
+    pub y: f64,
+    pub radius: f64,
+    pub age: f64,
+    pub duration: f64,
+    pub color: [f64; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -327,6 +355,7 @@ pub struct Field {
     pub used: bool,
     pub id: usize,
     pub kind: FieldKind,
+    pub fn_id: usize,
     pub shape: ShapeKind,
     pub x: f64,
     pub y: f64,
@@ -349,6 +378,7 @@ impl Default for Field {
             used: false,
             id: 0,
             kind: FieldKind::Magnet,
+            fn_id: 0,
             shape: ShapeKind::Circle,
             x: 0.0,
             y: 0.0,
@@ -386,19 +416,74 @@ pub struct SoftBodyEntry {
     pub filled: bool,
 }
 
+pub const MIN_PARTICLE_TEMPERATURE: f64 = -273.15;
+pub const MAX_PARTICLE_TEMPERATURE: f64 = 10_000.0;
+pub const PHASE_HYSTERESIS: f64 = 0.5;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ParticleKind {
     Powder,
     Fluid,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParticlePhase {
+    #[default]
+    Solid,
+    Liquid,
+    Gas,
+}
+
+impl ParticlePhase {
+    pub fn for_kind(kind: ParticleKind) -> Self {
+        match kind {
+            ParticleKind::Powder => Self::Solid,
+            ParticleKind::Fluid => Self::Liquid,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct Particle {
     pub x: f64,
     pub y: f64,
     pub vx: f64,
     pub vy: f64,
     pub mass: f64,
+    pub temperature: f64,
+    pub phase: ParticlePhase,
+    pub wetness: f64,
+    pub burning: bool,
+    pub fuel: f64,
+}
+
+impl Default for Particle {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            mass: 0.0,
+            temperature: 20.0,
+            phase: ParticlePhase::Solid,
+            wetness: 0.0,
+            burning: false,
+            fuel: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct PhysicsModel {
+    pub used: bool,
+    pub id: usize,
+    pub category: u32,
+    pub mask: u32,
+    pub force: Option<ModelForceFn>,
+    pub body_force: Option<ModelBodyForceFn>,
+    pub phase: Option<ModelPhaseFn>,
+    pub on_phase: Option<PhaseEventFn>,
 }
 
 #[derive(Clone, Debug)]
@@ -427,6 +512,21 @@ pub struct ParticleSystem {
     pub pole: f64,
     pub max_velocity: f64,
     pub color: [f64; 4],
+    pub solid_color: [f64; 4],
+    pub liquid_color: [f64; 4],
+    pub gas_color: [f64; 4],
+    pub fire_color: [f64; 4],
+    pub temperature: f64,
+    pub ambient: f64,
+    pub cooling: f64,
+    pub conduction: f64,
+    pub density: f64,
+    pub ignition: Option<f64>,
+    pub burn_heat: f64,
+    pub burn_rate: f64,
+    pub freeze: Option<f64>,
+    pub boil: Option<f64>,
+    pub metaballs: bool,
     pub particles: Vec<Particle>,
 }
 
@@ -457,6 +557,21 @@ impl Default for ParticleSystem {
             pole: 0.0,
             max_velocity: 4000.0,
             color: [0.85, 0.75, 0.55, 1.0],
+            solid_color: [0.85, 0.75, 0.55, 1.0],
+            liquid_color: [1.0, 0.35, 0.08, 1.0],
+            gas_color: [0.9, 0.95, 1.0, 0.45],
+            fire_color: [1.0, 0.55, 0.1, 0.95],
+            temperature: 20.0,
+            ambient: 20.0,
+            cooling: 0.25,
+            conduction: 2.0,
+            density: 1.0,
+            ignition: None,
+            burn_heat: 0.0,
+            burn_rate: 1.0,
+            freeze: None,
+            boil: None,
+            metaballs: true,
             particles: Vec::new(),
         }
     }
@@ -475,6 +590,122 @@ fn clamp_particle_speed(particle: &mut Particle, limit: f64) {
     }
 }
 
+fn particle_collider_contact(
+    collider: &Collider,
+    particle: Particle,
+    prev_x: f64,
+    prev_y: f64,
+    radius: f64,
+) -> Option<(f64, f64, f64, f64, f64)> {
+    let shape = collider.shape();
+    let pose = collider.position();
+    let x = particle.x;
+    let y = particle.y;
+    let point = vector(Vec2::new(x, y));
+    let center = pose.translation;
+    let fallback_normal = || {
+        let dx = x - center.x as f64;
+        let dy = y - center.y as f64;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len > 1e-9 {
+            (dx / len, dy / len)
+        } else {
+            (0.0, -1.0)
+        }
+    };
+
+    if prev_x.is_finite() && prev_y.is_finite() {
+        let dir_x = x - prev_x;
+        let dir_y = y - prev_y;
+        let len = (dir_x * dir_x + dir_y * dir_y).sqrt();
+        if len > 1e-9 {
+            let dir_x = dir_x / len;
+            let dir_y = dir_y / len;
+            let ray = Ray::new(
+                vector(Vec2::new(prev_x, prev_y)),
+                vector(Vec2::new(dir_x, dir_y)),
+            );
+            if let Some(hit) = shape.cast_ray_and_get_normal(pose, &ray, len as f32, false) {
+                let t = hit.time_of_impact as f64;
+                let raw_nx = hit.normal.x as f64;
+                let raw_ny = hit.normal.y as f64;
+                let nlen = (raw_nx * raw_nx + raw_ny * raw_ny).sqrt();
+                if t.is_finite() && t >= 0.0 && t <= len && nlen > 1e-9 {
+                    let nx = raw_nx / nlen;
+                    let ny = raw_ny / nlen;
+                    let dot = nx * dir_x + ny * dir_y;
+                    if dot < -1e-4 {
+                        let qx = prev_x + dir_x * t;
+                        let qy = prev_y + dir_y * t;
+                        let penetration = ((qx - x) * nx + (qy - y) * ny).max(0.0) + radius;
+                        return Some((nx, ny, penetration, qx, qy));
+                    }
+                }
+            }
+        }
+    }
+
+    if shape.project_point(pose, point, true).is_inside {
+        let sphere_radius = shape.compute_local_bounding_sphere().radius as f64;
+        let max_toi = sphere_radius * 3.0 + radius * 4.0 + 32.0;
+        let mut best: Option<(f64, f64, f64, f64, f64)> = None;
+        for step in 0..24 {
+            let angle = step as f64 * (std::f64::consts::TAU / 24.0);
+            let dx = angle.cos();
+            let dy = angle.sin();
+            let ray = Ray::new(point, vector(Vec2::new(dx, dy)));
+            if let Some(hit) = shape.cast_ray_and_get_normal(pose, &ray, max_toi as f32, false) {
+                let t = hit.time_of_impact as f64;
+                let raw_nx = hit.normal.x as f64;
+                let raw_ny = hit.normal.y as f64;
+                let nlen = (raw_nx * raw_nx + raw_ny * raw_ny).sqrt();
+                if nlen <= 1e-9 || !t.is_finite() || t <= 1e-6 {
+                    continue;
+                }
+                let nx = raw_nx / nlen;
+                let ny = raw_ny / nlen;
+                let align = nx * dx + ny * dy;
+                let align = if align >= 0.0 { align } else { -align };
+                if align <= 0.2 {
+                    continue;
+                }
+                let sign = if nx * dx + ny * dy >= 0.0 { 1.0 } else { -1.0 };
+                let nx = nx * sign;
+                let ny = ny * sign;
+                let depth = (t * align).max(0.0);
+                let replace = match best {
+                    Some((best_depth, _, _, _, _)) => depth < best_depth,
+                    None => true,
+                };
+                if replace {
+                    best = Some((depth, nx, ny, x + dx * t, y + dy * t));
+                }
+            }
+        }
+        if let Some((depth, nx, ny, qx, qy)) = best {
+            return Some((nx, ny, depth + radius, qx, qy));
+        }
+        let (nx, ny) = fallback_normal();
+        return Some((nx, ny, radius + 1.0, x - nx * 0.5, y - ny * 0.5));
+    }
+
+    let projection = shape.project_point(pose, point, false);
+    let px = projection.point.x as f64;
+    let py = projection.point.y as f64;
+    let dx = x - px;
+    let dy = y - py;
+    let distance = (dx * dx + dy * dy).sqrt();
+    if distance > 1e-9 {
+        if distance <= radius {
+            return Some((dx / distance, dy / distance, radius - distance, px, py));
+        }
+        None
+    } else {
+        let (nx, ny) = fallback_normal();
+        Some((nx, ny, radius, px, py))
+    }
+}
+
 fn poly6_2d(r2: f64, h: f64) -> f64 {
     let h2 = h * h;
     if r2 >= h2 {
@@ -484,13 +715,106 @@ fn poly6_2d(r2: f64, h: f64) -> f64 {
     4.0 / (std::f64::consts::PI * h.powi(8)) * diff * diff * diff
 }
 
+#[derive(Default)]
+struct FluidScratch {
+    predicted: Vec<(f64, f64)>,
+    cell_keys: Vec<i64>,
+    order: Vec<usize>,
+    runs: Vec<(i64, usize, usize)>,
+    pairs: Vec<(usize, usize)>,
+    densities: Vec<f64>,
+    supports: Vec<f64>,
+    lambdas: Vec<f64>,
+    denominators: Vec<f64>,
+    deltas: Vec<(f64, f64)>,
+    surface: Vec<f64>,
+}
+
+fn pack_fluid_cell(cx: i32, cy: i32) -> i64 {
+    ((cx as i64) << 32) | ((cy as u32) as i64)
+}
+
+fn build_fluid_pairs(inv_cell: f64, skin: f64, scratch: &mut FluidScratch) {
+    let predicted = &scratch.predicted;
+    let count = predicted.len();
+    scratch.cell_keys.clear();
+    scratch.cell_keys.reserve(count);
+    for &(x, y) in predicted {
+        if x.is_finite() && y.is_finite() {
+            let cx = (x * inv_cell).floor() as i32;
+            let cy = (y * inv_cell).floor() as i32;
+            scratch.cell_keys.push(pack_fluid_cell(cx, cy));
+        } else {
+            scratch.cell_keys.push(i64::MAX);
+        }
+    }
+
+    scratch.order.clear();
+    scratch.order.extend(0..count);
+    scratch
+        .order
+        .sort_unstable_by_key(|&index| scratch.cell_keys[index]);
+
+    scratch.runs.clear();
+    let mut pos = 0;
+    while pos < count {
+        let key = scratch.cell_keys[scratch.order[pos]];
+        if key == i64::MAX {
+            pos += 1;
+            continue;
+        }
+        let start = pos;
+        pos += 1;
+        while pos < count && scratch.cell_keys[scratch.order[pos]] == key {
+            pos += 1;
+        }
+        scratch.runs.push((key, start, pos));
+    }
+
+    let skin2 = skin * skin;
+    scratch.pairs.clear();
+    for i in 0..count {
+        let key = scratch.cell_keys[i];
+        if key == i64::MAX {
+            continue;
+        }
+        let cx = (key >> 32) as i32;
+        let cy = (key as u32) as i32;
+        let (px, py) = predicted[i];
+        for ox in -1..=1 {
+            for oy in -1..=1 {
+                let search = pack_fluid_cell(cx + ox, cy + oy);
+                let Ok(run) = scratch
+                    .runs
+                    .binary_search_by_key(&search, |&(cell, _, _)| cell)
+                else {
+                    continue;
+                };
+                let (start, end) = (scratch.runs[run].1, scratch.runs[run].2);
+                for &j in &scratch.order[start..end] {
+                    if j <= i {
+                        continue;
+                    }
+                    let dx = predicted[j].0 - px;
+                    let dy = predicted[j].1 - py;
+                    if dx * dx + dy * dy < skin2 {
+                        scratch.pairs.push((i, j));
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn fluid_rest_density(mass: f64, spacing: f64, h: f64) -> f64 {
-    let range = (h / spacing).ceil() as i32;
+    let row_step = spacing * 0.866_025_403_784_438_6;
+    let range = (h / spacing).ceil() as i32 + 1;
     let mut sum = 0.0;
-    for ix in -range..=range {
-        for iy in -range..=range {
-            let dx = ix as f64 * spacing;
-            let dy = iy as f64 * spacing;
+    for iy in -range..=range {
+        let shift = if iy.rem_euclid(2) == 0 { 0.0 } else { 0.5 };
+        for ix in -range..=range {
+            let dx = (ix as f64 + shift) * spacing;
+            let dy = iy as f64 * row_step;
             sum += poly6_2d(dx * dx + dy * dy, h);
         }
     }
@@ -498,6 +822,56 @@ fn fluid_rest_density(mass: f64, spacing: f64, h: f64) -> f64 {
 }
 
 impl ParticleSystem {
+    pub fn phase_color(&self, phase: ParticlePhase) -> [f64; 4] {
+        match phase {
+            ParticlePhase::Solid => self.solid_color,
+            ParticlePhase::Liquid => self.liquid_color,
+            ParticlePhase::Gas => self.gas_color,
+        }
+    }
+
+    fn update_phases(&mut self) {
+        let freeze = self.freeze;
+        let boil = self.boil;
+        for particle in &mut self.particles {
+            particle.phase = match particle.phase {
+                ParticlePhase::Solid => {
+                    if boil.is_some_and(|point| particle.temperature > point + PHASE_HYSTERESIS) {
+                        ParticlePhase::Gas
+                    } else if freeze
+                        .is_some_and(|point| particle.temperature > point + PHASE_HYSTERESIS)
+                    {
+                        ParticlePhase::Liquid
+                    } else {
+                        ParticlePhase::Solid
+                    }
+                }
+                ParticlePhase::Liquid => {
+                    if boil.is_some_and(|point| particle.temperature > point + PHASE_HYSTERESIS) {
+                        ParticlePhase::Gas
+                    } else if freeze
+                        .is_some_and(|point| particle.temperature < point - PHASE_HYSTERESIS)
+                    {
+                        ParticlePhase::Solid
+                    } else {
+                        ParticlePhase::Liquid
+                    }
+                }
+                ParticlePhase::Gas => {
+                    if freeze.is_some_and(|point| particle.temperature < point - PHASE_HYSTERESIS) {
+                        ParticlePhase::Solid
+                    } else if boil
+                        .is_some_and(|point| particle.temperature < point - PHASE_HYSTERESIS)
+                    {
+                        ParticlePhase::Liquid
+                    } else {
+                        ParticlePhase::Gas
+                    }
+                }
+            };
+        }
+    }
+
     pub fn clear(&mut self) {
         self.particles.clear();
     }
@@ -520,6 +894,11 @@ impl ParticleSystem {
                 vx,
                 vy,
                 mass: self.particle_mass,
+                temperature: self.temperature,
+                phase: ParticlePhase::for_kind(self.kind),
+                wetness: 0.0,
+                burning: false,
+                fuel: 1.0,
             });
         }
     }
@@ -553,6 +932,9 @@ pub struct World {
     pub contacts: Vec<Contact>,
     pub arcs: Vec<Arc>,
     pub fields: Vec<Field>,
+    pub custom_field_fns: Vec<Option<CustomFieldFn>>,
+    pub models: Vec<PhysicsModel>,
+    pub effects: Vec<Effect>,
     pub soft_body_entries: Vec<SoftBodyEntry>,
     pub particle_systems: Vec<ParticleSystem>,
     pub gravity: Vec2,
@@ -598,6 +980,9 @@ impl Default for World {
             contacts: Vec::new(),
             arcs: Vec::new(),
             fields: Vec::new(),
+            custom_field_fns: Vec::new(),
+            models: Vec::new(),
+            effects: Vec::new(),
             soft_body_entries: Vec::new(),
             particle_systems: Vec::new(),
             gravity: Vec2::new(0.0, 0.0),
@@ -945,6 +1330,11 @@ fn falloff_value(falloff: Falloff, ratio: f64) -> f64 {
             let minimum = 0.15;
             minimum * minimum / (ratio * ratio).max(minimum * minimum)
         }
+        Falloff::Gaussian => (-4.0 * ratio * ratio).exp(),
+        Falloff::Smooth => {
+            let t = 1.0 - ratio;
+            t * t * (3.0 - 2.0 * t)
+        }
     }
 }
 
@@ -1006,6 +1396,7 @@ fn field_force(
                 dy / distance * scale * charge,
             )
         }
+        FieldKind::Heat | FieldKind::Custom => return None,
     };
     if field.max_force > 0.0 {
         let magnitude = (force.x * force.x + force.y * force.y).sqrt();
@@ -1018,13 +1409,53 @@ fn field_force(
     Some(force)
 }
 
-fn apply_field_forces(fields: &[Field], bodies: &mut [Body], gravity: Vec2) {
+fn apply_field_forces(
+    fields: &[Field],
+    custom_field_fns: &[Option<CustomFieldFn>],
+    bodies: &mut [Body],
+    gravity: Vec2,
+    dt: f64,
+) {
     for field in fields.iter().filter(|field| field.used && field.enabled) {
         for body in bodies
             .iter_mut()
             .filter(|body| body.used && body.inv_mass > 0.0)
         {
             if (body.category & field.mask) == 0 || (field.category & body.mask) == 0 {
+                continue;
+            }
+            let weight =
+                field_ratio(field, body.x, body.y).map(|ratio| falloff_value(field.falloff, ratio));
+            if field.kind == FieldKind::Heat {
+                if let Some(weight) = weight {
+                    let delta = field.strength * weight * body.thermal_conductivity * dt;
+                    body.temperature = (body.temperature + delta)
+                        .clamp(MIN_PARTICLE_TEMPERATURE, MAX_PARTICLE_TEMPERATURE);
+                }
+                continue;
+            }
+            if field.kind == FieldKind::Custom {
+                if let (Some(weight), Some(Some(callback))) =
+                    (weight, custom_field_fns.get(field.fn_id))
+                {
+                    let (fx, fy, dtemp) =
+                        callback(body.x, body.y, body.vx, body.vy, body.temperature, weight);
+                    let scale = field.strength * weight;
+                    if fx.is_finite()
+                        && fy.is_finite()
+                        && fx * fx + fy * fy > 1e-18
+                        && scale.is_finite()
+                        && scale != 0.0
+                    {
+                        body.fx += fx * scale;
+                        body.fy += fy * scale;
+                        wake_body(body);
+                    }
+                    if dtemp.is_finite() && scale.is_finite() {
+                        body.temperature = (body.temperature + dtemp * scale * dt)
+                            .clamp(MIN_PARTICLE_TEMPERATURE, MAX_PARTICLE_TEMPERATURE);
+                    }
+                }
                 continue;
             }
             let Some(force) = field_force(
@@ -1107,6 +1538,9 @@ impl World {
         self.contacts.clear();
         self.arcs.clear();
         self.fields.clear();
+        self.custom_field_fns.clear();
+        self.models.clear();
+        self.effects.clear();
         self.soft_body_entries.clear();
         self.particle_systems.clear();
         self.rigid_bodies = RigidBodySet::new();
@@ -1329,6 +1763,9 @@ impl World {
     }
 
     pub fn add_field(&mut self, mut field: Field) -> Option<usize> {
+        if self.fields.len() >= MAX_FIELDS {
+            return None;
+        }
         let id = self.fields.len() + 1;
         field.id = id;
         field.used = true;
@@ -1353,6 +1790,121 @@ impl World {
             ..Field::default()
         };
         true
+    }
+
+    pub fn add_custom_field_fn(&mut self, callback: CustomFieldFn) -> usize {
+        let id = self.custom_field_fns.len();
+        self.custom_field_fns.push(Some(callback));
+        id
+    }
+
+    pub fn add_model(&mut self, mut model: PhysicsModel) -> usize {
+        let id = self
+            .models
+            .iter()
+            .filter(|entry| entry.used)
+            .map(|entry| entry.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        model.id = id;
+        model.used = true;
+        if let Some(slot) = self.models.iter_mut().find(|entry| !entry.used) {
+            *slot = model;
+        } else {
+            self.models.push(model);
+        }
+        id
+    }
+
+    pub fn remove_model(&mut self, id: usize) -> bool {
+        let Some(slot) = self
+            .models
+            .iter_mut()
+            .find(|entry| entry.used && entry.id == id)
+        else {
+            return false;
+        };
+        *slot = PhysicsModel::default();
+        true
+    }
+
+    pub fn explode(
+        &mut self,
+        x: f64,
+        y: f64,
+        radius: f64,
+        power: f64,
+        heat: f64,
+        color: [f64; 4],
+    ) -> usize {
+        if !x.is_finite() || !y.is_finite() || !radius.is_finite() || radius <= 0.0 {
+            return 0;
+        }
+        let radius = radius.min(10_000.0);
+        let mut affected = 0;
+        for body in &mut self.bodies {
+            if !body.used || body.inv_mass <= 0.0 {
+                continue;
+            }
+            let dx = body.x - x;
+            let dy = body.y - y;
+            let distance = dx.hypot(dy);
+            if distance > radius {
+                continue;
+            }
+            let weight = 1.0 - distance / radius;
+            let nx = if distance > 1e-9 { dx / distance } else { 0.0 };
+            let ny = if distance > 1e-9 { dy / distance } else { -1.0 };
+            body.fx += nx * power * weight;
+            body.fy += ny * power * weight;
+            body.temperature = (body.temperature + heat * weight)
+                .clamp(MIN_PARTICLE_TEMPERATURE, MAX_PARTICLE_TEMPERATURE);
+            wake_body(body);
+            affected += 1;
+        }
+        for system in &mut self.particle_systems {
+            if !system.used {
+                continue;
+            }
+            for particle in &mut system.particles {
+                let dx = particle.x - x;
+                let dy = particle.y - y;
+                let distance = dx.hypot(dy);
+                if distance > radius {
+                    continue;
+                }
+                let weight = 1.0 - distance / radius;
+                let nx = if distance > 1e-9 { dx / distance } else { 0.0 };
+                let ny = if distance > 1e-9 { dy / distance } else { -1.0 };
+                let impulse = power * weight / system.density.max(0.05);
+                let inv_mass = if particle.mass > 0.0 {
+                    1.0 / particle.mass
+                } else {
+                    0.0
+                };
+                particle.vx += nx * impulse * inv_mass * 0.25;
+                particle.vy += ny * impulse * inv_mass * 0.25;
+                particle.temperature = (particle.temperature + heat * weight)
+                    .clamp(MIN_PARTICLE_TEMPERATURE, MAX_PARTICLE_TEMPERATURE);
+                affected += 1;
+            }
+            system.update_phases();
+        }
+        if power.is_finite() && power.abs() > 0.0 {
+            self.effects.push(Effect {
+                x,
+                y,
+                radius,
+                age: 0.0,
+                duration: 0.45,
+                color,
+            });
+            if self.effects.len() > 64 {
+                self.effects.remove(0);
+            }
+        }
+        affected
     }
 
     pub fn field_count(&self) -> usize {
@@ -2069,6 +2621,10 @@ impl World {
         }
         let dt = dt.min(1.0 / 30.0);
         let started = Instant::now();
+        for effect in &mut self.effects {
+            effect.age += dt;
+        }
+        self.effects.retain(|effect| effect.age < effect.duration);
         for index in 0..self.joints.len() {
             let joint = self.joints[index];
             if joint.used {
@@ -2076,7 +2632,14 @@ impl World {
                 self.wake(joint.b);
             }
         }
-        apply_field_forces(&self.fields, &mut self.bodies, self.gravity);
+        apply_field_forces(
+            &self.fields,
+            &self.custom_field_fns,
+            &mut self.bodies,
+            self.gravity,
+            dt,
+        );
+        self.apply_model_body_forces(dt);
         apply_joint_motors(&mut self.bodies, &self.joints, dt);
         let em_started = Instant::now();
         self.apply_electromagnetism();
@@ -2085,6 +2648,9 @@ impl World {
         self.enforce_rope_limits();
         let particles_started = Instant::now();
         self.step_particles(dt);
+        self.apply_custom_models(dt);
+        self.exchange_cross_system(dt);
+        self.break_joints(dt);
         self.last_particles_ms = particles_started.elapsed().as_secs_f64() * 1000.0;
         self.integration_parameters.dt = dt as f32;
         self.pipeline.step(
@@ -2124,6 +2690,303 @@ impl World {
         self.particle_systems = systems;
     }
 
+    fn apply_model_body_forces(&mut self, dt: f64) {
+        if self.models.is_empty() {
+            return;
+        }
+        let models: Vec<PhysicsModel> = self
+            .models
+            .iter()
+            .filter(|model| model.used && model.body_force.is_some())
+            .cloned()
+            .collect();
+        if models.is_empty() {
+            return;
+        }
+        for body in &mut self.bodies {
+            if !body.used || body.inv_mass <= 0.0 {
+                continue;
+            }
+            for model in &models {
+                if (body.category & model.mask) == 0 || (model.category & body.mask) == 0 {
+                    continue;
+                }
+                if let Some(callback) = &model.body_force {
+                    let (fx, fy, dtemp) = callback(body, dt);
+                    if fx.is_finite() && fy.is_finite() {
+                        body.fx += fx;
+                        body.fy += fy;
+                        wake_body(body);
+                    }
+                    if dtemp.is_finite() {
+                        body.temperature = (body.temperature + dtemp * dt)
+                            .clamp(MIN_PARTICLE_TEMPERATURE, MAX_PARTICLE_TEMPERATURE);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_custom_models(&mut self, dt: f64) {
+        if self.models.is_empty() {
+            return;
+        }
+        let models: Vec<PhysicsModel> = self
+            .models
+            .iter()
+            .filter(|model| model.used)
+            .cloned()
+            .collect();
+        if models.is_empty() {
+            return;
+        }
+        for system in &mut self.particle_systems {
+            if !system.used {
+                continue;
+            }
+            for index in 0..system.particles.len() {
+                let mut particle = system.particles[index];
+                let mut events: Vec<(Option<PhaseEventFn>, ParticlePhase, ParticlePhase)> =
+                    Vec::new();
+                for model in &models {
+                    if (system.category & model.mask) == 0 || (model.category & system.mask) == 0 {
+                        continue;
+                    }
+                    if let Some(callback) = &model.force {
+                        let (fx, fy, dtemp) = callback(&particle, dt);
+                        let inv_mass = if particle.mass > 0.0 {
+                            1.0 / particle.mass
+                        } else {
+                            0.0
+                        };
+                        if fx.is_finite() && fy.is_finite() {
+                            particle.vx += fx * inv_mass * dt;
+                            particle.vy += fy * inv_mass * dt;
+                        }
+                        if dtemp.is_finite() {
+                            particle.temperature = (particle.temperature + dtemp * dt)
+                                .clamp(MIN_PARTICLE_TEMPERATURE, MAX_PARTICLE_TEMPERATURE);
+                        }
+                    }
+                    if let Some(callback) = &model.phase
+                        && let Some(phase) = callback(&particle)
+                        && phase != particle.phase
+                    {
+                        events.push((model.on_phase.clone(), particle.phase, phase));
+                        particle.phase = phase;
+                    }
+                }
+                system.particles[index] = particle;
+                for (callback, from, to) in events {
+                    if let Some(callback) = callback {
+                        callback(&particle, from, to);
+                    }
+                }
+            }
+        }
+    }
+
+    fn exchange_cross_system(&mut self, dt: f64) {
+        if self.particle_systems.len() < 2 {
+            return;
+        }
+        let mut entries: Vec<(usize, usize)> = Vec::new();
+        let mut h = 0.0_f64;
+        for (si, system) in self.particle_systems.iter().enumerate() {
+            if !system.used || system.particles.is_empty() {
+                continue;
+            }
+            h = h.max(system.smoothing.max(system.radius * 2.0));
+            for pi in 0..system.particles.len() {
+                entries.push((si, pi));
+            }
+        }
+        if entries.len() < 2 || !h.is_finite() || h <= 0.0 {
+            return;
+        }
+        let h = h.min(64.0);
+        let inv_h = 1.0 / h;
+        let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (local, &(si, pi)) in entries.iter().enumerate() {
+            let particle = &self.particle_systems[si].particles[pi];
+            if !particle.x.is_finite() || !particle.y.is_finite() {
+                continue;
+            }
+            let cell = (
+                (particle.x * inv_h).floor() as i32,
+                (particle.y * inv_h).floor() as i32,
+            );
+            grid.entry(cell).or_default().push(local);
+        }
+        let n = entries.len();
+        let mut temp_deltas = vec![0.0_f64; n];
+        let mut wet_deltas = vec![0.0_f64; n];
+        let mut fuel_deltas = vec![0.0_f64; n];
+        let mut pos_deltas = vec![(0.0_f64, 0.0_f64); n];
+        let mut vel_deltas = vec![(0.0_f64, 0.0_f64); n];
+        let gravity = self.gravity;
+        for a_local in 0..n {
+            let (sa, pa) = entries[a_local];
+            let system_a = &self.particle_systems[sa];
+            let a = system_a.particles[pa];
+            if !a.x.is_finite() || !a.y.is_finite() {
+                continue;
+            }
+            let cx = (a.x * inv_h).floor() as i32;
+            let cy = (a.y * inv_h).floor() as i32;
+            for ox in -1..=1 {
+                for oy in -1..=1 {
+                    let Some(neighbors) = grid.get(&(cx + ox, cy + oy)) else {
+                        continue;
+                    };
+                    for &b_local in neighbors {
+                        if b_local <= a_local {
+                            continue;
+                        }
+                        let (sb, pb) = entries[b_local];
+                        if sa == sb {
+                            continue;
+                        }
+                        let system_b = &self.particle_systems[sb];
+                        if (system_a.category & system_b.mask) == 0
+                            || (system_b.category & system_a.mask) == 0
+                        {
+                            continue;
+                        }
+                        let b = system_b.particles[pb];
+                        let dx = b.x - a.x;
+                        let dy = b.y - a.y;
+                        let distance = dx.hypot(dy);
+                        if distance >= h || !distance.is_finite() {
+                            continue;
+                        }
+                        let weight = 1.0 - distance / h;
+                        let conduction = (system_a.conduction + system_b.conduction) * 0.5;
+                        let transfer = (conduction * weight * dt * 0.5).clamp(0.0, 0.25);
+                        let delta = (b.temperature - a.temperature) * transfer;
+                        temp_deltas[a_local] += delta;
+                        temp_deltas[b_local] -= delta;
+                        if a.burning && a.fuel > 0.0 {
+                            temp_deltas[b_local] += system_a.burn_heat * weight * dt * 0.35;
+                        }
+                        if b.burning && b.fuel > 0.0 {
+                            temp_deltas[a_local] += system_b.burn_heat * weight * dt * 0.35;
+                        }
+                        if a.phase == ParticlePhase::Liquid {
+                            wet_deltas[b_local] += weight * dt * 2.0;
+                            if b.burning {
+                                fuel_deltas[b_local] -= dt * 2.0 * weight;
+                            }
+                        }
+                        if b.phase == ParticlePhase::Liquid {
+                            wet_deltas[a_local] += weight * dt * 2.0;
+                            if a.burning {
+                                fuel_deltas[a_local] -= dt * 2.0 * weight;
+                            }
+                        }
+                        let min_distance = system_a.radius + system_b.radius;
+                        if distance > 1e-9 && distance < min_distance {
+                            let nx = dx / distance;
+                            let ny = dy / distance;
+                            let density_a = system_a.density.max(0.05);
+                            let density_b = system_b.density.max(0.05);
+                            let wa = density_b / (density_a + density_b);
+                            let wb = 1.0 - wa;
+                            let overlap = (min_distance - distance) * 0.25;
+                            pos_deltas[a_local].0 -= nx * overlap * wa;
+                            pos_deltas[a_local].1 -= ny * overlap * wa;
+                            pos_deltas[b_local].0 += nx * overlap * wb;
+                            pos_deltas[b_local].1 += ny * overlap * wb;
+                            let inv_ma = if a.mass > 0.0 { 1.0 / a.mass } else { 0.0 };
+                            let inv_mb = if b.mass > 0.0 { 1.0 / b.mass } else { 0.0 };
+                            let rvx = b.vx - a.vx;
+                            let rvy = b.vy - a.vy;
+                            let normal_speed = rvx * nx + rvy * ny;
+                            let denominator = inv_ma + inv_mb;
+                            if normal_speed < 0.0 && denominator > 1e-12 {
+                                let restitution =
+                                    (system_a.restitution + system_b.restitution) * 0.5;
+                                let impulse = -(1.0 + restitution) * normal_speed / denominator;
+                                vel_deltas[a_local].0 -= impulse * inv_ma * nx;
+                                vel_deltas[a_local].1 -= impulse * inv_ma * ny;
+                                vel_deltas[b_local].0 += impulse * inv_mb * nx;
+                                vel_deltas[b_local].1 += impulse * inv_mb * ny;
+                            }
+                            let buoyancy = (density_a - density_b) * weight * dt * 0.6;
+                            vel_deltas[a_local].0 += gravity.x * buoyancy;
+                            vel_deltas[a_local].1 += gravity.y * buoyancy;
+                            vel_deltas[b_local].0 -= gravity.x * buoyancy;
+                            vel_deltas[b_local].1 -= gravity.y * buoyancy;
+                        }
+                    }
+                }
+            }
+        }
+        for (local, &(si, pi)) in entries.iter().enumerate() {
+            let system = &mut self.particle_systems[si];
+            let particle = &mut system.particles[pi];
+            particle.temperature = (particle.temperature + temp_deltas[local])
+                .clamp(MIN_PARTICLE_TEMPERATURE, MAX_PARTICLE_TEMPERATURE);
+            particle.wetness = (particle.wetness + wet_deltas[local]).clamp(0.0, 1.0);
+            if fuel_deltas[local] < 0.0 {
+                particle.fuel = (particle.fuel + fuel_deltas[local]).max(0.0);
+                if particle.fuel <= 0.0 {
+                    particle.burning = false;
+                }
+            }
+            particle.x += pos_deltas[local].0;
+            particle.y += pos_deltas[local].1;
+            particle.vx += vel_deltas[local].0;
+            particle.vy += vel_deltas[local].1;
+        }
+        for system in &mut self.particle_systems {
+            if system.used {
+                system.update_phases();
+            }
+        }
+    }
+
+    fn break_joints(&mut self, dt: f64) {
+        let mut broken = Vec::new();
+        for joint in &self.joints {
+            if !joint.used || joint.break_force <= 0.0 {
+                continue;
+            }
+            let (Some(ai), Some(bi)) = (
+                index_by_id(&self.bodies, joint.a),
+                index_by_id(&self.bodies, joint.b),
+            ) else {
+                continue;
+            };
+            let a = &self.bodies[ai];
+            let b = &self.bodies[bi];
+            let stretch = match joint.kind {
+                JointKind::Distance | JointKind::Spring | JointKind::Rope => {
+                    (b.x - a.x).hypot(b.y - a.y) - joint.rest
+                }
+                _ => 0.0,
+            };
+            let reduced_mass = 1.0 / (a.inv_mass + b.inv_mass + 1e-9);
+            let relative_speed = (a.vx - b.vx).hypot(a.vy - b.vy);
+            let force = relative_speed * reduced_mass / dt.max(1e-5)
+                + stretch.abs() * joint.stiffness * 100.0;
+            if force.is_finite() && force > joint.break_force {
+                broken.push((joint.id, (a.x + b.x) * 0.5, (a.y + b.y) * 0.5));
+            }
+        }
+        for (id, x, y) in broken {
+            self.remove_joint(id);
+            self.effects.push(Effect {
+                x,
+                y,
+                radius: 4.0,
+                age: 0.0,
+                duration: 0.2,
+                color: [1.0, 0.8, 0.35, 0.9],
+            });
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn step_powder_pairs(
         system: &mut ParticleSystem,
@@ -2132,20 +2995,42 @@ impl World {
         h: f64,
         inv_h: f64,
         min_distance: f64,
+        active: &[usize],
+        gas: bool,
     ) {
         let fluidity = system.fluidity.clamp(0.0, 4.0);
         let flow_denominator = fluidity.max(0.05);
-        let viscosity = system.viscosity.max(0.0) * 0.25 / flow_denominator;
-        let pressure_strength = system.pressure.max(0.0) * fluidity;
-        let friction = (system.friction / flow_denominator).clamp(0.0, 1.0);
-        let cohesion = system.cohesion.max(0.0) / flow_denominator;
-        let restitution = system.restitution.clamp(0.0, 1.0);
-        let count = system.particles.len();
+        let viscosity = if gas {
+            system.viscosity.max(0.0) * 0.05
+        } else {
+            system.viscosity.max(0.0) * 0.25 / flow_denominator
+        };
+        let pressure_strength = if gas {
+            0.0
+        } else {
+            system.pressure.max(0.0) * fluidity
+        };
+        let friction = if gas {
+            0.0
+        } else {
+            (system.friction / flow_denominator).clamp(0.0, 1.0)
+        };
+        let cohesion = if gas {
+            0.0
+        } else {
+            system.cohesion.max(0.0) / flow_denominator
+        };
+        let restitution = if gas {
+            0.05
+        } else {
+            system.restitution.clamp(0.0, 1.0)
+        };
+        let count = active.len();
         let mut corrections = vec![(0.0_f64, 0.0_f64); count];
 
         for i in 0..count {
             let (cx, cy) = {
-                let particle = &system.particles[i];
+                let particle = &system.particles[active[i]];
                 if !particle.x.is_finite() || !particle.y.is_finite() {
                     continue;
                 }
@@ -2163,8 +3048,10 @@ impl World {
                         if j <= i {
                             continue;
                         }
-                        let a = system.particles[i];
-                        let b = system.particles[j];
+                        let ai = active[i];
+                        let bj = active[j];
+                        let a = system.particles[ai];
+                        let b = system.particles[bj];
                         let dx = b.x - a.x;
                         let dy = b.y - a.y;
                         let distance_sq = dx * dx + dy * dy;
@@ -2195,61 +3082,84 @@ impl World {
                             corrections[j].0 += nx * share_b;
                             corrections[j].1 += ny * share_b;
 
-                            let rvx = system.particles[j].vx - system.particles[i].vx;
-                            let rvy = system.particles[j].vy - system.particles[i].vy;
+                            let rvx = system.particles[bj].vx - system.particles[ai].vx;
+                            let rvy = system.particles[bj].vy - system.particles[ai].vy;
                             let normal_speed = rvx * nx + rvy * ny;
                             let mut normal_impulse = 0.0;
                             if normal_speed < 0.0 {
                                 normal_impulse = -(1.0 + restitution) * normal_speed / inv_sum;
-                                system.particles[i].vx -= normal_impulse * inv_mass_a * nx;
-                                system.particles[i].vy -= normal_impulse * inv_mass_a * ny;
-                                system.particles[j].vx += normal_impulse * inv_mass_b * nx;
-                                system.particles[j].vy += normal_impulse * inv_mass_b * ny;
+                                system.particles[ai].vx -= normal_impulse * inv_mass_a * nx;
+                                system.particles[ai].vy -= normal_impulse * inv_mass_a * ny;
+                                system.particles[bj].vx += normal_impulse * inv_mass_b * nx;
+                                system.particles[bj].vy += normal_impulse * inv_mass_b * ny;
                             }
 
                             if friction > 0.0 {
                                 let tx = -ny;
                                 let ty = nx;
-                                let rvx = system.particles[j].vx - system.particles[i].vx;
-                                let rvy = system.particles[j].vy - system.particles[i].vy;
+                                let rvx = system.particles[bj].vx - system.particles[ai].vx;
+                                let rvy = system.particles[bj].vy - system.particles[ai].vy;
                                 let tangent_speed = rvx * tx + rvy * ty;
                                 let limit = friction * normal_impulse.abs();
                                 let tangent_impulse =
                                     (-tangent_speed / inv_sum).clamp(-limit, limit);
-                                system.particles[i].vx -= tangent_impulse * inv_mass_a * tx;
-                                system.particles[i].vy -= tangent_impulse * inv_mass_a * ty;
-                                system.particles[j].vx += tangent_impulse * inv_mass_b * tx;
-                                system.particles[j].vy += tangent_impulse * inv_mass_b * ty;
+                                system.particles[ai].vx -= tangent_impulse * inv_mass_a * tx;
+                                system.particles[ai].vy -= tangent_impulse * inv_mass_a * ty;
+                                system.particles[bj].vx += tangent_impulse * inv_mass_b * tx;
+                                system.particles[bj].vy += tangent_impulse * inv_mass_b * ty;
                             }
                         }
 
                         if pressure_strength > 0.0 && distance > 1e-9 {
                             let falloff = 1.0 - distance / h;
                             let push = pressure_strength * falloff * falloff * dt;
-                            system.particles[i].vx -= nx * push;
-                            system.particles[i].vy -= ny * push;
-                            system.particles[j].vx += nx * push;
-                            system.particles[j].vy += ny * push;
+                            system.particles[ai].vx -= nx * push;
+                            system.particles[ai].vy -= ny * push;
+                            system.particles[bj].vx += nx * push;
+                            system.particles[bj].vy += ny * push;
                         }
 
                         if cohesion > 0.0 && distance > min_distance && distance > 1e-9 {
                             let falloff = 1.0 - distance / h;
-                            let pull = cohesion * falloff * dt;
-                            system.particles[i].vx += nx * pull;
-                            system.particles[i].vy += ny * pull;
-                            system.particles[j].vx -= nx * pull;
-                            system.particles[j].vy -= ny * pull;
+                            let wet_bonus = 1.0 + (a.wetness + b.wetness);
+                            let pull = cohesion * wet_bonus * falloff * dt;
+                            system.particles[ai].vx += nx * pull;
+                            system.particles[ai].vy += ny * pull;
+                            system.particles[bj].vx -= nx * pull;
+                            system.particles[bj].vy -= ny * pull;
+                        }
+                        if !gas
+                            && (a.wetness != b.wetness
+                                || a.phase == ParticlePhase::Liquid
+                                || b.phase == ParticlePhase::Liquid)
+                        {
+                            let flow = (b.wetness - a.wetness) * 0.08 * dt;
+                            system.particles[ai].wetness = (a.wetness
+                                + flow
+                                + if b.phase == ParticlePhase::Liquid {
+                                    dt * 1.5
+                                } else {
+                                    0.0
+                                })
+                            .clamp(0.0, 1.0);
+                            system.particles[bj].wetness = (b.wetness - flow
+                                + if a.phase == ParticlePhase::Liquid {
+                                    dt * 1.5
+                                } else {
+                                    0.0
+                                })
+                            .clamp(0.0, 1.0);
                         }
 
                         if viscosity > 0.0 && distance > 1e-9 {
                             let falloff = 1.0 - distance / h;
                             let transfer = (viscosity * falloff * dt).clamp(0.0, 0.5);
-                            let dvx = system.particles[j].vx - system.particles[i].vx;
-                            let dvy = system.particles[j].vy - system.particles[i].vy;
-                            system.particles[i].vx += dvx * transfer;
-                            system.particles[i].vy += dvy * transfer;
-                            system.particles[j].vx -= dvx * transfer;
-                            system.particles[j].vy -= dvy * transfer;
+                            let dvx = system.particles[bj].vx - system.particles[ai].vx;
+                            let dvy = system.particles[bj].vy - system.particles[ai].vy;
+                            system.particles[ai].vx += dvx * transfer;
+                            system.particles[ai].vy += dvy * transfer;
+                            system.particles[bj].vx -= dvx * transfer;
+                            system.particles[bj].vy -= dvy * transfer;
                         }
                     }
                 }
@@ -2257,7 +3167,8 @@ impl World {
         }
 
         let max_correction = system.radius.max(0.1);
-        for (particle, (cx, cy)) in system.particles.iter_mut().zip(corrections) {
+        for (&index, (cx, cy)) in active.iter().zip(corrections) {
+            let particle = &mut system.particles[index];
             let len = (cx * cx + cy * cy).sqrt();
             let scale = if len > max_correction {
                 max_correction / len
@@ -2272,137 +3183,206 @@ impl World {
     fn step_fluid_pairs(
         system: &mut ParticleSystem,
         sub_dt: f64,
-        grid: &HashMap<(i32, i32), Vec<usize>>,
         h: f64,
-        inv_h: f64,
+        scratch: &mut FluidScratch,
+        active: &[usize],
     ) {
-        let count = system.particles.len();
+        let count = active.len();
         if count == 0 {
             return;
         }
+        if scratch.densities.len() != count {
+            scratch.densities.resize(count, 0.0);
+            scratch.supports.resize(count, 0.0);
+            scratch.lambdas.resize(count, 0.0);
+            scratch.denominators.resize(count, 0.0);
+            scratch.deltas.resize(count, (0.0, 0.0));
+            scratch.surface.resize(count, 0.0);
+        }
         let h2 = h * h;
         let fluidity = system.fluidity.clamp(0.0, 4.0).max(0.05);
-        let rest_density = fluid_rest_density(
-            system.particle_mass,
-            system.spacing.max(system.radius * 1.5),
-            h,
-        );
-        let stiffness = system.pressure.max(0.0) * fluidity * rest_density * 4_000.0;
-        let xsph = (system.viscosity.max(0.0) / fluidity * 20.0).clamp(0.0, 200.0);
+        let mass = system.particle_mass.max(1e-9);
+        let pressure = if system.kind == ParticleKind::Powder {
+            system.pressure.max(18.0)
+        } else {
+            system.pressure
+        };
+        let rest_density = fluid_rest_density(mass, system.spacing.max(system.radius * 1.5), h);
+        let pressure_scale = (pressure.max(0.0) * fluidity / 18.0).clamp(0.0, 1.0);
+        let compliance = 4.0 / (pressure.max(0.01) * fluidity);
         let cohesion = system.cohesion.max(0.0);
+        let viscosity = system.viscosity.max(0.0) / fluidity.max(0.25);
         let spiky = 30.0 / (std::f64::consts::PI * h.powi(5));
-        let mut densities = vec![system.particle_mass * poly6_2d(0.0, h); count];
+        let poly6_self = poly6_2d(0.0, h);
+        let poly6_ref = poly6_2d(0.0625 * h2, h).max(1e-12);
+        let cohesion_norm = (0.25 * h2) * (0.25 * h2);
+        let impact_damping = viscosity * 60.0 + cohesion * 0.0004;
+        let max_delta = h * 0.25;
+        let iterations = if pressure > 60.0 { 3 } else { 2 };
 
-        for i in 0..count {
-            let (cx, cy) = {
-                let particle = &system.particles[i];
-                if !particle.x.is_finite() || !particle.y.is_finite() {
-                    continue;
-                }
-                (
-                    (particle.x * inv_h).floor() as i32,
-                    (particle.y * inv_h).floor() as i32,
-                )
-            };
-            for ox in -1..=1 {
-                for oy in -1..=1 {
-                    let Some(neighbors) = grid.get(&(cx + ox, cy + oy)) else {
-                        continue;
-                    };
-                    for &j in neighbors {
-                        if j == i {
-                            continue;
-                        }
-                        let a = system.particles[i];
-                        let b = system.particles[j];
-                        let dx = b.x - a.x;
-                        let dy = b.y - a.y;
-                        let r2 = dx * dx + dy * dy;
-                        if r2 < h2 {
-                            densities[i] += system.particle_mass * poly6_2d(r2, h);
-                        }
+        let spacing = system.spacing.max(system.radius * 1.5);
+        let poly6_spacing = poly6_2d(spacing * spacing, h).max(1e-12);
+        let full_support =
+            (rest_density / (mass * poly6_spacing) - poly6_self / poly6_spacing).max(1.0);
+
+        build_fluid_pairs(1.0 / (h * 1.5), h * 1.25, scratch);
+        let predicted = &mut scratch.predicted;
+        let pairs = &scratch.pairs;
+        let densities = &mut scratch.densities;
+        let supports = &mut scratch.supports;
+        let lambdas = &mut scratch.lambdas;
+        let denominators = &mut scratch.denominators;
+        let deltas = &mut scratch.deltas;
+        let surface = &mut scratch.surface;
+
+        if pressure_scale > 0.0 {
+            for _ in 0..iterations {
+                densities.fill(mass * poly6_self);
+                for &(i, j) in pairs {
+                    let dx = predicted[j].0 - predicted[i].0;
+                    let dy = predicted[j].1 - predicted[i].1;
+                    let r2 = dx * dx + dy * dy;
+                    if r2 < h2 {
+                        let w = mass * poly6_2d(r2, h);
+                        densities[i] += w;
+                        densities[j] += w;
                     }
+                }
+
+                let max_compression = densities
+                    .iter()
+                    .take(count)
+                    .map(|density| density / rest_density - 1.0)
+                    .fold(0.0_f64, f64::max);
+                if max_compression <= 0.01 {
+                    break;
+                }
+
+                denominators.fill(0.0);
+                deltas.fill((0.0, 0.0));
+                for &(i, j) in pairs {
+                    let dx = predicted[j].0 - predicted[i].0;
+                    let dy = predicted[j].1 - predicted[i].1;
+                    let r2 = dx * dx + dy * dy;
+                    if r2 >= h2 || r2 <= 1e-12 {
+                        continue;
+                    }
+                    let r = r2.sqrt();
+                    let g = spiky * (h - r) * (h - r) * mass / rest_density;
+                    let gx = -dx / r * g;
+                    let gy = -dy / r * g;
+                    let g2 = gx * gx + gy * gy;
+                    denominators[i] += g2;
+                    denominators[j] += g2;
+                    deltas[i].0 -= gx;
+                    deltas[i].1 -= gy;
+                    deltas[j].0 += gx;
+                    deltas[j].1 += gy;
+                }
+
+                for i in 0..count {
+                    let c = (densities[i] / rest_density - 1.0).max(0.0);
+                    if c <= 0.0 {
+                        lambdas[i] = 0.0;
+                        continue;
+                    }
+                    let grad = deltas[i].0 * deltas[i].0 + deltas[i].1 * deltas[i].1;
+                    lambdas[i] = -c / (denominators[i] + grad + compliance);
+                }
+
+                deltas.fill((0.0, 0.0));
+                for &(i, j) in pairs {
+                    let dx = predicted[j].0 - predicted[i].0;
+                    let dy = predicted[j].1 - predicted[i].1;
+                    let r2 = dx * dx + dy * dy;
+                    if r2 >= h2 || r2 <= 1e-12 {
+                        continue;
+                    }
+                    let r = r2.sqrt();
+                    let nx = dx / r;
+                    let ny = dy / r;
+                    let scorr = -2.0 * (poly6_2d(r2, h) / poly6_ref).powi(8);
+                    let factor =
+                        (lambdas[i] + lambdas[j] + scorr) * spiky * (h - r) * (h - r) * mass
+                            / rest_density
+                            * pressure_scale;
+                    deltas[i].0 += nx * factor;
+                    deltas[i].1 += ny * factor;
+                    deltas[j].0 -= nx * factor;
+                    deltas[j].1 -= ny * factor;
+                }
+
+                for (local, &index) in active.iter().enumerate() {
+                    let particle = &mut system.particles[index];
+                    let (dx, dy) = deltas[local];
+                    let len = (dx * dx + dy * dy).sqrt();
+                    let scale = if len > max_delta {
+                        max_delta / len
+                    } else {
+                        1.0
+                    };
+                    let ddx = dx * scale;
+                    let ddy = dy * scale;
+                    let kick = h * 8.0;
+                    particle.x += ddx;
+                    particle.y += ddy;
+                    particle.vx += (ddx / sub_dt).clamp(-kick, kick);
+                    particle.vy += (ddy / sub_dt).clamp(-kick, kick);
+                    predicted[local].0 += ddx;
+                    predicted[local].1 += ddy;
                 }
             }
         }
 
-        let mut pressures = vec![0.0; count];
-        for i in 0..count {
-            let ratio = (densities[i] / rest_density).clamp(0.6, 3.0);
-            pressures[i] = stiffness * (ratio - 1.0);
+        densities.fill(mass * poly6_self);
+        supports.fill(0.0);
+        for &(i, j) in pairs {
+            let dx = predicted[j].0 - predicted[i].0;
+            let dy = predicted[j].1 - predicted[i].1;
+            let r2 = dx * dx + dy * dy;
+            if r2 < h2 {
+                let w = poly6_2d(r2, h);
+                densities[i] += mass * w;
+                densities[j] += mass * w;
+                let support = w / poly6_spacing;
+                supports[i] += support;
+                supports[j] += support;
+            }
         }
 
         for i in 0..count {
-            let (cx, cy) = {
-                let particle = &system.particles[i];
-                if !particle.x.is_finite() || !particle.y.is_finite() {
-                    continue;
-                }
-                (
-                    (particle.x * inv_h).floor() as i32,
-                    (particle.y * inv_h).floor() as i32,
-                )
-            };
-            for ox in -1..=1 {
-                for oy in -1..=1 {
-                    let Some(neighbors) = grid.get(&(cx + ox, cy + oy)) else {
-                        continue;
-                    };
-                    for &j in neighbors {
-                        if j <= i {
-                            continue;
-                        }
-                        let a = system.particles[i];
-                        let b = system.particles[j];
-                        let dx = b.x - a.x;
-                        let dy = b.y - a.y;
-                        let r2 = dx * dx + dy * dy;
-                        if r2 >= h2 || r2 <= 1e-12 {
-                            continue;
-                        }
-                        let distance = r2.sqrt();
-                        let nx = dx / distance;
-                        let ny = dy / distance;
-                        let rho_a = densities[i].max(rest_density * 0.1);
-                        let rho_b = densities[j].max(rest_density * 0.1);
-                        let grad = spiky * (h - distance) * (h - distance);
-                        let impulse = (system.particle_mass * (pressures[i] + pressures[j])
-                            / (2.0 * rho_a * rho_b)
-                            * grad
-                            * sub_dt)
-                            .clamp(-5.0, 5.0);
-                        let pax = -nx * impulse;
-                        let pay = -ny * impulse;
-                        system.particles[i].vx += pax;
-                        system.particles[i].vy += pay;
-                        system.particles[j].vx -= pax;
-                        system.particles[j].vy -= pay;
+            surface[i] = (1.0 - (supports[i] / full_support).min(1.0)).clamp(0.0, 1.0);
+        }
 
-                        if xsph > 0.0 {
-                            let blend = (xsph * system.particle_mass / (rho_a + rho_b)
-                                * poly6_2d(r2, h)
-                                * sub_dt)
-                                .clamp(0.0, 0.25);
-                            let dvx = system.particles[j].vx - system.particles[i].vx;
-                            let dvy = system.particles[j].vy - system.particles[i].vy;
-                            system.particles[i].vx += dvx * blend;
-                            system.particles[i].vy += dvy * blend;
-                            system.particles[j].vx -= dvx * blend;
-                            system.particles[j].vy -= dvy * blend;
-                        }
-
-                        if cohesion > 0.0
-                            && densities[i] < rest_density
-                            && densities[j] < rest_density
-                        {
-                            let pull = cohesion * (1.0 - distance / h) * sub_dt * 0.1;
-                            system.particles[i].vx += nx * pull;
-                            system.particles[i].vy += ny * pull;
-                            system.particles[j].vx -= nx * pull;
-                            system.particles[j].vy -= ny * pull;
-                        }
-                    }
-                }
+        for &(i, j) in pairs {
+            let dx = predicted[j].0 - predicted[i].0;
+            let dy = predicted[j].1 - predicted[i].1;
+            let r2 = dx * dx + dy * dy;
+            if r2 >= h2 || r2 <= 1e-12 {
+                continue;
+            }
+            let r = r2.sqrt();
+            let nx = dx / r;
+            let ny = dy / r;
+            if cohesion > 0.0 || impact_damping > 0.0 {
+                let kernel = (h - r) * (h - r) * r * r / cohesion_norm;
+                let pull = cohesion * surface[i] * surface[j] * kernel * sub_dt * 0.25;
+                let rvn = (system.particles[j].vx - system.particles[i].vx) * nx
+                    + (system.particles[j].vy - system.particles[i].vy) * ny;
+                let damp = rvn * impact_damping * kernel * sub_dt;
+                system.particles[i].vx += nx * (pull + damp);
+                system.particles[i].vy += ny * (pull + damp);
+                system.particles[j].vx -= nx * (pull + damp);
+                system.particles[j].vy -= ny * (pull + damp);
+            }
+            if viscosity > 0.0 {
+                let blend = ((viscosity * 12.0 + 0.2) * (1.0 - r / h) * sub_dt).clamp(0.0, 0.15);
+                let dvx = system.particles[j].vx - system.particles[i].vx;
+                let dvy = system.particles[j].vy - system.particles[i].vy;
+                system.particles[i].vx += dvx * blend;
+                system.particles[i].vy += dvy * blend;
+                system.particles[j].vx -= dvx * blend;
+                system.particles[j].vy -= dvy * blend;
             }
         }
     }
@@ -2413,18 +3393,42 @@ impl World {
             self.gravity.y * system.gravity_scale,
         );
         let damping = (1.0 - system.damping * dt).clamp(0.0, 1.0);
+        let gas_damping = (1.0 - system.damping.max(0.2) * dt).clamp(0.0, 1.0);
         for particle in &mut system.particles {
-            particle.vx = (particle.vx + gravity.x * dt) * damping;
-            particle.vy = (particle.vy + gravity.y * dt) * damping;
+            let (lift, damp) = if particle.phase == ParticlePhase::Gas {
+                (-0.45, gas_damping)
+            } else {
+                (1.0, damping)
+            };
+            particle.vx = (particle.vx + gravity.x * lift * dt) * damp;
+            particle.vy = (particle.vy + gravity.y * lift * dt) * damp;
         }
         self.apply_particle_fields(system, dt);
 
         let h = system.smoothing.max(system.radius * 2.0).max(1e-3);
+        Self::apply_particle_heat(system, dt, h);
+        let mut solid_indices = Vec::new();
+        let mut liquid_indices = Vec::new();
+        let mut gas_indices = Vec::new();
+        for (index, particle) in system.particles.iter().enumerate() {
+            match particle.phase {
+                ParticlePhase::Solid => solid_indices.push(index),
+                ParticlePhase::Liquid => liquid_indices.push(index),
+                ParticlePhase::Gas => gas_indices.push(index),
+            }
+        }
         let min_distance = system.radius * 2.0;
         let max_speed = system.max_velocity.max(0.0);
         let max_move = (h * 0.5).max(system.radius * 0.5);
         let speed_cap = if max_speed > 0.0 { max_speed } else { 4000.0 };
-        let mut substeps = ((speed_cap * dt) / max_move).ceil() as usize;
+        let peak_speed = system
+            .particles
+            .iter()
+            .map(|particle| particle.vx.hypot(particle.vy))
+            .filter(|speed| speed.is_finite())
+            .fold(0.0_f64, f64::max)
+            .min(speed_cap);
+        let mut substeps = ((peak_speed * dt) / max_move).ceil() as usize;
         substeps = substeps.clamp(1, 8);
         let sub_dt = dt / substeps as f64;
         if system.collision {
@@ -2437,8 +3441,18 @@ impl World {
             ..QueryFilter::default()
         };
 
+        let mut fluid_scratch = if liquid_indices.is_empty() {
+            None
+        } else {
+            Some(FluidScratch::default())
+        };
+        let mut sweep_impulses = Vec::new();
+        let mut impulses = Vec::new();
+        let mut body_temp_deltas = Vec::new();
+        let mut pre_pair_positions = Vec::with_capacity(system.particles.len());
+
         for _ in 0..substeps {
-            let mut sweep_impulses = Vec::new();
+            sweep_impulses.clear();
             if system.collision {
                 let query = self.broad_phase.as_query_pipeline(
                     self.narrow_phase.query_dispatcher(),
@@ -2464,37 +3478,78 @@ impl World {
                 }
             }
 
-            let inv_h = 1.0 / h;
-            let mut grid: HashMap<(i32, i32), Vec<usize>> =
-                HashMap::with_capacity(system.particles.len() / 4 + 1);
-            for (index, particle) in system.particles.iter().enumerate() {
-                if !particle.x.is_finite() || !particle.y.is_finite() {
-                    continue;
-                }
-                let cell = (
-                    (particle.x * inv_h).floor() as i32,
-                    (particle.y * inv_h).floor() as i32,
-                );
-                grid.entry(cell).or_default().push(index);
+            pre_pair_positions.clear();
+            for particle in &system.particles {
+                pre_pair_positions.push((particle.x, particle.y));
             }
 
-            if system.kind == ParticleKind::Fluid {
-                Self::step_fluid_pairs(system, sub_dt, &grid, h, inv_h);
-            } else {
-                Self::step_powder_pairs(system, dt, &grid, h, inv_h, min_distance);
+            let inv_h = 1.0 / h;
+            if let Some(scratch) = fluid_scratch.as_mut() {
+                scratch.predicted.clear();
+                scratch.predicted.reserve(liquid_indices.len());
+                for &index in &liquid_indices {
+                    let particle = &system.particles[index];
+                    scratch.predicted.push((particle.x, particle.y));
+                }
+                Self::step_fluid_pairs(system, sub_dt, h, scratch, &liquid_indices);
+            }
+            for (active, gas) in [(&solid_indices, false), (&gas_indices, true)] {
+                if active.is_empty() {
+                    continue;
+                }
+                let mut grid: HashMap<(i32, i32), Vec<usize>> =
+                    HashMap::with_capacity(active.len() / 4 + 1);
+                for (local, &index) in active.iter().enumerate() {
+                    let particle = &system.particles[index];
+                    let (x, y) = (particle.x, particle.y);
+                    if !x.is_finite() || !y.is_finite() {
+                        continue;
+                    }
+                    let cell = ((x * inv_h).floor() as i32, (y * inv_h).floor() as i32);
+                    grid.entry(cell).or_default().push(local);
+                }
+                let separation = if gas {
+                    min_distance * 0.75
+                } else {
+                    min_distance
+                };
+                Self::step_powder_pairs(system, dt, &grid, h, inv_h, separation, active, gas);
             }
 
             if system.collision {
-                for (id, ix, iy, px, py) in sweep_impulses {
-                    self.apply_impulse_at(id, ix, iy, px, py);
+                for &(id, ix, iy, px, py) in &sweep_impulses {
+                    if ix != 0.0 || iy != 0.0 {
+                        self.apply_impulse_at(id, ix, iy, px, py);
+                    }
                 }
-                let mut impulses = Vec::new();
+                impulses.clear();
                 for index in 0..system.particles.len() {
-                    self.resolve_particle_body(system, index, &mut impulses);
+                    let (prev_x, prev_y) = pre_pair_positions
+                        .get(index)
+                        .copied()
+                        .unwrap_or((f64::NAN, f64::NAN));
+                    self.resolve_particle_body(
+                        system,
+                        index,
+                        prev_x,
+                        prev_y,
+                        sub_dt,
+                        &mut impulses,
+                        &mut body_temp_deltas,
+                    );
                 }
-                for (id, ix, iy, px, py) in impulses {
-                    self.apply_impulse_at(id, ix, iy, px, py);
+                for &(id, ix, iy, px, py) in &impulses {
+                    if ix != 0.0 || iy != 0.0 {
+                        self.apply_impulse_at(id, ix, iy, px, py);
+                    }
                 }
+                for &(id, delta) in &body_temp_deltas {
+                    if let Some(body) = self.body_mut(id) {
+                        body.temperature = (body.temperature + delta)
+                            .clamp(MIN_PARTICLE_TEMPERATURE, MAX_PARTICLE_TEMPERATURE);
+                    }
+                }
+                body_temp_deltas.clear();
             }
         }
 
@@ -2522,6 +3577,45 @@ impl World {
                 {
                     continue;
                 }
+                if field.kind == FieldKind::Heat {
+                    if let Some(ratio) = field_ratio(field, particle.x, particle.y) {
+                        let delta = field.strength * falloff_value(field.falloff, ratio) * dt;
+                        particle.temperature = (particle.temperature + delta)
+                            .clamp(MIN_PARTICLE_TEMPERATURE, MAX_PARTICLE_TEMPERATURE);
+                    }
+                    continue;
+                }
+                if field.kind == FieldKind::Custom {
+                    if let (Some(ratio), Some(Some(callback))) = (
+                        field_ratio(field, particle.x, particle.y),
+                        self.custom_field_fns.get(field.fn_id),
+                    ) {
+                        let weight = falloff_value(field.falloff, ratio);
+                        let (fx, fy, dtemp) = callback(
+                            particle.x,
+                            particle.y,
+                            particle.vx,
+                            particle.vy,
+                            particle.temperature,
+                            weight,
+                        );
+                        let scale = field.strength * weight;
+                        let inv_mass = if particle.mass > 0.0 {
+                            1.0 / particle.mass
+                        } else {
+                            0.0
+                        };
+                        if fx.is_finite() && fy.is_finite() && scale.is_finite() && scale != 0.0 {
+                            particle.vx += fx * scale * inv_mass * dt;
+                            particle.vy += fy * scale * inv_mass * dt;
+                        }
+                        if dtemp.is_finite() && scale.is_finite() {
+                            particle.temperature = (particle.temperature + dtemp * scale * dt)
+                                .clamp(MIN_PARTICLE_TEMPERATURE, MAX_PARTICLE_TEMPERATURE);
+                        }
+                    }
+                    continue;
+                }
                 let inv_mass = if particle.mass > 0.0 {
                     1.0 / particle.mass
                 } else {
@@ -2546,6 +3640,105 @@ impl World {
                 particle.vy += force.y * inv_mass * dt;
             }
         }
+    }
+
+    fn apply_particle_heat(system: &mut ParticleSystem, dt: f64, h: f64) {
+        if system.cooling > 0.0 {
+            let factor = 1.0 - (-system.cooling * dt).exp();
+            for particle in &mut system.particles {
+                particle.temperature += (system.ambient - particle.temperature) * factor;
+            }
+        }
+        if let Some(ignition) = system.ignition {
+            for particle in &mut system.particles {
+                if particle.temperature > ignition && particle.fuel > 0.0 && particle.wetness < 0.6
+                {
+                    particle.burning = true;
+                }
+                if particle.wetness >= 0.6 {
+                    particle.burning = false;
+                }
+                particle.wetness = (particle.wetness - dt * 0.08).max(0.0);
+                if particle.burning {
+                    particle.temperature += system.burn_heat * system.burn_rate * dt;
+                    particle.fuel = (particle.fuel - system.burn_rate * dt).max(0.0);
+                    if particle.fuel <= 0.0 {
+                        particle.burning = false;
+                    }
+                }
+            }
+        } else {
+            for particle in &mut system.particles {
+                particle.wetness = (particle.wetness - dt * 0.08).max(0.0);
+            }
+        }
+        if system.conduction > 0.0 && system.particles.len() > 1 {
+            let inv_h = 1.0 / h;
+            let mut grid: HashMap<(i32, i32), Vec<usize>> =
+                HashMap::with_capacity(system.particles.len() / 4 + 1);
+            for (index, particle) in system.particles.iter().enumerate() {
+                if !particle.x.is_finite() || !particle.y.is_finite() {
+                    continue;
+                }
+                let cell = (
+                    (particle.x * inv_h).floor() as i32,
+                    (particle.y * inv_h).floor() as i32,
+                );
+                grid.entry(cell).or_default().push(index);
+            }
+            let mut deltas = vec![0.0_f64; system.particles.len()];
+            for i in 0..system.particles.len() {
+                let (cx, cy, temp_i) = {
+                    let particle = &system.particles[i];
+                    if !particle.x.is_finite() || !particle.y.is_finite() {
+                        continue;
+                    }
+                    (
+                        (particle.x * inv_h).floor() as i32,
+                        (particle.y * inv_h).floor() as i32,
+                        particle.temperature,
+                    )
+                };
+                for ox in -1..=1 {
+                    for oy in -1..=1 {
+                        let Some(neighbors) = grid.get(&(cx + ox, cy + oy)) else {
+                            continue;
+                        };
+                        for &j in neighbors {
+                            if j <= i {
+                                continue;
+                            }
+                            let b = &system.particles[j];
+                            let dx = b.x - system.particles[i].x;
+                            let dy = b.y - system.particles[i].y;
+                            let distance_sq = dx * dx + dy * dy;
+                            if distance_sq >= h * h {
+                                continue;
+                            }
+                            let weight = 1.0 - distance_sq.sqrt() / h;
+                            let transfer = (system.conduction * weight * dt * 0.5).clamp(0.0, 0.25);
+                            let delta = (b.temperature - temp_i) * transfer;
+                            deltas[i] += delta;
+                            deltas[j] -= delta;
+                            if system.burn_heat > 0.0 {
+                                let burn = system.burn_heat * system.burn_rate * weight * dt * 0.25;
+                                if system.particles[i].burning && system.particles[i].fuel > 0.0 {
+                                    deltas[j] += burn;
+                                }
+                                if system.particles[j].burning && system.particles[j].fuel > 0.0 {
+                                    deltas[i] += burn;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (particle, delta) in system.particles.iter_mut().zip(deltas) {
+                particle.temperature = (particle.temperature + delta)
+                    .clamp(MIN_PARTICLE_TEMPERATURE, MAX_PARTICLE_TEMPERATURE);
+            }
+        }
+        system.update_phases();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2625,8 +3818,8 @@ impl World {
                             let normal_impulse = -(1.0 + restitution) * normal_speed / denominator;
                             particle.vx += normal_impulse * inv_mass * nx;
                             particle.vy += normal_impulse * inv_mass * ny;
-                            let coupling = system.coupling.clamp(0.0, 4.0);
-                            if inv_body_mass > 0.0 {
+                            let coupling = (system.coupling * system.density).clamp(0.0, 4.0);
+                            if inv_body_mass > 0.0 && coupling > 0.0 {
                                 impulses.push((
                                     id,
                                     -normal_impulse * nx * coupling,
@@ -2650,7 +3843,7 @@ impl World {
                                         (-tangent_speed / tangent_denominator).clamp(-limit, limit);
                                     particle.vx += tangent_impulse * inv_mass * tx;
                                     particle.vy += tangent_impulse * inv_mass * ty;
-                                    if inv_body_mass > 0.0 {
+                                    if inv_body_mass > 0.0 && coupling > 0.0 {
                                         impulses.push((
                                             id,
                                             -tangent_impulse * tx * coupling,
@@ -2685,11 +3878,16 @@ impl World {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_particle_body(
         &mut self,
         system: &mut ParticleSystem,
         index: usize,
+        prev_x: f64,
+        prev_y: f64,
+        dt: f64,
         impulses: &mut Vec<(usize, f64, f64, f64, f64)>,
+        body_temp_deltas: &mut Vec<(usize, f64)>,
     ) {
         let Some(particle) = system.particles.get(index).copied() else {
             return;
@@ -2697,156 +3895,144 @@ impl World {
         if !particle.x.is_finite() || !particle.y.is_finite() {
             return;
         }
-        let query_radius = (system.radius * 2.0 + 1.0).max(1.0);
+        let move_dist = if prev_x.is_finite() && prev_y.is_finite() {
+            (particle.x - prev_x).hypot(particle.y - prev_y)
+        } else {
+            0.0
+        };
+        let query_radius = (move_dist + system.radius * 2.0 + 1.0).max(1.0);
         let ids = self.query_circle(
             Vec2::new(particle.x, particle.y),
             query_radius,
             system.category,
             system.mask,
         );
+        let coupling = system.coupling.clamp(0.0, 4.0);
+        let restitution = system.restitution.clamp(0.0, 1.0);
+        let max_correct = move_dist + system.radius * 16.0 + 512.0;
         for id in ids {
-            let Some((nx, ny, penetration, contact_x, contact_y)) =
-                self.particle_body_contact(id, particle.x, particle.y, system.radius)
-            else {
-                continue;
-            };
             let Some(body) = self.body(id) else {
                 continue;
             };
             if body.sensor {
                 continue;
             }
-            let correct = penetration.min(system.radius * 2.0 + 0.5);
-            if correct > 0.0
-                && let Some(particle) = system.particles.get_mut(index)
-            {
-                particle.x += nx * correct;
-                particle.y += ny * correct;
-            }
+            let body_x = body.x;
+            let body_y = body.y;
             let dynamic = body.kind == BodyType::Dynamic;
             let inv_body_mass = if dynamic { body.inv_mass } else { 0.0 };
             let inv_body_inertia = if dynamic { body.inv_inertia } else { 0.0 };
-            let body_vx = body.vx - body.omega * (contact_y - body.y);
-            let body_vy = body.vy + body.omega * (contact_x - body.x);
-            let rvx = particle.vx - body_vx;
-            let rvy = particle.vy - body_vy;
-            let normal_speed = rvx * nx + rvy * ny;
-            if normal_speed >= 0.0 {
+            let body_base_vx = body.vx;
+            let body_base_vy = body.vy;
+            let body_omega = body.omega;
+            let Some(handles) = self.collider_handles.get(&id) else {
                 continue;
-            }
-            let inv_mass = if particle.mass > 0.0 {
-                1.0 / particle.mass
-            } else {
-                0.0
             };
-            if inv_mass <= 1e-12 {
-                continue;
-            }
-            let rx = contact_x - body.x;
-            let ry = contact_y - body.y;
-            let rn = rx * ny - ry * nx;
-            let denominator = inv_mass + inv_body_mass + rn * rn * inv_body_inertia;
-            if denominator <= 1e-12 {
-                continue;
-            }
-            let restitution = system.restitution.clamp(0.0, 1.0);
-            let normal_impulse = -(1.0 + restitution) * normal_speed / denominator;
-            if let Some(particle) = system.particles.get_mut(index) {
-                particle.vx += normal_impulse * inv_mass * nx;
-                particle.vy += normal_impulse * inv_mass * ny;
-            }
-            let coupling = system.coupling.clamp(0.0, 4.0);
-            if inv_body_mass > 0.0 {
-                impulses.push((
-                    id,
-                    -normal_impulse * nx * coupling,
-                    -normal_impulse * ny * coupling,
-                    contact_x,
-                    contact_y,
-                ));
-            }
-
-            if system.friction > 0.0 {
-                let tx = -ny;
-                let ty = nx;
-                let rvx = system.particles[index].vx - body_vx;
-                let rvy = system.particles[index].vy - body_vy;
-                let tangent_speed = rvx * tx + rvy * ty;
-                let rt = rx * ty - ry * tx;
-                let tangent_denominator = inv_mass + inv_body_mass + rt * rt * inv_body_inertia;
-                if tangent_denominator > 1e-12 {
-                    let limit = system.friction * normal_impulse.abs();
-                    let tangent_impulse =
-                        (-tangent_speed / tangent_denominator).clamp(-limit, limit);
-                    if let Some(particle) = system.particles.get_mut(index) {
-                        particle.vx += tangent_impulse * inv_mass * tx;
-                        particle.vy += tangent_impulse * inv_mass * ty;
-                    }
-                    if inv_body_mass > 0.0 {
-                        impulses.push((
-                            id,
-                            -tangent_impulse * tx * coupling,
-                            -tangent_impulse * ty * coupling,
-                            contact_x,
-                            contact_y,
-                        ));
-                    }
+            for handle in handles {
+                let Some(collider) = self.colliders.get(*handle) else {
+                    continue;
+                };
+                if collider.is_sensor() {
+                    continue;
                 }
-            }
-        }
-    }
-
-    fn particle_body_contact(
-        &self,
-        id: usize,
-        x: f64,
-        y: f64,
-        radius: f64,
-    ) -> Option<(f64, f64, f64, f64, f64)> {
-        let handles = self.collider_handles.get(&id)?;
-        let mut best: Option<(f64, f64, f64, f64, f64)> = None;
-        for handle in handles {
-            let Some(collider) = self.colliders.get(*handle) else {
-                continue;
-            };
-            let point = Vec2::new(x, y);
-            let projection =
-                collider
-                    .shape()
-                    .project_point(collider.position(), vector(point), true);
-            let px = projection.point.x as f64;
-            let py = projection.point.y as f64;
-            let dx = x - px;
-            let dy = y - py;
-            let distance = (dx * dx + dy * dy).sqrt();
-            let (nx, ny, penetration) = if projection.is_inside {
-                if distance > 1e-9 {
-                    (-dx / distance, -dy / distance, radius + distance)
+                let Some(particle) = system.particles.get(index).copied() else {
+                    return;
+                };
+                if !particle.x.is_finite() || !particle.y.is_finite() {
+                    return;
+                }
+                let Some((nx, ny, penetration, contact_x, contact_y)) =
+                    particle_collider_contact(collider, particle, prev_x, prev_y, system.radius)
+                else {
+                    continue;
+                };
+                if !penetration.is_finite() || penetration <= 0.0 {
+                    continue;
+                }
+                let correct = (penetration + 0.02).min(max_correct);
+                if let Some(target) = system.particles.get_mut(index) {
+                    target.x += nx * correct;
+                    target.y += ny * correct;
+                }
+                let body_temperature = body.temperature;
+                let conduct = system.conduction.min(body.thermal_conductivity);
+                if conduct > 0.0 {
+                    let transfer = (conduct * dt * 0.25).clamp(0.0, 0.25);
+                    let p_temp = system.particles[index].temperature;
+                    let delta = (body_temperature - p_temp) * transfer;
+                    system.particles[index].temperature =
+                        (p_temp + delta).clamp(MIN_PARTICLE_TEMPERATURE, MAX_PARTICLE_TEMPERATURE);
+                    let capacity = body.mass.max(0.01).sqrt();
+                    body_temp_deltas.push((id, -delta / capacity * 0.25));
+                }
+                let particle = system.particles[index];
+                let body_vx = body_base_vx - body_omega * (contact_y - body_y);
+                let body_vy = body_base_vy + body_omega * (contact_x - body_x);
+                let rvx = particle.vx - body_vx;
+                let rvy = particle.vy - body_vy;
+                let normal_speed = rvx * nx + rvy * ny;
+                if normal_speed >= 0.0 {
+                    continue;
+                }
+                let inv_mass = if particle.mass > 0.0 {
+                    1.0 / particle.mass
                 } else {
-                    let center = collider.position().translation;
-                    let cx = x - center.x as f64;
-                    let cy = y - center.y as f64;
-                    let len = (cx * cx + cy * cy).sqrt();
-                    if len <= 1e-9 {
-                        (0.0, -1.0, radius)
-                    } else {
-                        (cx / len, cy / len, radius)
+                    0.0
+                };
+                if inv_mass <= 1e-12 {
+                    continue;
+                }
+                let rx = contact_x - body_x;
+                let ry = contact_y - body_y;
+                let rn = rx * ny - ry * nx;
+                let denominator = inv_mass + inv_body_mass + rn * rn * inv_body_inertia;
+                if denominator <= 1e-12 {
+                    continue;
+                }
+                let normal_impulse = -(1.0 + restitution) * normal_speed / denominator;
+                if let Some(particle) = system.particles.get_mut(index) {
+                    particle.vx += normal_impulse * inv_mass * nx;
+                    particle.vy += normal_impulse * inv_mass * ny;
+                }
+                if inv_body_mass > 0.0 && coupling > 0.0 {
+                    impulses.push((
+                        id,
+                        -normal_impulse * nx * coupling,
+                        -normal_impulse * ny * coupling,
+                        contact_x,
+                        contact_y,
+                    ));
+                }
+
+                if system.friction > 0.0 {
+                    let tx = -ny;
+                    let ty = nx;
+                    let rvx = system.particles[index].vx - body_vx;
+                    let rvy = system.particles[index].vy - body_vy;
+                    let tangent_speed = rvx * tx + rvy * ty;
+                    let rt = rx * ty - ry * tx;
+                    let tangent_denominator = inv_mass + inv_body_mass + rt * rt * inv_body_inertia;
+                    if tangent_denominator > 1e-12 {
+                        let limit = system.friction * normal_impulse.abs();
+                        let tangent_impulse =
+                            (-tangent_speed / tangent_denominator).clamp(-limit, limit);
+                        if let Some(particle) = system.particles.get_mut(index) {
+                            particle.vx += tangent_impulse * inv_mass * tx;
+                            particle.vy += tangent_impulse * inv_mass * ty;
+                        }
+                        if inv_body_mass > 0.0 && coupling > 0.0 {
+                            impulses.push((
+                                id,
+                                -tangent_impulse * tx * coupling,
+                                -tangent_impulse * ty * coupling,
+                                contact_x,
+                                contact_y,
+                            ));
+                        }
                     }
                 }
-            } else if distance <= radius && distance > 1e-9 {
-                (dx / distance, dy / distance, radius - distance)
-            } else {
-                continue;
-            };
-            if penetration <= 0.0 {
-                continue;
-            }
-            match best {
-                Some((_, _, best_penetration, _, _)) if best_penetration >= penetration => {}
-                _ => best = Some((nx, ny, penetration, px, py)),
             }
         }
-        best
     }
 
     fn apply_electromagnetism(&mut self) {
@@ -3529,5 +4715,102 @@ impl World {
         ids.sort_unstable();
         ids.dedup();
         ids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_respect_limit() {
+        let mut world = World::default();
+        for _ in 0..MAX_FIELDS {
+            assert!(world.add_field(Field::default()).is_some());
+        }
+        assert!(world.add_field(Field::default()).is_none());
+    }
+
+    #[test]
+    fn particle_phases_follow_hysteresis_thresholds() {
+        let mut system = ParticleSystem {
+            kind: ParticleKind::Fluid,
+            freeze: Some(0.0),
+            boil: Some(100.0),
+            ..Default::default()
+        };
+        system.emit(1, 0.0, 0.0, 0.0, 0.0);
+        assert_eq!(system.particles[0].phase, ParticlePhase::Liquid);
+        assert_eq!(system.particles[0].temperature, 20.0);
+
+        system.particles[0].temperature = 0.2;
+        system.update_phases();
+        assert_eq!(system.particles[0].phase, ParticlePhase::Liquid);
+        system.particles[0].temperature = -0.6;
+        system.update_phases();
+        assert_eq!(system.particles[0].phase, ParticlePhase::Solid);
+        system.particles[0].temperature = 0.4;
+        system.update_phases();
+        assert_eq!(system.particles[0].phase, ParticlePhase::Solid);
+        system.particles[0].temperature = 0.6;
+        system.update_phases();
+        assert_eq!(system.particles[0].phase, ParticlePhase::Liquid);
+
+        system.particles[0].temperature = 100.4;
+        system.update_phases();
+        assert_eq!(system.particles[0].phase, ParticlePhase::Liquid);
+        system.particles[0].temperature = 100.6;
+        system.update_phases();
+        assert_eq!(system.particles[0].phase, ParticlePhase::Gas);
+        system.particles[0].temperature = 99.4;
+        system.update_phases();
+        assert_eq!(system.particles[0].phase, ParticlePhase::Liquid);
+        assert_eq!(system.phase_color(ParticlePhase::Gas), system.gas_color);
+    }
+
+    #[test]
+    fn fuel_ignites_burns_and_wetness_extinguishes() {
+        let mut system = ParticleSystem {
+            kind: ParticleKind::Powder,
+            ignition: Some(200.0),
+            burn_heat: 600.0,
+            burn_rate: 1.0,
+            ..Default::default()
+        };
+        system.emit(1, 0.0, 0.0, 0.0, 0.0);
+        system.particles[0].temperature = 250.0;
+        World::apply_particle_heat(&mut system, 0.1, 8.0);
+        assert!(system.particles[0].burning);
+        assert!(system.particles[0].temperature > 250.0);
+        assert!(system.particles[0].fuel < 1.0);
+        system.particles[0].wetness = 0.8;
+        World::apply_particle_heat(&mut system, 0.1, 8.0);
+        assert!(!system.particles[0].burning);
+    }
+
+    #[test]
+    fn cross_system_exchange_transfers_heat_and_wetness() {
+        let mut world = World::default();
+        let mut hot = ParticleSystem {
+            kind: ParticleKind::Powder,
+            cooling: 0.0,
+            conduction: 4.0,
+            ..Default::default()
+        };
+        hot.emit(1, 0.0, 0.0, 0.0, 0.0);
+        hot.particles[0].temperature = 300.0;
+        let mut cold = ParticleSystem {
+            kind: ParticleKind::Fluid,
+            cooling: 0.0,
+            conduction: 4.0,
+            ..Default::default()
+        };
+        cold.emit(1, 1.0, 0.0, 0.0, 0.0);
+        cold.particles[0].temperature = 20.0;
+        world.add_particle_system(hot);
+        world.add_particle_system(cold);
+        world.step(1.0 / 60.0);
+        assert!(world.particle_systems[1].particles[0].temperature > 20.0);
+        assert!(world.particle_systems[0].particles[0].wetness > 0.0);
     }
 }

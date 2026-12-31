@@ -94,6 +94,8 @@ pub enum Stmt {
         step: Expr,
         body: Vec<Stmt>,
     },
+    Break,
+    Continue,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,6 +251,7 @@ pub struct Arena {
     nodes: Vec<Node>,
     vars: Vec<VarInfo>,
     statements: Vec<Stmt>,
+    loop_depth: usize,
 }
 
 impl Arena {
@@ -286,6 +289,18 @@ impl Arena {
 
     pub fn restore_statements(&mut self, statements: Vec<Stmt>) {
         self.statements = statements;
+    }
+
+    pub fn enter_loop(&mut self) {
+        self.loop_depth += 1;
+    }
+
+    pub fn exit_loop(&mut self) {
+        self.loop_depth = self.loop_depth.saturating_sub(1);
+    }
+
+    pub fn in_loop(&self) -> bool {
+        self.loop_depth > 0
     }
 
     pub fn len(&self) -> usize {

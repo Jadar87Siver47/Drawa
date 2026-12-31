@@ -147,7 +147,7 @@ draw.close()
 | Команда | Что делает и что возвращает |
 |---|---|
 | `draw.open(width, height) -> boolean` | Создаёт окно. Например, `draw.open(800, 600)`. Очищает физический мир. Старый третий аргумент FPS игнорируется. |
-| `draw.title(text) -> boolean` | Устанавливает заголовок, например `draw.title("Game")`. Возвращает `true`; это не getter. |
+| `draw.title([text]) -> string` | Устанавливает заголовок, например `draw.title("Game")`, и возвращает предыдущий; без аргумента возвращает текущий. |
 | `draw.clear(color) -> boolean` | Закрашивает текущую цель. Цвет обязателен: `draw.clear({0, 0, 0})`. Без очистки предыдущие рисунки могут оставаться на экране. |
 | `draw.present() -> boolean` | Показывает кадр, опрашивает события. `false` означает завершение окна или терминального вывода. |
 | `draw.close() -> boolean` | Закрывает вывод и очищает физический мир. После цикла вызывайте явно. |
@@ -253,7 +253,7 @@ draw.text(10, 10, "Score: 42", 1, {255, 255, 255})
 
 ```lua
 -- Один раз после открытия окна (файл должен существовать):
-draw.import.ttf("ui", "assets/font.ttf", { size = 24 })
+draw.import.ttf("ui", "assets/font.ttf", { size = 24, style = "bold", outline = 1 })
 -- В цикле:
 draw.ttfText(10, 40, "ui", "Привет!", {255, 255, 255})
 local w, h = draw.ttfSize("ui", "Привет!")
@@ -563,6 +563,8 @@ Callback вызывается при `step`, поэтому не вызывай�
 
 `draw.physics.particles(spec)` создаёт дешёвую систему точечных частиц: песок и жидкость
 взаимодействуют друг с другом и с обычными телами, но не являются отдельными rigid body.
+Порошок образует насыпь, а жидкость (PBF + поверхностное натяжение) — капли, брызги и
+ровное течение; `cohesion` для жидкости задаёт силу натяжения (по умолчанию `20000`).
 `draw.physics.powder(spec)` и `draw.physics.fluid(spec)` принудительно задают `kind`.
 
 ```lua
@@ -572,7 +574,7 @@ local sand = draw.physics.powder({
 })
 local water = draw.physics.fluid({
     x = 100, y = 60, count = 200, radius = 2.5, spacing = 5,
-    viscosity = 0.9, pressure = 18, color = { 90, 165, 255 },
+    viscosity = 0.3, pressure = 18, cohesion = 20000, color = { 90, 165, 255 },
 })
 
 sand:emit(50, 320, 40)
@@ -583,15 +585,35 @@ draw.physics.draw()
 
 Основные поля: `x`, `y`, `count`, `radius`, `spacing`, `smoothing`, `mass`, `pressure`,
 `viscosity`, `fluidity`, `friction`, `cohesion`, `damping`, `gravityScale`, `restitution`, `collision`,
-`coupling`, `charge`, `pole` (`magneticPole`), `category`, `mask`, `maxVelocity`, `maxParticles`, `color`.
+`coupling`, `charge`, `pole` (`magneticPole`), `category`, `mask`, `maxVelocity`, `maxParticles`, `color`, `metaballs`,
+`temperature`, `ambient`, `cooling`, `conduction`, `density`, `ignition`, `burnHeat`, `burnRate`,
+`freeze`, `boil`, `solidColor`, `liquidColor`, `gasColor`, `fireColor`.
 Методы `Particles`: `count`, `clear`, `emit`, `particle`, `setParticle`, `kind`, `radius`,
 `viscosity`, `fluidity`, `friction`, `cohesion`, `gravityScale`, `pressure`, `damping`, `coupling`,
-`restitution`, `collision`, `charge`, `pole`, `filter`, `maxVelocity`, `color`, `remove`.
+`restitution`, `collision`, `charge`, `pole`, `filter`, `maxVelocity`, `color`, `metaballs`,
+`temperature`, `ambient`, `cooling`, `conduction`, `density`, `ignition`, `burnHeat`,
+`freeze`, `boil`, `heat`, `phase`, `wetness`, `burning`, `queryCircle`, `nearest`, `remove`.
 
-Поля сил (`wind`, `drag`, `magnet`, `vortex`, `buoyancy`) действуют и на частицы;
+Пресеты: `draw.physics.material(name[, overrides])` (`water`, `ice`, `steam`, `sand`, `lava`,
+`oil`, `gunpowder`, `mud`, `fire`, `smoke`, `metal`), `draw.physics.defaults([spec])`.
+Кастомные правила: `draw.physics.model({ fn|force, bodyForce, phase, onPhase, category, mask })`,
+`modelRemove(id)`; поля `kind = "custom"` с `fn` и `falloff = gaussian|smooth`.
+Эффекты и отладка: `draw.physics.update([dt])`, `explode(x, y, radius, power[, heat[, color]])`,
+`debug({ velocities, grid, heat })`, `body:temperature([c])`, `body:thermalConductivity([v])`,
+`joint(..., { breakForce = v })`. Системы обмениваются теплом и контактируют между собой.
+
+Температура каждой частицы в °C меняется полями `kind = "heat"` (`strength` °C/с), теплообменом
+`conduction` и релаксацией `cooling` к `ambient`. `freeze` и `boil` включают обратимые переходы
+с гистерезисом `±0.5` °C: вода при `< 0` замерзает в лёд (насыпь), при `> 100` кипит в пар
+(поднимается вверх), песок при `> freeze` плавится в текучую лаву; цвета фаз задаются
+`solidColor`/`liquidColor`/`gasColor`.
+
+Поля сил (`wind`, `drag`, `magnet`, `vortex`, `buoyancy`, `heat`) действуют и на частицы;
 `electric` и `magnetic` используют `charge`/`pole` систем частиц. Фильтры
 `category`/`mask` и `p:filter(...)` управляют и столкновениями частиц с телами,
-и откликом на поля. Быстрые частицы не проходят сквозь тонкие стенки благодаря swept-проверке.
+и откликом на поля. Быстрые частицы не проходят сквозь тонкие стенки благодаря адаптивным
+подшагам и swept-проверке; `coupling = 0` не толкает и не будит тела. Жидкость по умолчанию
+рисуется связными метаболлами (`p:metaballs(false)` включает круги).
 Подробные таблицы — [в README](../README.md#порошки-и-жидкости).
 
 ## Звук
@@ -721,8 +743,8 @@ for _, name in ipairs(draw.listDir(".")) do print(name) end
 файл целиком (строка может содержать бинарные данные), `exists(path) -> boolean` проверяет
 существование, `listDir([path]) -> table` возвращает отсортированные имена. При ошибке
 чтения `readFile` возвращает `nil`, а при ошибке записи `writeFile` — `false`. `listDir`
-возвращает пустую таблицу и для пустого каталога, и при ошибке чтения: по одному результату
-нельзя различить эти случаи. Пути относительны
+при ошибке чтения выбрасывает исключение, а для пустого каталога возвращает пустую таблицу.
+Пути относительны
 рабочему каталогу. Не загружайте непроверенные внешние файлы без обработки возможных ошибок.
 
 ## Частые вопросы

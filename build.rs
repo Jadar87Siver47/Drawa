@@ -1,3 +1,3 @@
 fn main() {
-    println!("cargo:rustc-link-arg=-l:libz.so.1");
+    println!("cargo:rustc-link-lib=z");
 }

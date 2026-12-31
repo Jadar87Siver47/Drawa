@@ -243,18 +243,27 @@ fn import_ttf(lua: &Lua, state: &Rc<RefCell<Draw>>, args: Vec<Value>) -> mlua::R
         .map_err(|_| Error::RuntimeError(format!("{method}: cannot open '{}'", import.path)))?;
     let font = FontVec::try_from_vec(bytes)
         .map_err(|_| Error::RuntimeError(format!("{method}: invalid font '{}'", import.path)))?;
-    let style = named("style", 1)
+    let style_raw = named("style", 1)
         .and_then(|value| {
             value
                 .as_string()
                 .and_then(|text| text.to_str().ok().map(|text| text.to_string()))
         })
         .unwrap_or_else(|| "normal".to_string());
+    let normalized_style = style_raw.to_ascii_lowercase().replace(['_', ' ', '-'], "");
+    let style = match normalized_style.as_str() {
+        "normal" | "regular" => "normal",
+        "bold" => "bold",
+        "italic" | "oblique" => "italic",
+        "bolditalic" | "italicbold" | "boldoblique" => "bold italic",
+        _ => return runtime(format!("{method}: style '{}' is not supported", style_raw)),
+    }
+    .to_string();
     let outline = named("outline", 2)
         .and_then(|value| number_f64(&value))
         .unwrap_or(0.0);
-    if !outline.is_finite() {
-        return runtime(format!("{method}: outline must be finite"));
+    if !outline.is_finite() || !(0.0..=32.0).contains(&outline) {
+        return runtime(format!("{method}: outline must be 0..32"));
     }
     let mut draw = state.borrow_mut();
     let index = draw.next_id;
@@ -544,4 +553,93 @@ pub(crate) fn register(
     import.set_metatable(Some(meta))?;
     module.set("import", import)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_file_args_supports_legacy_and_named_forms() {
+        let lua = Lua::new();
+        let path = Value::String(lua.create_string("assets/Inter.ttf").unwrap());
+        let parsed = parse_file_args(&lua, "draw.import.ttf", vec![path.clone()]).unwrap();
+        assert_eq!(parsed.name, "Inter");
+        assert_eq!(parsed.path, "assets/Inter.ttf");
+        assert!(parsed.opts.is_none());
+
+        let opts = lua.create_table().unwrap();
+        opts.set("size", 32.0).unwrap();
+        let parsed = parse_file_args(
+            &lua,
+            "draw.import.ttf",
+            vec![
+                Value::String(lua.create_string("ui").unwrap()),
+                path.clone(),
+                Value::Table(opts),
+            ],
+        )
+        .unwrap();
+        assert_eq!(parsed.name, "ui");
+        assert_eq!(parsed.path, "assets/Inter.ttf");
+        assert!(parsed.opts.is_some());
+
+        let parsed = parse_file_args(
+            &lua,
+            "draw.import.ttf",
+            vec![
+                Value::String(lua.create_string("ui").unwrap()),
+                path.clone(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(parsed.name, "ui");
+        assert!(parsed.opts.is_none());
+
+        assert!(parse_file_args(&lua, "draw.import.ttf", vec![]).is_err());
+        assert!(
+            parse_file_args(
+                &lua,
+                "draw.import.ttf",
+                vec![Value::Table(lua.create_table().unwrap())]
+            )
+            .is_err()
+        );
+        assert!(
+            parse_file_args(
+                &lua,
+                "draw.import.ttf",
+                vec![path, Value::Integer(1), Value::Integer(2)]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn positive_int_validates_input() {
+        let lua = Lua::new();
+        assert_eq!(
+            positive_int(None, 8, "draw.import.font", "count").unwrap(),
+            8
+        );
+        assert_eq!(
+            positive_int(Some(Value::Number(3.7)), 8, "draw.import.font", "count").unwrap(),
+            3
+        );
+        assert!(
+            positive_int(Some(Value::Number(0.0)), 8, "draw.import.font", "count")
+                .unwrap_err()
+                .to_string()
+                .contains("must be positive")
+        );
+        assert!(
+            positive_int(
+                Some(Value::String(lua.create_string("bad").unwrap())),
+                8,
+                "draw.import.font",
+                "count"
+            )
+            .is_err()
+        );
+    }
 }

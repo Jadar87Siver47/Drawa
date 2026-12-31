@@ -83,6 +83,7 @@ pub fn decode(bytes: &[u8]) -> Option<LoadedImage> {
     let mut transparency = Vec::new();
     let mut compressed = Vec::new();
     let mut parsed_header = false;
+    let mut saw_iend = false;
     while cursor + 12 <= bytes.len() {
         let length = u32::from_be_bytes([
             bytes[cursor],
@@ -97,6 +98,22 @@ pub fn decode(bytes: &[u8]) -> Option<LoadedImage> {
             return None;
         }
         let data = &bytes[data_start..data_end];
+        let expected_crc = u32::from_be_bytes([
+            bytes[data_end],
+            bytes[data_end + 1],
+            bytes[data_end + 2],
+            bytes[data_end + 3],
+        ]);
+        let actual_crc = unsafe {
+            crc32(
+                0,
+                bytes[cursor + 4..].as_ptr(),
+                (data_end - cursor - 4) as u32,
+            )
+        } as u32;
+        if actual_crc != expected_crc {
+            return None;
+        }
         match kind {
             b"IHDR" => {
                 if parsed_header || data.len() != 13 {
@@ -121,12 +138,15 @@ pub fn decode(bytes: &[u8]) -> Option<LoadedImage> {
             b"PLTE" => palette = data.to_vec(),
             b"tRNS" => transparency = data.to_vec(),
             b"IDAT" => compressed.extend_from_slice(data),
-            b"IEND" => break,
+            b"IEND" => {
+                saw_iend = true;
+                break;
+            }
             _ => {}
         }
         cursor = data_end + 4;
     }
-    if !parsed_header || compressed.is_empty() {
+    if !parsed_header || !saw_iend || compressed.is_empty() {
         return None;
     }
     let channels = match color_type {
@@ -325,4 +345,49 @@ pub fn encode(image: &LoadedImage) -> Option<Vec<u8>> {
     out.extend_from_slice(&png_chunk(b"IDAT", &compressed));
     out.extend_from_slice(&png_chunk(b"IEND", &[]));
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_rejects_corrupt_chunk_crc() {
+        let image = LoadedImage {
+            width: 2,
+            height: 2,
+            pixels: vec![[255, 0, 0, 255]; 4],
+        };
+        let mut bytes = encode(&image).expect("encode png");
+        assert_eq!(decode(&bytes).expect("decode png").pixels, image.pixels);
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        assert!(decode(&bytes).is_none());
+    }
+
+    #[test]
+    fn decode_rejects_bad_zlib_and_truncated_chunks() {
+        let image = LoadedImage {
+            width: 2,
+            height: 2,
+            pixels: vec![[10, 20, 30, 255]; 4],
+        };
+        let mut bytes = encode(&image).expect("encode png");
+        assert_eq!(decode(&bytes).expect("decode png").pixels, image.pixels);
+        assert!(decode(&bytes[..bytes.len() - 1]).is_none());
+        assert!(decode(b"not a png").is_none());
+        let idat_pos = bytes.windows(4).position(|w| w == b"IDAT").unwrap();
+        let data_start = idat_pos + 4;
+        bytes[data_start] ^= 0xFF;
+        let data_end = data_start + 7;
+        let crc = unsafe {
+            crc32(
+                0,
+                bytes[idat_pos..data_end].as_ptr(),
+                (data_end - idat_pos) as u32,
+            )
+        } as u32;
+        bytes[data_end..data_end + 4].copy_from_slice(&crc.to_be_bytes());
+        assert!(decode(&bytes).is_none());
+    }
 }

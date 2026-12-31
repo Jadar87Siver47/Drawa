@@ -119,14 +119,14 @@ Drawa — это не отдельная программа и не движок
   минимальная версия Rust для всех зависимостей отдельно не зафиксирована);
 - Lua 5.4 для запуска скриптов и системная библиотека Lua для линковки тестов;
 - Linux с рабочим графическим backend (X11 или Wayland) для оконного рендеринга;
-- системная библиотека zlib (`libz.so.1`) — она указана в `build.rs`;
+- системная библиотека zlib (`libz.so`, линкуется как `-lz` через `build.rs`);
 - на Linux — инструменты сборки и заголовки ALSA и udev для зависимостей звука и геймпада.
 
 Например, в Debian/Ubuntu можно установить системные зависимости так:
 
 ```sh
 sudo apt update
-sudo apt install build-essential pkg-config lua5.4 liblua5.4-dev libasound2-dev libudev-dev zlib1g
+sudo apt install build-essential pkg-config lua5.4 liblua5.4-dev libasound2-dev libudev-dev zlib1g-dev
 ```
 
 Установите Rust через [rustup](https://rustup.rs/), если `cargo` ещё недоступен. Для окна
@@ -467,7 +467,7 @@ draw.fullscreen(false)
 | `draw.clear(color)` | boolean | Заливает текущую цель (framebuffer или canvas). Цвет обязателен. |
 | `draw.width()` / `draw.height()` | number | Размер текущей цели: окно или активный canvas. |
 | `draw.delta()` | number | Секунды с начала последнего вызова `present()`; значение растёт до следующего вызова. |
-| `draw.title(text)` | boolean | Задаёт заголовок окна и возвращает `true`. |
+| `draw.title([text])` | string | Задаёт заголовок окна и возвращает предыдущий заголовок; без аргумента работает как getter. |
 | `draw.resize(width, height)` | boolean | Меняет размер окна и framebuffer. |
 | `draw.fullscreen([enabled])` | boolean | Включает/выключает borderless fullscreen и возвращает состояние. |
 | `draw.resizable([enabled])` | boolean | Разрешает/запрещает ручное изменение размера. |
@@ -523,8 +523,11 @@ local width, height = draw.ttfSize("ui", "Привет, Drawa!")
 - `draw.ttfText(x, y, font, text, [color], [alpha])` — `alpha` `0..1` или `0..255`.
 - `draw.ttfSize(font, text) -> width, height`.
 - `draw.ttfRemove(font) -> boolean`, `draw.ttfCount() -> number`.
-- `draw.import.ttf(name, path, [opts])` создаёт TTF/OTF-шрифт. Одноаргументная форма
-  `draw.import.ttf("assets/Inter.ttf")` берёт имя из имени файла (`Inter`).
+- `draw.import.ttf(name, path, [opts])` создаёт TTF/OTF-шрифт (`size`, по умолчанию `24`;
+  `style`: `"normal"`, `"bold"`, `"italic"`, `"bold italic"`; `outline`: толщина контура
+  `0..32` px в цвете текста). Одноаргументная форма `draw.import.ttf("assets/Inter.ttf")`
+  берёт имя из имени файла (`Inter`). Стили и контур реализованы синтетически при
+  растеризации глифов, `draw.ttfSize` учитывает наклон и контур.
 
 ### Bitmap-шрифт
 
@@ -847,7 +850,8 @@ end
 
 Нулевой порог входа: `draw.shader.new(name, source)` принимает строку Lua-кода и один раз при
 создании транспилирует её в тот же Shadran IR → GLSL 450. Работают `if/elseif/else`, `while`,
-`repeat/until`, числовой `for` (в том числе с отрицательным шагом), операторы
+`repeat/until`, числовой `for` (в том числе с отрицательным шагом), `break` и `continue`
+внутри циклов, операторы
 `< <= > >= == ~=`, `and/or/not`, `+= -= *= /= %=`, `local`, присваивания и `return`.
 Глобальные имена (`uv`, `tex`, `v4`, имена `uniforms`) можно смешивать с `s.*` и `u.*`:
 
@@ -879,7 +883,7 @@ draw.shader.new("plain", {
 })
 ```
 
-Ограничения транспайлера: `for ... in`, `break`, несколько переменных в
+Ограничения транспайлера: `for ... in`, `break`/`continue` вне цикла, несколько переменных в
 `local`/присваивании/return, изменение счётчика цикла и mutable `local` без начального
 значения не поддерживаются. Строка, начинающаяся с `#version`, передаётся как raw GLSL
 без транспайлинга.
@@ -922,6 +926,8 @@ end
 - `s.when(cond, body, [cond2, body2, ...], [else_body])` — цепочка условий; `else` можно передать
   просто функцией последним аргументом. Старый вариант `s.if_(..., s.elif(..., s.else_(...)))` тоже работает.
 - `s.loop_while(cond, body)` создаёт GLSL `while`.
+- `s.loop_break()` (`loop_break()`) и `s.loop_continue()` (`loop_continue()`) вставляют `break;` и
+  `continue;` внутри активного цикла (`s.loop_while` / `s.loop`); вне цикла вызывают ошибку.
 - `s.loop(stop, body)`, `s.loop(start, stop, body)` или `s.loop(start, stop, step, body)` создаёт
   цикл с float-переменной: от `start` (по умолчанию `0`), пока `i < stop`, с шагом `step` (по умолчанию `1`).
 - `s.var(value)` возвращает типизированную переменную; `var:set(expr)` проверяет тип и
@@ -1250,6 +1256,9 @@ local ship = draw.physics.body({
 | `draw.physics.polygon(x, y, points[, opts])` | Body | Выпуклый полигон; алиас `poly`. |
 | `draw.physics.edge(x1, y1, x2, y2[, opts])` | Body | Отрезок по мировым концам; алиасы `line`, `segment`. |
 | `draw.physics.step([dt])` | number | Шаг физики; возвращает **количество контактов**, не таблицу. `dt` в секундах; без аргумента — время с прошлого `present()`. |
+| `draw.physics.update([dt])` | number | `step` + отрисовка тел, частиц, дуг и эффектов одним вызовом. |
+| `draw.physics.debug([opts])` | boolean | Отладочные слои `{ velocities, grid, heat }`. |
+| `draw.physics.explode(x, y, radius, power[, heat[, color]])` | number | Радиальный импульс + нагрев тел и частиц, ударная волна. |
 | `draw.physics.draw([color])` | boolean | Рисует тела (своим цветом или заданным). |
 | `draw.physics.position(body)` | `x, y, angle` | |
 | `draw.physics.velocity(body)` | `vx, vy, omega` | |
@@ -1325,11 +1334,13 @@ local ship = draw.physics.body({
 | `buoyancy` | `-gravity * strength`; положительное значение толкает против гравитации. |
 | `electric` | Радиальная сила на `body.charge`; положительный `strength` направляет положительный заряд от центра. |
 | `magnetic` | Радиальная сила на `body.pole`; одинаковые полюса отталкиваются, противоположные притягиваются. |
+| `heat` | Нагрев/охлаждение частиц и тел на `strength` °C/с (отрицательное значение охлаждает). |
+| `custom` | `fn(x, y, vx, vy, temp, weight) -> fx, fy[, dTemp]`, результат умножается на `strength`. |
 
 Параметры: `kind`, `x`, `y`, `shape` (`circle` по умолчанию или `box`), `radius`/`r` для круга
 или `width`/`height` для прямоугольника (можно `w`/`h`), `angle` (градусы, для box), `strength`,
-`falloff` (`linear` по умолчанию, `constant`, `inverse`), `maxForce`/`maxforce` (ограничение
-модуля силы, `0` — без ограничения), `direction` (градусы), `category`, `mask`, `enabled`.
+`falloff` (`linear` по умолчанию, `constant`, `inverse`, `gaussian`, `smooth`), `maxForce`/`maxforce` (ограничение
+модуля силы, `0` — без ограничения), `direction` (градусы), `category`, `mask`, `enabled`, `fn` (для `custom`).
 Попадание считается по центру тела; для box учитывается поворот.
 
 ```lua
@@ -1521,8 +1532,11 @@ print(rope:center())
 
 `draw.physics.particles(spec)` создаёт лёгкую систему частиц: песок и жидкости считаются
 точечными частицами с массой, а не отдельными Rapier-телами. Частицы взаимодействуют друг с
-другом через spatial hash и SPH-подобные силы, а с обычными телами — через запросы формы и
-импульсы. `powder(spec)` и `fluid(spec)` — короткие формы с принудительным `kind`.
+другом через spatial hash, а с обычными телами — через запросы формы и импульсы. Порошок
+использует контактное трение и сцепление (образует насыпь с углом откоса); жидкость —
+позиционный PBF-замк плотности и поверхностное натяжение, поэтому собирается в капли,
+разлетается брызгами при ударе и растекается ровным слоем. `powder(spec)` и `fluid(spec)` —
+короткие формы с принудительным `kind`.
 
 ```lua
 draw.physics.world(0, 900)
@@ -1538,7 +1552,7 @@ local sand = draw.physics.powder({
 local water = draw.physics.fluid({
     x = 100, y = 60, count = 200,
     radius = 2.5, spacing = 5, mass = 1,
-    viscosity = 0.9, pressure = 18,
+    viscosity = 0.3, pressure = 18, cohesion = 20000,
     color = { 90, 165, 255 },
 })
 
@@ -1553,21 +1567,66 @@ print(water:particle(1))
 ```
 
 Поля `spec`: `kind` (`"powder"` по умолчанию или `"fluid"`), `x`, `y`, `count`, `vx`, `vy`,
-`radius`, `spacing`, `smoothing`, `mass` (масса одной частицы), `pressure` (расталкивание
-жидкости), `viscosity`, `fluidity` (текучесть, `0..4`; выше — легче течёт), `friction`,
-`cohesion` (сцепление порошка), `damping`,
+`radius`, `spacing`, `smoothing`, `mass` (масса одной частицы), `pressure` (жёсткость
+несжимаемости жидкости), `viscosity`, `fluidity` (текучесть, `0..4`; выше — легче течёт),
+`friction`, `cohesion` (сцепление порошка; для жидкости — поверхностное натяжение, по
+умолчанию `20000`), `damping`,
 `gravityScale`, `restitution`, `collision` (столкновения с телами), `coupling` (насколько
 сильно частицы толкают тела), `charge`/`pole` (алиас `magneticPole`; заряд и магнитный полюс
 для полей `electric`/`magnetic`), `category`/`mask` (фильтры взаимодействия), `maxVelocity`
-(ограничение скорости частицы, `0` отключает), `maxParticles`, `color`.
+  (ограничение скорости частицы, `0` отключает), `maxParticles`, `color`, `metaballs`
+  (`true` по умолчанию для `fluid`: связная сглаженная отрисовка; `false` — отдельные круги),
+  `temperature` (начальная температура новых частиц, °C; по умолчанию `20`), `ambient` (`20`),
+  `cooling` (возврат к `ambient`, `1/с`, `0..100`), `conduction` (теплообмен между соседями,
+  `0..100`), `freeze`/`boil` (пороги перехода фаз, °C; по умолчанию выключены), `solidColor`,
+  `liquidColor`, `gasColor` (цвета фаз).
+Неупругое гашение брызг задаётся `viscosity` и работает даже при `cohesion = 0`; PBF
+переиспользует буферы и список соседей, а итерации замка досрочно завершаются при малом сжатии.
 
 Поля сил (`draw.physics.field`) действуют и на частицы: например, `wind` уносит песок,
 `drag` тормозит жидкость, `magnet` с отрицательной `strength` отталкивает частицы,
 а `electric`/`magnetic` используют `charge`/`pole` системы. Фильтры `category`/`mask`
 управляют и столкновениями частиц с телами, и откликом на поля; `p:filter(...)` меняет оба
-фильтра. Быстрые частицы не проходят сквозь тонкие стенки: при движении больше половины
-радиуса за подшаг используется непрерывная проверка (swept ball cast, до 8 подшагов на
-шаг физики). `clear()` мира удаляет и частицы.
+фильтра. Быстрые частицы не проходят сквозь тонкие стенки: число подшагов зависит от
+реальной скорости частиц (до 8 на шаг), при движении больше половины радиуса работает
+непрерывная проверка (swept ball cast), а вытолкнутый вглубь тела или насквозь через
+тонкую стенку корректный импульс возвращает частицу с входной стороны. `coupling = 0` не
+передаёт импульс телам и не будит спящие тела, при `coupling > 0` лёгкие тела всплывают
+за счёт контактных импульсов. `clear()` мира удаляет и частицы.
+
+#### Температура и смена фаз
+
+Температура хранится у каждой частицы в °C (`-273.15..10000`). За шаг действуют поля
+`kind = "heat"` (`strength` в °C/с), теплообмен с соседями (`conduction`) и релаксация к
+`ambient` со скоростью `cooling`. Пороги `freeze` и `boil` задают обратимые переходы с
+гистерезисом `±0.5` °C:
+
+- `temp < freeze - 0.5`: жидкость замерзает в твёрдую фазу (лёд — образует насыпь как порошок);
+- `temp > freeze + 0.5`: твёрдая фаза плавится в жидкость (песок → расплавленная лава, течёт PBF);
+- `temp > boil + 0.5`: жидкость кипит и становится паром (поднимается против гравитации);
+- `temp < boil - 0.5`: пар конденсируется обратно в жидкость.
+
+Без `freeze`/`boil` фазы не меняются, и поведение систем не отличается от обычного. Цвета фаз
+задаются `solidColor`, `liquidColor`, `gasColor` (по умолчанию для воды — лёд, вода и пар; для
+песка — песок и светящийся расплав).
+
+```lua
+local water = draw.physics.fluid({
+    x = 160, y = 60, count = 200, freeze = 0, boil = 100,
+    temperature = 120, cooling = 0.4, conduction = 3,
+})
+local fire = draw.physics.field({
+    kind = "heat", x = 160, y = 220, radius = 90, strength = 600,
+})
+local frost = draw.physics.field({
+    kind = "heat", x = 320, y = 220, radius = 90, strength = -400,
+})
+local sand = draw.physics.powder({
+    x = 400, y = 60, count = 150, freeze = 1500,
+    temperature = 20, liquidColor = { 255, 110, 30 },
+})
+print(water:phase(1), water:heat(1), sand:phase(1))
+```
 
 | Метод `Particles` | Возврат | Описание |
 |---|---|---|
@@ -1588,6 +1647,49 @@ print(water:particle(1))
 | `p:filter([category, mask])` | `category, mask` | Фильтры столкновений с телами и полей сил. |
 | `p:maxVelocity([limit])` | number | Ограничение скорости частицы; `0` отключает. |
 | `p:color([color])` | `r, g, b, a` | Цвет частиц. |
+| `p:metaballs([bool])` | boolean | Связная отрисовка жидкости (по умолчанию `true`; `false` — круги). |
+| `p:temperature([c])` | number | Температура системы и всех её частиц; задаёт и температуру новых частиц. |
+| `p:ambient([c])`, `p:cooling([rate])`, `p:conduction([rate])` | number | Окружающая температура, скорость возврата к ней и теплообмен соседей. |
+| `p:freeze([c\|false])`, `p:boil([c\|false])` | number или `nil` | Пороги замерзания/плавления и кипения/конденсации; `false` отключает порог. |
+| `p:heat(index[, c])` | number | Температура отдельной частицы (индекс с `1`). |
+| `p:phase(index)` | string | `"solid"`, `"liquid"` или `"gas"`. |
+| `p:density([v])` | number | Плотность (`0.05..100`): слои жидкостей, выталкивание и импульс телам. |
+| `p:ignition([c\|false])`, `p:burnHeat([v])` | number или `nil` | Температура воспламенения и теплота горения (с `burnRate`, `fireColor`). |
+| `p:wetness(index)`, `p:burning(index)` | number / boolean | Влажность и горение отдельной частицы. |
+| `p:queryCircle(x, y, r)` | table | Индексы частиц в круге (с `1`). |
+| `p:nearest(x, y)` | `index, dist` или `nil` | Ближайшая частица. |
+
+### Материалы, defaults, кастомная физика и эффекты
+
+`draw.physics.material(name[, overrides])` возвращает готовый spec: `water`, `ice`, `steam`,
+`sand`, `lava`, `oil`, `gunpowder`, `mud`, `fire`, `smoke`, `metal`. `draw.physics.defaults(spec)`
+задаёт общие поля для всех последующих `particles`/`powder`/`fluid` (ключи сопоставляются
+без учёта регистра, явные поля spec переопределяют defaults).
+
+```lua
+draw.physics.defaults({ radius = 2.5, cooling = 0.1, conduction = 3 })
+local water = draw.physics.fluid(draw.physics.material("water", { count = 120, x = 160, y = 60 }))
+local lava = draw.physics.powder(draw.physics.material("lava", { count = 80, x = 320, y = 60 }))
+local fuse = draw.physics.powder(draw.physics.material("gunpowder", { count = 40, x = 240, y = 40 }))
+
+-- Свой закон на Lua: сила/нагрев частиц, сила на тела и реакция на смену фазы
+draw.physics.model({
+    fn = function(x, y, vx, vy, temp, phase, dt)
+        return 0, (y > 180 and -80 or 0), (y > 180 and 20 or 0)
+    end,
+    bodyForce = function(x, y, vx, vy, mass, temp, dt) return 0, 0, 0 end,
+    onPhase = function(x, y, temp, from, to) end,
+})
+draw.physics.explode(240, 90, 80, 1200, 400)
+```
+
+Системы частиц обмениваются теплом и контактируют друг с другом (`category`/`mask`,
+`density` задаёт расслаивание), а `heat`-поля и горячие частицы нагревают тела
+(`body:temperature([c])`, `body:thermalConductivity([v])`). `ignition` + `burnHeat`
+поджигают порох/масло, пламя греет соседей, вода тушит и смачивает (`wetness`
+усиливает `cohesion` песка). `joint(..., { breakForce = v })` рвёт соединение при
+превышении нагрузки; `draw.physics.debug({ heat = true, velocities = true, grid = true })`
+показывает тепловую карту, векторы и сетку.
 
 ## Звук
 
@@ -1727,8 +1829,11 @@ print(draw.help("physics"))     -- печатает справку по моду
 
 | Что | Лимит |
 |---|---|
-| Шейдер | 32 uniform, число текстурных слотов GPU, `s.sum`/`s.range` до 64 итераций |
-| Встроенный шрифт | ASCII `0x20..0x7E`, размеры 4/8/16/24 px |
+| Шейдер | 32 uniform, 8 текстур, `s.sum`/`s.range` до 64 итераций; нет `generic for` и нескольких `local`/присваиваний за раз |
+| Встроенный шрифт | ASCII `0x20..0x7E`, размеры 4/8/16/24 px; TTF: `style = normal/bold/italic/bold italic`, `outline = 0..32` |
+| PNG | до `16384 × 16384`, проверка CRC чанков |
+| Терминал | `draw.term.open` — `1..1000` по каждой оси |
+| Framebuffer | только 16-bit RGB565, без `resize` и событий ввода |
 
 ## Старые имена и миграция
 
@@ -1780,6 +1885,6 @@ RUSTFLAGS="-C link-arg=-llua5.4" cargo test
 RUSTFLAGS="-C link-arg=-llua5.4" cargo clippy --all-targets -- -D warnings
 ```
 
-Если `cargo build` падает на `libz.so.1`, установите zlib (Debian/Ubuntu: `zlib1g`,
-Fedora: `zlib`). Если тесты падают на символах `lua_*`, проверьте имя системной библиотеки Lua 5.4
+Если `cargo build` падает на `-lz` / `libz.so`, установите zlib (Debian/Ubuntu: `zlib1g-dev`,
+Fedora: `zlib-devel`). Если тесты падают на символах `lua_*`, проверьте имя системной библиотеки Lua 5.4
 и флаг `-llua5.4`.

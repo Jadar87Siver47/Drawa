@@ -365,7 +365,7 @@ local function reset_scene()
     fluid_system = d.physics.fluid({
         x = W * 0.5 + 125, y = 64, count = 80,
         radius = 2.5, spacing = 5, mass = 1,
-        viscosity = 0.9, pressure = 18, fluidity = 1.4,
+        viscosity = 0.3, pressure = 18, cohesion = 20000, fluidity = 1.4,
         coupling = 0.5, color = { 90, 165, 255 },
     })
     assert(powder_system:alive() and fluid_system:alive())

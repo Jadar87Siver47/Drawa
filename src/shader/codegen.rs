@@ -393,6 +393,9 @@ fn emit_statements(
 ) -> Result<(), String> {
     for stmt in statements {
         emit_stmt(arena, stmt, texture_count, next_temp, lines, indent)?;
+        if matches!(stmt, Stmt::Break | Stmt::Continue) {
+            break;
+        }
     }
     Ok(())
 }
@@ -483,6 +486,8 @@ fn emit_stmt(
             emit_statements(arena, body, texture_count, next_temp, lines, indent + 1)?;
             lines.push(format!("{}}}", pad));
         }
+        Stmt::Break => lines.push(format!("{}break;", pad)),
+        Stmt::Continue => lines.push(format!("{}continue;", pad)),
     }
     Ok(())
 }

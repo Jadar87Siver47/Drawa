@@ -225,6 +225,8 @@ fn is_statement_keyword(text: &str) -> bool {
             | "repeat"
             | "local"
             | "return"
+            | "break"
+            | "continue"
             | "end"
             | "until"
     )
@@ -450,6 +452,7 @@ struct Transpiler<'a> {
     pos: usize,
     mutable: HashSet<String>,
     loop_vars: Vec<String>,
+    loop_depth: usize,
     repeat_counter: usize,
     result_var: bool,
 }
@@ -465,6 +468,7 @@ impl<'a> Transpiler<'a> {
             pos: 0,
             mutable,
             loop_vars: Vec::new(),
+            loop_depth: 0,
             repeat_counter: 0,
             result_var,
         })
@@ -589,6 +593,21 @@ impl<'a> Transpiler<'a> {
                 "for" if self.ident(self.pos) => self.emit_for()?,
                 "local" if self.ident(self.pos) => self.emit_local()?,
                 "return" if self.ident(self.pos) => self.emit_return()?,
+                "break" | "continue" if self.ident(self.pos) => {
+                    if self.loop_depth == 0 {
+                        return Err(format!("'{}' outside loop in shader source", text));
+                    }
+                    self.pos += 1;
+                    if self.text(self.pos) == ";" {
+                        self.pos += 1;
+                    }
+                    let call = if text == "break" {
+                        "loop_break()"
+                    } else {
+                        "loop_continue()"
+                    };
+                    call.to_string()
+                }
                 _ if self.ident(self.pos)
                     && (self.text(self.pos + 1) == "="
                         || compound_op(self.text(self.pos + 1)).is_some())
@@ -653,14 +672,20 @@ impl<'a> Transpiler<'a> {
         self.expect("while")?;
         let cond = self.take_condition("do")?;
         self.expect("do")?;
-        let body = self.emit_block(&["end"])?;
+        self.loop_depth += 1;
+        let body = self.emit_block(&["end"]);
+        self.loop_depth -= 1;
+        let body = body?;
         self.expect("end")?;
         Ok(format!("loop_while({}, function()\n{}\nend)", cond, body))
     }
 
     fn emit_repeat(&mut self) -> Result<String, String> {
         self.expect("repeat")?;
-        let body = self.emit_block(&["until"])?;
+        self.loop_depth += 1;
+        let body = self.emit_block(&["until"]);
+        self.loop_depth -= 1;
+        let body = body?;
         self.expect("until")?;
         let start = self.pos;
         let _ = self.take_expr(&[], false)?;
@@ -700,7 +725,9 @@ impl<'a> Transpiler<'a> {
         }
         self.expect("do")?;
         self.loop_vars.push(name.clone());
+        self.loop_depth += 1;
         let body = self.emit_block(&["end"]);
+        self.loop_depth -= 1;
         self.loop_vars.pop();
         let body = body?;
         self.expect("end")?;
@@ -914,10 +941,43 @@ mod tests {
     }
 
     #[test]
+    fn supports_break_and_continue_in_loops() {
+        let out = transpile_shader_source(
+            "local i = 0\n\
+             while true do\n\
+                 i += 1\n\
+                 if i % 2 == 0 then continue end\n\
+                 if i > 9 then break; end\n\
+             end\n\
+             for k = 0, 5 do if k == 2 then break end continue end\n\
+             repeat\n\
+                 i -= 1\n\
+                 if i == 3 then continue end\n\
+                 if i <= 0 then break end\n\
+             until i <= -10\n\
+             return v4(i, 0, 0, 1)",
+        )
+        .unwrap();
+        assert!(out.contains("loop_while("), "{out}");
+        assert_eq!(out.matches("loop_break()").count(), 3, "{out}");
+        assert_eq!(out.matches("loop_continue()").count(), 3, "{out}");
+    }
+
+    #[test]
     fn rejects_unsupported_shader_syntax() {
         assert!(transpile_shader_source("for k, v in pairs({1}) do end").is_err());
         assert!(transpile_shader_source("local a, b = 1, 2 return v4(a, b, 0, 1)").is_err());
         assert!(transpile_shader_source("local x return v4(x, 0, 0, 1) x = 2").is_err());
         assert!(transpile_shader_source("for n = 0, 2 do n = n + 1 end").is_err());
+        for src in [
+            "break return v4(1, 0, 0, 1)",
+            "continue return v4(1, 0, 0, 1)",
+            "if uv.x > 0.5 then break end return v4(1, 0, 0, 1)",
+            "for n = 0, 2 do end break return v4(1, 0, 0, 1)",
+            "while true do if uv.x > 1 then break end end continue return v4(1, 0, 0, 1)",
+        ] {
+            let err = transpile_shader_source(src).unwrap_err();
+            assert!(err.contains("outside loop"), "{src}: {err}");
+        }
     }
 }

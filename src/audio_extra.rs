@@ -2,10 +2,11 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::BufReader;
+use std::num::NonZero;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rodio::buffer::SamplesBuffer;
 use rodio::source::ChannelVolume;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 
@@ -86,8 +87,70 @@ impl Default for Listener {
 #[derive(Clone)]
 struct Clip {
     kind: AudioKind,
-    buffer: SamplesBuffer,
-    duration: Duration,
+    path: String,
+}
+
+struct LoopingFile {
+    path: String,
+    current: Option<Decoder<BufReader<File>>>,
+    repeats_left: Option<u32>,
+}
+
+impl LoopingFile {
+    fn open(path: &str) -> Option<Decoder<BufReader<File>>> {
+        Decoder::try_from(File::open(path).ok()?).ok()
+    }
+
+    fn new(path: String, loops: i32) -> Option<Self> {
+        let current = Self::open(&path)?;
+        let repeats_left = if loops < 0 { None } else { Some(loops as u32) };
+        Some(Self {
+            path,
+            current: Some(current),
+            repeats_left,
+        })
+    }
+}
+
+impl Iterator for LoopingFile {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if let Some(sample) = self.current.as_mut()?.next() {
+            return Some(sample);
+        }
+        match self.repeats_left {
+            None => {}
+            Some(0) => return None,
+            Some(ref mut left) => *left -= 1,
+        }
+        self.current = Self::open(&self.path);
+        self.current.as_mut()?.next()
+    }
+}
+
+impl Source for LoopingFile {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> NonZero<u16> {
+        self.current
+            .as_ref()
+            .map(|decoder| decoder.channels())
+            .unwrap_or_else(|| NonZero::new(1).unwrap())
+    }
+
+    fn sample_rate(&self) -> NonZero<u32> {
+        self.current
+            .as_ref()
+            .map(|decoder| decoder.sample_rate())
+            .unwrap_or_else(|| NonZero::new(44_100).unwrap())
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -100,29 +163,25 @@ impl AudioAssets {
         Self::default()
     }
 
-    fn decode(path: &str) -> Option<SamplesBuffer> {
+    fn probe(path: &str) -> bool {
         if path.is_empty() {
-            return None;
+            return false;
         }
-        let file = File::open(path).ok()?;
-        let decoder = Decoder::try_from(file).ok()?;
-        Some(decoder.record())
+        let Ok(file) = File::open(path) else {
+            return false;
+        };
+        Decoder::try_from(file).is_ok()
     }
 
     pub fn insert(&mut self, kind: AudioKind, name: &str, path: &str) -> bool {
-        if name.is_empty() {
+        if name.is_empty() || !Self::probe(path) {
             return false;
         }
-        let Some(buffer) = Self::decode(path) else {
-            return false;
-        };
-        let duration = buffer.total_duration().unwrap_or(Duration::ZERO);
         self.clips.insert(
             name.to_string(),
             Clip {
                 kind,
-                buffer,
-                duration,
+                path: path.to_string(),
             },
         );
         true
@@ -385,14 +444,8 @@ impl AudioExtra {
         player.set_volume(gain(self.master_volume) * gain(volume) * gain(scale));
         let gains = Gains::new(pan);
         let base: Box<dyn Source + Send> = match loops {
-            0 => Box::new(clip.buffer),
-            loops if loops < 0 => Box::new(clip.buffer.repeat_infinite()),
-            loops => {
-                let total = clip
-                    .duration
-                    .saturating_mul((loops as u32).saturating_add(1));
-                Box::new(clip.buffer.repeat_infinite().take_duration(total))
-            }
+            0 => Box::new(LoopingFile::new(clip.path, 0)?),
+            loops => Box::new(LoopingFile::new(clip.path, loops)?),
         };
         let shared = gains.shared();
         let initial = pan_gains(pan);
@@ -679,5 +732,171 @@ impl AudioExtra {
 
     pub fn mixercount(&self) -> usize {
         self.assets.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+
+    fn write_wav(path: &std::path::Path) {
+        let samples: Vec<i16> = (0..10).map(|value| 100 + value).collect();
+        let data_len = (samples.len() * 2) as u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&8000_u32.to_le_bytes());
+        bytes.extend_from_slice(&16000_u32.to_le_bytes());
+        bytes.extend_from_slice(&2_u16.to_le_bytes());
+        bytes.extend_from_slice(&16_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(&bytes).unwrap();
+    }
+
+    fn flac_crc8(data: &[u8]) -> u8 {
+        let mut crc = 0_u8;
+        for &byte in data {
+            crc ^= byte;
+            for _ in 0..8 {
+                crc = if crc & 0x80 != 0 {
+                    (crc << 1) ^ 0x07
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    fn flac_crc16(data: &[u8]) -> u16 {
+        let mut crc = 0_u16;
+        for &byte in data {
+            crc ^= (byte as u16) << 8;
+            for _ in 0..8 {
+                crc = if crc & 0x8000 != 0 {
+                    (crc << 1) ^ 0x8005
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    fn write_flac(path: &std::path::Path, samples: &[i16]) -> Vec<f32> {
+        let count = samples.len();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"fLaC");
+        bytes.push(0x80);
+        bytes.extend_from_slice(&[0, 0, 34]);
+        bytes.extend_from_slice(&(count as u16).to_be_bytes());
+        bytes.extend_from_slice(&(count as u16).to_be_bytes());
+        bytes.extend_from_slice(&[0; 6]);
+        let packed = (8000_u64 << 44) | (15_u64 << 36) | (count as u64);
+        bytes.extend_from_slice(&packed.to_be_bytes());
+        bytes.extend_from_slice(&[0; 16]);
+
+        let mut frame = vec![0xFF, 0xF8, 0x70, 0x08, 0x00];
+        frame.extend_from_slice(&((count - 1) as u16).to_be_bytes());
+        frame.push(flac_crc8(&frame));
+        frame.push(0x02);
+        for &sample in samples {
+            frame.extend_from_slice(&sample.to_be_bytes());
+        }
+        let crc = flac_crc16(&frame);
+        frame.extend_from_slice(&crc.to_be_bytes());
+        bytes.extend_from_slice(&frame);
+
+        let mut file = fs::File::create(path).unwrap();
+        file.write_all(&bytes).unwrap();
+        samples.iter().map(|&s| s as f32 / 32768.0).collect()
+    }
+
+    #[test]
+    fn streams_flac_and_repeats_exact_samples() {
+        let path =
+            std::env::temp_dir().join(format!("draw_audio_stream_{}.flac", std::process::id()));
+        let expected = write_flac(
+            &path,
+            &(0..64)
+                .map(|i| ((i * 977) % 30000 - 15000) as i16)
+                .collect::<Vec<_>>(),
+        );
+        let path_str = path.to_str().unwrap();
+
+        let mut assets = AudioAssets::new();
+        assert!(assets.insert(AudioKind::Sample, "flac", path_str));
+        assert!(!AudioAssets::probe(
+            &path.with_extension("missing").to_string_lossy()
+        ));
+
+        let once: Vec<f32> = LoopingFile::new(path_str.to_string(), 0).unwrap().collect();
+        assert_eq!(once.len(), expected.len());
+        for (got, want) in once.iter().zip(&expected) {
+            assert!((got - want).abs() < 1e-5);
+        }
+
+        let twice: Vec<f32> = LoopingFile::new(path_str.to_string(), 1).unwrap().collect();
+        assert_eq!(twice.len(), expected.len() * 2);
+        assert_eq!(twice[..expected.len()], twice[expected.len()..]);
+
+        let third_pass: Vec<f32> = LoopingFile::new(path_str.to_string(), -1)
+            .unwrap()
+            .skip(expected.len())
+            .take(expected.len())
+            .collect();
+        assert_eq!(third_pass.len(), expected.len());
+        for (got, want) in third_pass.iter().zip(&expected) {
+            assert!((got - want).abs() < 1e-5);
+        }
+
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn streams_file_without_decoding_into_assets() {
+        let path =
+            std::env::temp_dir().join(format!("draw_audio_stream_{}.wav", std::process::id()));
+        write_wav(&path);
+        let path_str = path.to_str().unwrap();
+
+        let mut assets = AudioAssets::new();
+        assert!(assets.insert(AudioKind::Music, "loop", path_str));
+        assert!(assets.contains("loop"));
+        assert_eq!(assets.kind("loop"), Some(AudioKind::Music));
+        assert_eq!(assets.len(), 1);
+        assert!(!assets.insert(AudioKind::Sample, "bad", "/nonexistent/draw_audio.wav"));
+
+        let once: Vec<f32> = LoopingFile::new(assets.clips["loop"].path.clone(), 0)
+            .unwrap()
+            .collect();
+        assert_eq!(once.len(), 10);
+        assert!((once[0] - 100.0 / 32768.0).abs() < 1e-6);
+
+        let repeated: Vec<f32> = LoopingFile::new(assets.clips["loop"].path.clone(), 1)
+            .unwrap()
+            .collect();
+        assert_eq!(repeated.len(), 20);
+        assert_eq!(repeated[..10], repeated[10..]);
+
+        let infinite = LoopingFile::new(assets.clips["loop"].path.clone(), -1).unwrap();
+        assert_eq!(infinite.channels().get(), 1);
+        assert_eq!(infinite.sample_rate().get(), 8000);
+        assert_eq!(infinite.total_duration(), None);
+        assert_eq!(infinite.take(35).count(), 35);
+
+        let _ = fs::remove_file(&path);
     }
 }

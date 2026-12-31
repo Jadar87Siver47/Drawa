@@ -30,7 +30,7 @@ use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
 use crate::audio_extra::{AudioExtra, AudioKind};
 use crate::physics::{
     Body, BodyPart, BodyType, Falloff, Field, FieldKind, Joint, JointKind, ParticleKind,
-    ParticleSystem, ShapeKind, Vec2, World,
+    ParticlePhase, ParticleSystem, ShapeKind, Vec2, World,
 };
 #[cfg(not(feature = "framebuffer"))]
 use crate::runtime::Runtime;
@@ -61,8 +61,8 @@ const SOFT_SPEC: &str = r##"
 "##;
 
 const HELP: &[(&str, &str)] = &[
-    ("open", "draw.open(width, height, [fps])"),
-    ("mode", "draw.mode([name]) -> string | nil"),
+    ("open", "draw.open(width, height) -> boolean"),
+    ("mode", "draw.mode([name]) -> string | boolean"),
     ("vsync", "draw.vsync([enabled]) -> boolean"),
     ("present", "draw.present() -> boolean"),
     ("close", "draw.close()"),
@@ -74,14 +74,14 @@ const HELP: &[(&str, &str)] = &[
         "term",
         "draw.term.* — терминальный буфер; подробнее draw.help(\"term\")",
     ),
-    ("clear", "draw.clear([color])"),
+    ("clear", "draw.clear(color)"),
     ("pixel", "draw.pixel(x, y, color)"),
     ("getpixel", "draw.getpixel(x, y) -> r, g, b, a | nil"),
     ("width", "draw.width() -> number"),
     ("height", "draw.height() -> number"),
-    ("title", "draw.title([text]) -> string | nil"),
+    ("title", "draw.title([text]) -> string"),
     ("delta", "draw.delta() -> number"),
-    ("alpha", "draw.alpha([a]) -> number | nil"),
+    ("alpha", "draw.alpha([a]) -> number"),
     ("mouse", "draw.mouse() -> dx, dy"),
     (
         "mouseposition",
@@ -472,8 +472,8 @@ draw.import.sprite(name, rows, [palette])
 draw.import.sprite(name, { rows=..., palette=... })
 draw.import.font(path, [opts])
 draw.import.font(name, path, [opts])
-draw.import.ttf(path, [opts])
-draw.import.ttf(name, path, [opts])
+draw.import.ttf(path, [opts])         -- opts.size, style, outline
+draw.import.ttf(name, path, [opts])   -- style: normal | bold | italic | bold italic
 draw.import.audio(path, [opts])       -- opts.mode: sound | sample | music
 draw.import.audio(name, path, [opts])
 draw.import.midi(path)
@@ -508,18 +508,21 @@ draw.term.physics([scale], [color], [symbol])"#,
       else
           c = v4(0, 0, 1, 1)
       end
+      local i = 0
       while i < 3 do i += 1 end
       repeat i -= 1 until i <= 0
       for n = 0, 4, 0.5 do c += v4(n * 0.01, 0, 0, 0) end
       return c
   ]])
   Работают if/elseif/else, while, repeat/until, числовой for (шаг может быть
-  отрицательным), < <= > >= == ~=, and/or/not, += -= *= /= %=, локальные
-  переменные и return; транспайлинг один раз при создании.
+  отрицательным), break и continue внутри циклов, < <= > >= == ~=, and/or/not,
+  += -= *= /= %=, локальные переменные и return; generic for (for k,v in ...)
+  не поддерживается; транспайлинг один раз при создании.
   Доступны и глобальные имена (uv, tex, v4, tint), и префиксы s.*/u.*.
   Строка, начинающаяся с #version, берётся как raw GLSL; spec.frag — функция
   или строка. В function-форме доступен DSL: var, :set, when, loop_while,
-  loop, lt/lte/gt/gte/eq/ne, and_/or_/not_, s.if_/s.else_/s.while_/s.for_.
+  loop, loop_break(), loop_continue(), lt/lte/gt/gte/eq/ne, and_/or_/not_,
+  s.if_/s.else_/s.while_/s.for_.
 
 Модуль:
   draw.shader.new(name, source_or_spec) -> shader
@@ -614,6 +617,9 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
   draw.physics.clear() -> boolean  (удаляет объекты; гравитация/сон/breakdown сохраняются)
   draw.physics.step([dt]) -> contacts
   draw.physics.draw([color])
+  draw.physics.update([dt]) -> contacts (step + draw + drawParticles + drawArcs + effects)
+  draw.physics.debug({ velocities, grid, heat }) -> boolean
+  draw.physics.explode(x, y, radius, power[, heat[, color]]) -> affected
   draw.physics.sleeping([enabled]) -> enabled
 
 Тела (Body или числовой id):
@@ -635,7 +641,8 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
    draw.physics.applyAngularImpulse(body, impulse)
    draw.physics.applyForceAt(body, fx, fy, px, py)
    draw.physics.applyImpulseAt(body, ix, iy, px, py)
-   draw.physics.gravityScale(body[, scale]) -> scale
+   body:temperature([c]) -> c; body:thermalConductivity([v]) -> v (also in body options)
+  draw.physics.gravityScale(body[, scale]) -> scale
    draw.physics.linearDamping(body[, value]) -> value
    draw.physics.angularDamping(body[, value]) -> value
    draw.physics.friction(body[, value]) -> value
@@ -663,8 +670,10 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
   draw.physics.field(spec) -> Field
   draw.physics.fieldRemove(Field|id) -> boolean
   draw.physics.fieldCount(); draw.physics.fieldClear()
-  kind: magnet, vortex, wind, drag, buoyancy, electric, magnetic
-  shape: circle, box; falloff: constant, linear, inverse
+  kind: magnet, vortex, wind, drag, buoyancy, electric, magnetic, heat, custom
+  shape: circle, box; falloff: constant, linear, inverse, gaussian, smooth
+  heat: strength в °C/с (нагревает/охлаждает частицы и тела)
+  custom: fn(x, y, vx, vy, temp, weight) -> fx, fy[, dTemp], умножается на strength
   magnet: strength > 0 притягивает, < 0 отталкивает
   electric/magnetic применяют силу к charge/pole; знак strength задаёт направление
 
@@ -674,6 +683,7 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
   draw.physics.joint(kind, a, b[, options]) -> id
   draw.physics.jointRemove(id) -> boolean
   kinds: distance, spring, pin, prismatic, pinSlot, rope, weld, motor
+  options.breakForce (>= 0) разрушает соединение при превышении нагрузки
   shortcuts: draw.physics.spring(a, b[, options]) и аналоги для остальных kind
   spring: stiffness (0..10000), damping; distance/rope: stiffness/damping 0..1
   rope < 1 — мягкое ограничение, 1 — жёсткое; distance — пружина
@@ -695,6 +705,10 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
   draw.physics.stats() -> bodies, joints, softBodies, particles, particleSystems, contacts, ...
 
 Порошки и жидкости:
+  draw.physics.material(name[, overrides]) -> spec (water, ice, steam, sand, lava, oil, gunpowder, mud, fire, smoke, metal)
+  draw.physics.defaults([spec]) -> spec (общие поля для particles/powder/fluid)
+  draw.physics.model({ fn|force, bodyForce, phase, onPhase, category, mask }) -> id
+  draw.physics.modelRemove(id) -> boolean
   draw.physics.particles(spec) -> Particles
   draw.physics.powder(spec); draw.physics.fluid(spec) -> Particles
   draw.physics.particlesRemove(Particles|id) -> boolean
@@ -703,16 +717,28 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
   draw.physics.drawParticles([color]) -> boolean
   spec: kind, x, y, count, radius, spacing, smoothing, mass,
         pressure (fluid), viscosity, fluidity, friction,
-        cohesion (powder), damping, gravityScale, restitution, collision, coupling,
-        charge, pole (alias magneticPole),
-        category, mask, maxVelocity, maxParticles, color
-  particles: powder and fluid use SPH-like pressure, viscosity, cohesion
+        cohesion (powder/fluid surface tension), damping, gravityScale,
+        restitution, collision, coupling, charge, pole (alias magneticPole),
+        category, mask, maxVelocity, maxParticles, color, metaballs,
+        temperature, ambient, cooling, conduction, density, ignition, burnHeat,
+        burnRate, freeze, boil, solidColor, liquidColor, gasColor, fireColor
+  particles: powder piles up; fluid uses PBF pressure + surface tension for
+  droplets, splashes and leveling flow; systems exchange heat and contacts
+  temperature in C: freeze < temp - 0.5 -> solid (ice), boil < temp + 0.5 ->
+  gas (steam, rises); solid -> liquid above freeze + 0.5 (sand melts to lava),
+  gas -> liquid below boil - 0.5; field kind="heat" heats/cools particles
+  and bodies; ignition + burnHeat + fuel burn with flame and smoke;
+  density controls layering and buoyancy; wetness strengthens cohesion
   particles collide with bodies by category/mask; swept CCD stops fast particles tunneling
-  coupling controls push transferred to bodies
+  coupling controls push transferred to bodies (0 leaves bodies asleep)
   force fields act on particles; electric uses charge, magnetic uses pole
   p:filter([category, mask]); p:maxVelocity([limit]); p:pressure([v])
   p:damping([v]); p:coupling([v]); p:restitution([v]); p:collision([bool])
-  p:charge([v]); p:pole([v])
+  p:charge([v]); p:pole([v]); p:metaballs([bool])
+  p:temperature([c]); p:ambient([c]); p:cooling([v]); p:conduction([v])
+  p:freeze([c|false]); p:boil([c|false]); p:heat(index[, c]); p:phase(index)
+  p:density([v]); p:ignition([c|false]); p:burnHeat([v])
+  p:wetness(index); p:burning(index); p:queryCircle(x, y, r); p:nearest(x, y)
 
 Body userdata:
   body:id(); body:alive(); body:position(); body:velocity()
@@ -740,7 +766,9 @@ Particles userdata:
   p:emit(count[, x, y, vx, vy]); p:particle(i); p:setParticle(i, x, y[, vx, vy])
   p:kind([powder|fluid]); p:radius([r]); p:viscosity([v]); p:fluidity([f])
   p:friction([f])
-  p:cohesion([c]); p:gravityScale([s]); p:color([color])
+  p:cohesion([c]); p:gravityScale([s]); p:color([color]); p:metaballs([bool])
+  p:temperature([c]); p:ambient([c]); p:cooling([rate]); p:conduction([rate])
+  p:freeze([c|false]); p:boil([c|false]); p:heat(index[, c]); p:phase(index)
 
 Field userdata:
   field:id(); field:alive(); field:position(); field:setPosition(x, y[, angle])
@@ -772,7 +800,6 @@ struct Note {
     beats: f32,
 }
 
-#[allow(dead_code)]
 struct TtfFont {
     font: FontVec,
     size: f32,
@@ -1308,6 +1335,38 @@ impl UserData for BodyHandle {
                 .map(|body| body.pole)
                 .ok_or_else(|| Error::RuntimeError(format!("body {} is not defined", this.id)))
         });
+        methods.add_method("temperature", |_, this, value: Option<f64>| {
+            let mut draw = this.state.borrow_mut();
+            let body = draw
+                .physics
+                .body_mut(this.id)
+                .ok_or_else(|| Error::RuntimeError(format!("body {} is not defined", this.id)))?;
+            if let Some(value) = value {
+                let value = finite_number(value, "body temperature must be finite")?;
+                if !(physics::MIN_PARTICLE_TEMPERATURE..=physics::MAX_PARTICLE_TEMPERATURE)
+                    .contains(&value)
+                {
+                    return runtime("body temperature is out of range");
+                }
+                body.temperature = value;
+            }
+            Ok(body.temperature)
+        });
+        methods.add_method("thermalConductivity", |_, this, value: Option<f64>| {
+            let mut draw = this.state.borrow_mut();
+            let body = draw
+                .physics
+                .body_mut(this.id)
+                .ok_or_else(|| Error::RuntimeError(format!("body {} is not defined", this.id)))?;
+            if let Some(value) = value {
+                let value = finite_number(value, "thermal conductivity must be finite")?;
+                if !(0.0..=100.0).contains(&value) {
+                    return runtime("thermal conductivity must be 0..100");
+                }
+                body.thermal_conductivity = value;
+            }
+            Ok(body.thermal_conductivity)
+        });
         methods.add_method("ccd", |_, this, enabled: Option<bool>| {
             let mut draw = this.state.borrow_mut();
             if let Some(enabled) = enabled
@@ -1496,6 +1555,19 @@ fn particle_kind(value: &Value) -> Option<ParticleKind> {
     }
 }
 
+fn particle_threshold(key: &str, value: Value) -> mlua::Result<Option<f64>> {
+    if matches!(value, Value::Boolean(false)) {
+        return Ok(None);
+    }
+    let number = number_f64(&value)
+        .ok_or_else(|| Error::RuntimeError(format!("particle {key} must be finite or false")))?;
+    let number = finite_number(number, &format!("particle {key} must be finite"))?;
+    if !(physics::MIN_PARTICLE_TEMPERATURE..=physics::MAX_PARTICLE_TEMPERATURE).contains(&number) {
+        return runtime(format!("particle {key} is out of range"));
+    }
+    Ok(Some(number))
+}
+
 impl UserData for ParticleSystemUserData {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
@@ -1647,6 +1719,16 @@ impl UserData for ParticleSystemUserData {
                 ParticleKind::Powder => "powder",
                 ParticleKind::Fluid => "fluid",
             })
+        });
+        methods.add_method("metaballs", |_, this, value: Option<bool>| {
+            let mut draw = this.state.borrow_mut();
+            let system = draw.physics.particle_system_mut(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            if let Some(value) = value {
+                system.metaballs = value;
+            }
+            Ok(system.metaballs)
         });
         methods.add_method("radius", |_, this, value: Option<f64>| {
             let mut draw = this.state.borrow_mut();
@@ -1843,6 +1925,265 @@ impl UserData for ParticleSystemUserData {
                 system.color[2],
                 system.color[3],
             ))
+        });
+        methods.add_method("temperature", |_, this, value: Option<f64>| {
+            let mut draw = this.state.borrow_mut();
+            let system = draw.physics.particle_system_mut(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            if let Some(value) = value {
+                let value = finite_number(value, "particle temperature must be finite")?;
+                if !(physics::MIN_PARTICLE_TEMPERATURE..=physics::MAX_PARTICLE_TEMPERATURE)
+                    .contains(&value)
+                {
+                    return runtime("particle temperature is out of range");
+                }
+                system.temperature = value;
+                for particle in &mut system.particles {
+                    particle.temperature = value;
+                }
+            }
+            Ok(system.temperature)
+        });
+        methods.add_method("ambient", |_, this, value: Option<f64>| {
+            let mut draw = this.state.borrow_mut();
+            let system = draw.physics.particle_system_mut(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            if let Some(value) = value {
+                let value = finite_number(value, "particle ambient must be finite")?;
+                if !(physics::MIN_PARTICLE_TEMPERATURE..=physics::MAX_PARTICLE_TEMPERATURE)
+                    .contains(&value)
+                {
+                    return runtime("particle ambient is out of range");
+                }
+                system.ambient = value;
+            }
+            Ok(system.ambient)
+        });
+        methods.add_method("cooling", |_, this, value: Option<f64>| {
+            let mut draw = this.state.borrow_mut();
+            let system = draw.physics.particle_system_mut(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            if let Some(value) = value {
+                let value = finite_number(value, "particle cooling must be finite")?;
+                if !(0.0..=100.0).contains(&value) {
+                    return runtime("particle cooling must be 0..100");
+                }
+                system.cooling = value;
+            }
+            Ok(system.cooling)
+        });
+        methods.add_method("conduction", |_, this, value: Option<f64>| {
+            let mut draw = this.state.borrow_mut();
+            let system = draw.physics.particle_system_mut(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            if let Some(value) = value {
+                let value = finite_number(value, "particle conduction must be finite")?;
+                if !(0.0..=100.0).contains(&value) {
+                    return runtime("particle conduction must be 0..100");
+                }
+                system.conduction = value;
+            }
+            Ok(system.conduction)
+        });
+        for (name, key) in [("freeze", "freeze"), ("boil", "boil")] {
+            methods.add_method(name, move |_, this, value: Option<Value>| {
+                let mut draw = this.state.borrow_mut();
+                let system = draw.physics.particle_system_mut(this.id).ok_or_else(|| {
+                    Error::RuntimeError(format!("particle system {} is not defined", this.id))
+                })?;
+                if let Some(value) = value
+                    && !matches!(value, Value::Nil)
+                {
+                    let threshold = particle_threshold(key, value)?;
+                    let freeze = if key == "freeze" {
+                        threshold
+                    } else {
+                        system.freeze
+                    };
+                    let boil = if key == "boil" {
+                        threshold
+                    } else {
+                        system.boil
+                    };
+                    if matches!((freeze, boil), (Some(f), Some(b)) if b < f) {
+                        return runtime("particle boil must not be below freeze");
+                    }
+                    if key == "freeze" {
+                        system.freeze = threshold;
+                    } else {
+                        system.boil = threshold;
+                    }
+                }
+                Ok(
+                    match if key == "freeze" {
+                        system.freeze
+                    } else {
+                        system.boil
+                    } {
+                        Some(value) => Value::Number(value),
+                        None => Value::Nil,
+                    },
+                )
+            });
+        }
+        methods.add_method("heat", |_, this, (index, value): (i64, Option<f64>)| {
+            if index <= 0 {
+                return runtime("particle index must be positive");
+            }
+            let mut draw = this.state.borrow_mut();
+            let system = draw.physics.particle_system_mut(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            let particle = system
+                .particles
+                .get_mut(index as usize - 1)
+                .ok_or_else(|| Error::RuntimeError("particle index is out of range".into()))?;
+            if let Some(value) = value {
+                let value = finite_number(value, "particle temperature must be finite")?;
+                if !(physics::MIN_PARTICLE_TEMPERATURE..=physics::MAX_PARTICLE_TEMPERATURE)
+                    .contains(&value)
+                {
+                    return runtime("particle temperature is out of range");
+                }
+                particle.temperature = value;
+            }
+            Ok(particle.temperature)
+        });
+        methods.add_method("phase", |_, this, index: i64| {
+            if index <= 0 {
+                return runtime("particle index must be positive");
+            }
+            let draw = this.state.borrow();
+            let system = draw.physics.particle_system(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            let particle = system
+                .particles
+                .get(index as usize - 1)
+                .ok_or_else(|| Error::RuntimeError("particle index is out of range".into()))?;
+            Ok(match particle.phase {
+                ParticlePhase::Solid => "solid",
+                ParticlePhase::Liquid => "liquid",
+                ParticlePhase::Gas => "gas",
+            })
+        });
+        methods.add_method("density", |_, this, value: Option<f64>| {
+            let mut draw = this.state.borrow_mut();
+            let system = draw.physics.particle_system_mut(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            if let Some(value) = value {
+                let value = finite_number(value, "particle density must be finite")?;
+                if !(0.05..=100.0).contains(&value) {
+                    return runtime("particle density must be 0.05..100");
+                }
+                system.density = value;
+            }
+            Ok(system.density)
+        });
+        methods.add_method("ignition", |_, this, value: Option<Value>| {
+            let mut draw = this.state.borrow_mut();
+            let system = draw.physics.particle_system_mut(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            if let Some(value) = value
+                && !matches!(value, Value::Nil)
+            {
+                system.ignition = particle_threshold("ignition", value)?;
+            }
+            Ok(match system.ignition {
+                Some(value) => Value::Number(value),
+                None => Value::Nil,
+            })
+        });
+        methods.add_method("burnHeat", |_, this, value: Option<f64>| {
+            let mut draw = this.state.borrow_mut();
+            let system = draw.physics.particle_system_mut(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            if let Some(value) = value {
+                system.burn_heat =
+                    finite_number(value, "burn heat must be finite")?.clamp(0.0, 100_000.0);
+            }
+            Ok(system.burn_heat)
+        });
+        methods.add_method("wetness", |_, this, index: i64| {
+            if index <= 0 {
+                return runtime("particle index must be positive");
+            }
+            let draw = this.state.borrow();
+            let system = draw.physics.particle_system(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            let particle = system
+                .particles
+                .get(index as usize - 1)
+                .ok_or_else(|| Error::RuntimeError("particle index is out of range".into()))?;
+            Ok(particle.wetness)
+        });
+        methods.add_method("burning", |_, this, index: i64| {
+            if index <= 0 {
+                return runtime("particle index must be positive");
+            }
+            let draw = this.state.borrow();
+            let system = draw.physics.particle_system(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            let particle = system
+                .particles
+                .get(index as usize - 1)
+                .ok_or_else(|| Error::RuntimeError("particle index is out of range".into()))?;
+            Ok(particle.burning)
+        });
+        methods.add_method("queryCircle", |_, this, (x, y, radius): (f64, f64, f64)| {
+            let x = finite_number(x, "x must be finite")?;
+            let y = finite_number(y, "y must be finite")?;
+            let radius = finite_number(radius, "radius must be finite")?;
+            if !(0.0..=100_000.0).contains(&radius) {
+                return runtime("query radius must be 0..100000");
+            }
+            let draw = this.state.borrow();
+            let system = draw.physics.particle_system(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            let radius_sq = radius * radius;
+            let mut found = Vec::new();
+            for (index, particle) in system.particles.iter().enumerate() {
+                let dx = particle.x - x;
+                let dy = particle.y - y;
+                if dx * dx + dy * dy <= radius_sq {
+                    found.push(index as i64 + 1);
+                }
+            }
+            Ok(found)
+        });
+        methods.add_method("nearest", |_, this, (x, y): (f64, f64)| {
+            let x = finite_number(x, "x must be finite")?;
+            let y = finite_number(y, "y must be finite")?;
+            let draw = this.state.borrow();
+            let system = draw.physics.particle_system(this.id).ok_or_else(|| {
+                Error::RuntimeError(format!("particle system {} is not defined", this.id))
+            })?;
+            let mut best: Option<(f64, usize)> = None;
+            for (index, particle) in system.particles.iter().enumerate() {
+                let dx = particle.x - x;
+                let dy = particle.y - y;
+                let dist_sq = dx * dx + dy * dy;
+                if best.is_none_or(|(best_sq, _)| dist_sq < best_sq) {
+                    best = Some((dist_sq, index));
+                }
+            }
+            Ok(match best {
+                Some((dist_sq, index)) => MultiValue::from_vec(vec![
+                    Value::Integer(index as i64 + 1),
+                    Value::Number(dist_sq.sqrt()),
+                ]),
+                None => MultiValue::from_vec(vec![Value::Nil]),
+            })
         });
     }
 }
@@ -3274,6 +3615,57 @@ fn field_u32(table: &Table, key: &str, default: u32) -> mlua::Result<u32> {
     Ok(number as u32)
 }
 
+fn table_value_ci(table: &Table, key: &str) -> mlua::Result<Option<Value>> {
+    let value: Value = table.get(key)?;
+    if !matches!(value, Value::Nil) {
+        return Ok(Some(value));
+    }
+    let target = key.to_ascii_lowercase();
+    for pair in table.clone().pairs::<String, Value>() {
+        let (name, value) = pair?;
+        if name.to_ascii_lowercase() == target {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+fn field_number_ci(table: &Table, key: &str, default: f64) -> mlua::Result<f64> {
+    let Some(value) = table_value_ci(table, key)? else {
+        return Ok(default);
+    };
+    let value = number_f64(&value)
+        .ok_or_else(|| Error::RuntimeError(format!("{} must be a number", key)))?;
+    finite_number(value, &format!("{} must be finite", key))
+}
+
+fn merge_spec_tables(lua: &Lua, base: &Table, overrides: &Table) -> mlua::Result<Table> {
+    let result = lua.create_table()?;
+    for pair in base.clone().pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        result.set(key, value)?;
+    }
+    for pair in overrides.clone().pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        let mut matched = false;
+        if let Some(name) = key.as_string().and_then(|name| name.to_str().ok()) {
+            let target = name.to_ascii_lowercase();
+            for existing in result.clone().pairs::<String, Value>() {
+                let (existing_name, _) = existing?;
+                if existing_name.to_ascii_lowercase() == target {
+                    result.set(existing_name, value.clone())?;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            result.set(key, value)?;
+        }
+    }
+    Ok(result)
+}
+
 fn resolve_name(lua: &Lua, state: &Draw, value: Value) -> mlua::Result<String> {
     if let Value::String(_) = &value {
         return String::from_lua(value, lua);
@@ -4180,27 +4572,81 @@ fn draw_ttf(
         return false;
     };
     let size = font.size as f64;
+    let scaled = font.font.as_scaled(font.size);
+    let bold = font.style.contains("bold");
+    let italic = font.style.contains("italic");
+    let outline = font.outline.max(0.0) as f64;
+    let bold_shift = if bold {
+        (font.size * 0.045).max(0.75) as f64
+    } else {
+        0.0
+    };
+    let italic_shear = if italic { 0.22 } else { 0.0 };
+    let mut offsets = Vec::new();
+    if bold {
+        offsets.push((-bold_shift, 0.0));
+        offsets.push((bold_shift, 0.0));
+    }
+    offsets.push((0.0, 0.0));
+    if outline > 0.0 {
+        let steps = ((outline * 5.0).ceil() as usize).clamp(8, 48);
+        let base = offsets.clone();
+        let mut expanded = Vec::with_capacity(base.len() * steps);
+        for step in 0..steps {
+            let angle = std::f64::consts::TAU * step as f64 / steps as f64;
+            let ox = outline * angle.cos();
+            let oy = outline * angle.sin();
+            for &(bx, by) in &base {
+                expanded.push((bx + ox, by + oy));
+            }
+        }
+        offsets = expanded;
+    }
     let mut samples = Vec::new();
     let mut cursor_x = x;
+    let mut cursor_y = y;
     for ch in text.chars() {
         if ch == '\n' {
             cursor_x = x;
+            cursor_y += size;
             continue;
         }
         let id = font.font.glyph_id(ch);
-        let glyph = id.with_scale_and_position(size as f32, point(cursor_x as f32, y as f32));
-        if let Some(outline) = font.font.outline_glyph(glyph) {
-            outline.draw(|gx, gy, coverage| {
-                samples.push((x as i32 + gx as i32, y as i32 + gy as i32, coverage));
+        let glyph = id.with_scale_and_position(font.size, point(0.0, 0.0));
+        if let Some(outlined) = font.font.outline_glyph(glyph) {
+            let baseline_local = -outlined.px_bounds().min.y as f64;
+            let mut glyph_samples = Vec::new();
+            outlined.draw(|gx, gy, coverage| {
+                if coverage > 0.0 {
+                    glyph_samples.push((gx as f64, gy as f64, coverage));
+                }
             });
+            for (gx, gy, coverage) in glyph_samples {
+                let shear_dx = italic_shear * (baseline_local - gy);
+                for &(ox, oy) in &offsets {
+                    samples.push((
+                        (cursor_x + gx + ox + shear_dx).round() as i32,
+                        (cursor_y + gy + oy).round() as i32,
+                        coverage,
+                    ));
+                }
+            }
         }
-        cursor_x += font.font.as_scaled(size as f32).h_advance(id) as f64;
+        cursor_x += scaled.h_advance(id) as f64;
     }
+    samples.sort_unstable_by_key(|&(px, py, _)| (py, px));
     let scale = alpha.clamp(0.0, 1.0);
-    for (px, py, coverage) in samples {
-        let mut color = color;
-        color[3] *= coverage * scale as f32;
-        put_pixel(draw, px, py, color);
+    let mut index = 0;
+    while index < samples.len() {
+        let (px, py, mut coverage) = samples[index];
+        index += 1;
+        while index < samples.len() && samples[index].0 == px && samples[index].1 == py {
+            coverage = coverage.max(samples[index].2);
+            index += 1;
+        }
+        let mut tinted = color;
+        tinted[3] *= coverage.min(1.0) * scale as f32;
+        put_pixel(draw, px, py, tinted);
     }
     true
 }
@@ -4208,17 +4654,25 @@ fn draw_ttf(
 fn ttf_metrics(draw: &Draw, name: &str, text: &str) -> Option<(f64, f64)> {
     let font = draw.ttf_fonts.get(name)?;
     let size = font.size as f64;
-    let mut width = 0.0;
+    let scaled = font.font.as_scaled(font.size);
+    let mut line_width = 0.0_f64;
+    let mut max_width = 0.0_f64;
     let mut lines = 1;
     for ch in text.chars() {
         if ch == '\n' {
+            max_width = max_width.max(line_width);
+            line_width = 0.0;
             lines += 1;
             continue;
         }
-        let id = font.font.glyph_id(ch);
-        width += font.font.as_scaled(size as f32).h_advance(id) as f64;
+        line_width += scaled.h_advance(font.font.glyph_id(ch)) as f64;
     }
-    Some((width, size * lines as f64))
+    max_width = max_width.max(line_width);
+    if font.style.contains("italic") {
+        max_width += size * 0.22;
+    }
+    let padding = font.outline.max(0.0) as f64 * 2.0;
+    Some((max_width + padding, size * lines as f64 + padding))
 }
 
 fn color_distance(a: &[f32; 4], b: &[f32; 4]) -> f32 {
@@ -5617,6 +6071,134 @@ fn draw_soft_bodies(state: &mut Draw, default_color: Option<[f32; 4]>) {
     }
 }
 
+fn draw_fluid_metaballs(
+    state: &mut Draw,
+    system: &physics::ParticleSystem,
+    particles: &[&physics::Particle],
+    color: [f32; 4],
+) {
+    if state.width < 3 || state.height < 3 || particles.is_empty() {
+        return;
+    }
+    let kernel_r = (system.radius * 3.0).max(system.spacing * 1.45).max(2.5);
+    let iso_radius = (system.radius * 1.35).min(kernel_r * 0.9).max(0.75);
+    let q_iso = (iso_radius * iso_radius) / (kernel_r * kernel_r);
+    let threshold = (1.0 - q_iso).max(0.02).powi(3) as f32;
+    let rk_i = kernel_r.ceil() as i32;
+    let pad = rk_i + 1;
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for particle in particles {
+        if !particle.x.is_finite() || !particle.y.is_finite() {
+            continue;
+        }
+        let px = physics::round_half_away(particle.x) as i32;
+        let py = physics::round_half_away(particle.y) as i32;
+        min_x = min_x.min(px - pad);
+        max_x = max_x.max(px + pad);
+        min_y = min_y.min(py - pad);
+        max_y = max_y.max(py + pad);
+    }
+    let min_x = min_x.max(1);
+    let max_x = max_x.min(state.width as i32 - 2);
+    let min_y = min_y.max(1);
+    let max_y = max_y.min(state.height as i32 - 2);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    let buf_w = (max_x - min_x + 1) as usize;
+    let buf_h = (max_y - min_y + 1) as usize;
+    let mut field = vec![0.0_f32; buf_w * buf_h];
+    let mut row_min = vec![max_x; buf_h];
+    let mut row_max = vec![min_x; buf_h];
+    let mut has_span = vec![false; buf_h];
+    let inv_rk2 = (1.0 / (kernel_r * kernel_r)) as f32;
+    for particle in particles {
+        if !particle.x.is_finite() || !particle.y.is_finite() {
+            continue;
+        }
+        let cx = physics::round_half_away(particle.x) as i32;
+        let cy = physics::round_half_away(particle.y) as i32;
+        let sx0 = (cx - rk_i).max(min_x);
+        let sx1 = (cx + rk_i).min(max_x);
+        let sy0 = (cy - rk_i).max(min_y);
+        let sy1 = (cy + rk_i).min(max_y);
+        if sx0 > sx1 || sy0 > sy1 {
+            continue;
+        }
+        for py in sy0..=sy1 {
+            let dy = (py - cy) as f32;
+            let dy2 = dy * dy;
+            let row = (py - min_y) as usize;
+            if !has_span[row] {
+                has_span[row] = true;
+                row_min[row] = sx0;
+                row_max[row] = sx1;
+            } else {
+                row_min[row] = row_min[row].min(sx0);
+                row_max[row] = row_max[row].max(sx1);
+            }
+            let base = row * buf_w;
+            for px in sx0..=sx1 {
+                let dx = (px - cx) as f32;
+                let q = (dx * dx + dy2) * inv_rk2;
+                if q < 1.0 {
+                    let u = 1.0 - q;
+                    field[base + (px - min_x) as usize] += u * u * u;
+                }
+            }
+        }
+    }
+    for py in min_y..=max_y {
+        let row = (py - min_y) as usize;
+        if !has_span[row] {
+            continue;
+        }
+        let x_start = (row_min[row] - 1).max(min_x);
+        let x_end = (row_max[row] + 1).min(max_x);
+        if x_start > x_end {
+            continue;
+        }
+        for px in x_start..=x_end {
+            let ix = (px - min_x) as usize;
+            let idx = row * buf_w + ix;
+            let value = field[idx];
+            if value <= 0.0 {
+                continue;
+            }
+            let left = if ix > 0 { field[idx - 1] } else { value };
+            let right = if ix + 1 < buf_w {
+                field[idx + 1]
+            } else {
+                value
+            };
+            let up = if row > 0 { field[idx - buf_w] } else { value };
+            let down = if row + 1 < buf_h {
+                field[idx + buf_w]
+            } else {
+                value
+            };
+            let gx = (right - left) * 0.5;
+            let gy = (down - up) * 0.5;
+            let glen = (gx * gx + gy * gy).sqrt();
+            let f = value - threshold;
+            let dist = f / glen.max(1e-6);
+            let coverage = (dist + 0.5).clamp(0.0, 1.0);
+            if coverage <= 0.0 {
+                continue;
+            }
+            put_pixel(
+                state,
+                px,
+                py,
+                [color[0], color[1], color[2], color[3] * coverage],
+            );
+        }
+    }
+}
+
 fn draw_physics_particles(state: &mut Draw, default_color: Option<[f32; 4]>) {
     let systems = std::mem::take(&mut state.physics.particle_systems);
     if systems
@@ -5641,18 +6223,259 @@ fn draw_physics_particles(state: &mut Draw, default_color: Option<[f32; 4]>) {
                 system.color[3] as f32,
             ]
         };
+        let phase_color = |phase: physics::ParticlePhase| {
+            let phase_color = system.phase_color(phase);
+            if phase_color[3] <= 0.0 {
+                color
+            } else {
+                [
+                    phase_color[0] as f32,
+                    phase_color[1] as f32,
+                    phase_color[2] as f32,
+                    phase_color[3] as f32,
+                ]
+            }
+        };
         let radius = physics::round_half_away(system.radius).max(1.0) as i32;
+        let mut solid = Vec::new();
+        let mut liquid = Vec::new();
+        let mut gas = Vec::new();
         for particle in &system.particles {
+            match particle.phase {
+                physics::ParticlePhase::Solid => solid.push(particle),
+                physics::ParticlePhase::Liquid => liquid.push(particle),
+                physics::ParticlePhase::Gas => gas.push(particle),
+            }
+        }
+        if !liquid.is_empty() {
+            let liquid_color = phase_color(physics::ParticlePhase::Liquid);
+            if system.metaballs {
+                draw_fluid_metaballs(state, system, &liquid, liquid_color);
+            } else {
+                for particle in liquid {
+                    let cx = physics::round_half_away(particle.x) as i32;
+                    let cy = physics::round_half_away(particle.y) as i32;
+                    fill_circle(
+                        state,
+                        cx,
+                        cy,
+                        (physics::round_half_away(system.radius * 1.55) as i32).max(radius + 1),
+                        [
+                            liquid_color[0],
+                            liquid_color[1],
+                            liquid_color[2],
+                            liquid_color[3] * 0.45,
+                        ],
+                    );
+                    fill_circle(
+                        state,
+                        cx,
+                        cy,
+                        (radius as f32 * 0.9).round().max(1.0) as i32,
+                        [
+                            (liquid_color[0] * 1.15).min(1.0),
+                            (liquid_color[1] * 1.15).min(1.0),
+                            (liquid_color[2] * 1.15).min(1.0),
+                            liquid_color[3] * 0.7,
+                        ],
+                    );
+                }
+            }
+        }
+        let solid_color = phase_color(physics::ParticlePhase::Solid);
+        let fire_color: [f32; 4] = if system.fire_color[3] > 0.0 {
+            [
+                system.fire_color[0] as f32,
+                system.fire_color[1] as f32,
+                system.fire_color[2] as f32,
+                system.fire_color[3] as f32,
+            ]
+        } else {
+            [1.0, 0.55, 0.1, 0.95]
+        };
+        for particle in solid {
+            let wet = particle.wetness.clamp(0.0, 1.0) as f32;
+            let draw_color = if particle.burning {
+                fire_color
+            } else {
+                [
+                    solid_color[0] * (1.0 - 0.35 * wet),
+                    solid_color[1] * (1.0 - 0.25 * wet),
+                    solid_color[2] * (1.0 - 0.15 * wet),
+                    solid_color[3],
+                ]
+            };
             fill_circle(
                 state,
                 physics::round_half_away(particle.x) as i32,
                 physics::round_half_away(particle.y) as i32,
                 radius,
-                color,
+                draw_color,
+            );
+        }
+        let gas_color = phase_color(physics::ParticlePhase::Gas);
+        let gas_radius = (physics::round_half_away(system.radius * 2.5) as i32).max(radius + 1);
+        for particle in gas {
+            let draw_color = if particle.burning {
+                [
+                    fire_color[0],
+                    fire_color[1],
+                    fire_color[2],
+                    fire_color[3] * 0.65,
+                ]
+            } else {
+                [
+                    gas_color[0],
+                    gas_color[1],
+                    gas_color[2],
+                    gas_color[3] * 0.45,
+                ]
+            };
+            fill_circle(
+                state,
+                physics::round_half_away(particle.x) as i32,
+                physics::round_half_away(particle.y) as i32,
+                gas_radius,
+                draw_color,
             );
         }
     }
     state.physics.particle_systems = systems;
+}
+
+fn heat_color(temp: f64) -> [f32; 4] {
+    let t = ((temp - 0.0) / 300.0).clamp(0.0, 1.0) as f32;
+    let cold = ((0.0 - temp) / 50.0).clamp(0.0, 1.0) as f32;
+    [
+        (t + cold * 0.2).min(1.0),
+        (1.0 - (t - cold).abs()).clamp(0.1, 1.0),
+        (1.0 - t + cold * 0.9).min(1.0),
+        0.8,
+    ]
+}
+
+fn draw_physics_effects(state: &mut Draw) {
+    let effects = std::mem::take(&mut state.physics.effects);
+    if effects.is_empty() {
+        state.physics.effects = effects;
+        return;
+    }
+    disable_fast_mode(state);
+    for effect in &effects {
+        let progress = (effect.age / effect.duration.max(1e-6)).clamp(0.0, 1.0);
+        let alpha = effect.color[3] as f32 * (1.0 - progress) as f32;
+        let radius = effect.radius * (0.35 + progress * 1.4);
+        let color = [
+            effect.color[0] as f32,
+            effect.color[1] as f32,
+            effect.color[2] as f32,
+            alpha,
+        ];
+        let steps = 24;
+        let cx = effect.x;
+        let cy = effect.y;
+        for step in 0..steps {
+            let a0 = step as f64 * std::f64::consts::TAU / steps as f64;
+            let a1 = (step + 1) as f64 * std::f64::consts::TAU / steps as f64;
+            draw_line(
+                state,
+                physics::round_half_away(cx + a0.cos() * radius) as i32,
+                physics::round_half_away(cy + a0.sin() * radius) as i32,
+                physics::round_half_away(cx + a1.cos() * radius) as i32,
+                physics::round_half_away(cy + a1.sin() * radius) as i32,
+                color,
+            );
+        }
+        fill_circle(
+            state,
+            physics::round_half_away(cx) as i32,
+            physics::round_half_away(cy) as i32,
+            (radius * 0.18).max(1.0) as i32,
+            [color[0], color[1], color[2], alpha * 0.5],
+        );
+    }
+    state.physics.effects = effects;
+}
+
+fn draw_physics_debug(state: &mut Draw, velocities: bool, grid: bool, heat: bool) {
+    disable_fast_mode(state);
+    if grid {
+        let cell = 32.0;
+        let width = state.width as f64;
+        let height = state.height as f64;
+        let offset_x = state.camera.0;
+        let offset_y = state.camera.1;
+        let mut x = ((-offset_x) % cell + cell) % cell;
+        while x < width {
+            draw_line(
+                state,
+                physics::round_half_away(x) as i32,
+                physics::round_half_away(offset_y) as i32,
+                physics::round_half_away(x) as i32,
+                physics::round_half_away(offset_y + height) as i32,
+                [0.4, 0.5, 0.6, 0.2],
+            );
+            x += cell;
+        }
+        let mut y = ((-offset_y) % cell + cell) % cell;
+        while y < height {
+            draw_line(
+                state,
+                physics::round_half_away(offset_x) as i32,
+                physics::round_half_away(y) as i32,
+                physics::round_half_away(offset_x + width) as i32,
+                physics::round_half_away(y) as i32,
+                [0.4, 0.5, 0.6, 0.2],
+            );
+            y += cell;
+        }
+    }
+    let bodies = state.physics.bodies.clone();
+    for body in &bodies {
+        if !body.used {
+            continue;
+        }
+        if heat {
+            let color = heat_color(body.temperature);
+            let radius = physics::round_half_away(body.radius.max(2.0)) as i32;
+            fill_circle(
+                state,
+                physics::round_half_away(body.x) as i32,
+                physics::round_half_away(body.y) as i32,
+                radius,
+                [color[0], color[1], color[2], 0.3],
+            );
+        }
+        if velocities {
+            draw_line(
+                state,
+                physics::round_half_away(body.x) as i32,
+                physics::round_half_away(body.y) as i32,
+                physics::round_half_away(body.x + body.vx * 0.1) as i32,
+                physics::round_half_away(body.y + body.vy * 0.1) as i32,
+                [0.2, 1.0, 0.4, 0.8],
+            );
+        }
+    }
+    if heat {
+        let systems = std::mem::take(&mut state.physics.particle_systems);
+        for system in &systems {
+            if !system.used {
+                continue;
+            }
+            for particle in &system.particles {
+                let color = heat_color(particle.temperature);
+                fill_circle(
+                    state,
+                    physics::round_half_away(particle.x) as i32,
+                    physics::round_half_away(particle.y) as i32,
+                    physics::round_half_away(system.radius).max(1.0) as i32,
+                    [color[0], color[1], color[2], 0.55],
+                );
+            }
+        }
+        state.physics.particle_systems = systems;
+    }
 }
 
 fn parse_polygon_point(point: &Table) -> mlua::Result<(f64, f64)> {
@@ -6341,15 +7164,15 @@ fn parse_physics_body(draw: &Draw, value: Value) -> mlua::Result<Body> {
     body.mask = field_u32(table, "mask", u32::MAX)?;
     body.charge = field_number(table, "charge", 0.0)?;
     body.resistance = field_number(table, "resistance", 1.0)?;
-    body.pole = field_number(
-        table,
-        "pole",
-        field_number(
-            table,
-            "magneticPole",
-            field_number(table, "magneticpole", 0.0)?,
-        )?,
-    )?;
+    body.pole = field_number_ci(table, "pole", field_number_ci(table, "magneticPole", 0.0)?)?;
+    body.temperature = field_number_ci(table, "temperature", 20.0)?;
+    body.thermal_conductivity = field_number_ci(table, "thermalConductivity", 1.0)?;
+    if !(physics::MIN_PARTICLE_TEMPERATURE..=physics::MAX_PARTICLE_TEMPERATURE)
+        .contains(&body.temperature)
+        || !(0.0..=100.0).contains(&body.thermal_conductivity)
+    {
+        return runtime("draw.physicsbody: invalid temperature parameters");
+    }
     let body_type: Value = table.get("type")?;
     let body_type_name = body_type
         .as_string()
@@ -6744,9 +7567,9 @@ fn parse_particle_system(draw: &Draw, table: &Table) -> mlua::Result<ParticleSys
         return runtime("particle spacing must be at least 1.5 * radius and at most 128");
     }
     let pressure_default = if powder { 0.0 } else { 18.0 };
-    let viscosity_default = if powder { 0.15 } else { 0.9 };
-    let friction_default = if powder { 0.75 } else { 0.05 };
-    let cohesion_default = if powder { 4.0 } else { 0.0 };
+    let viscosity_default = if powder { 0.15 } else { 0.3 };
+    let friction_default = if powder { 0.75 } else { 0.02 };
+    let cohesion_default = if powder { 4.0 } else { 20_000.0 };
     let restitution_default = if powder { 0.02 } else { 0.05 };
     let pressure = finite_number(
         field_number(table, "pressure", pressure_default)?,
@@ -6769,17 +7592,10 @@ fn parse_particle_system(draw: &Draw, table: &Table) -> mlua::Result<ParticleSys
         "cohesion must be finite",
     )?;
     let damping = finite_number(
-        field_number(table, "damping", 0.02)?,
+        field_number(table, "damping", if powder { 0.02 } else { 0.005 })?,
         "damping must be finite",
     )?;
-    let gravity_scale = finite_number(
-        field_number(
-            table,
-            "gravityScale",
-            field_number(table, "gravityscale", 1.0)?,
-        )?,
-        "gravity scale must be finite",
-    )?;
+    let gravity_scale = field_number_ci(table, "gravityScale", 1.0)?;
     let restitution = finite_number(
         field_number(table, "restitution", restitution_default)?,
         "restitution must be finite",
@@ -6792,27 +7608,9 @@ fn parse_particle_system(draw: &Draw, table: &Table) -> mlua::Result<ParticleSys
         field_number(table, "coupling", 1.0)?,
         "particle coupling must be finite",
     )?;
-    let max_velocity = finite_number(
-        field_number(
-            table,
-            "maxVelocity",
-            field_number(table, "maxvelocity", 4000.0)?,
-        )?,
-        "particle max velocity must be finite",
-    )?;
+    let max_velocity = field_number_ci(table, "maxVelocity", 4000.0)?;
     let charge = finite_number(field_number(table, "charge", 0.0)?, "charge must be finite")?;
-    let pole = finite_number(
-        field_number(
-            table,
-            "pole",
-            field_number(
-                table,
-                "magneticPole",
-                field_number(table, "magneticpole", 0.0)?,
-            )?,
-        )?,
-        "magnetic pole must be finite",
-    )?;
+    let pole = field_number_ci(table, "pole", field_number_ci(table, "magneticPole", 0.0)?)?;
     if charge.abs() > 1_000_000_000_000.0 || pole.abs() > 1_000_000_000_000.0 {
         return runtime("charge and pole must be within -1e12..1e12");
     }
@@ -6850,6 +7648,88 @@ fn parse_particle_system(draw: &Draw, table: &Table) -> mlua::Result<ParticleSys
             color[3] as f64,
         ]
     };
+    let temperature = finite_number(
+        field_number(table, "temperature", 20.0)?,
+        "particle temperature must be finite",
+    )?;
+    let ambient = finite_number(
+        field_number(table, "ambient", 20.0)?,
+        "particle ambient must be finite",
+    )?;
+    let cooling = finite_number(
+        field_number(table, "cooling", 0.25)?,
+        "particle cooling must be finite",
+    )?;
+    let conduction = finite_number(
+        field_number(table, "conduction", 2.0)?,
+        "particle conduction must be finite",
+    )?;
+    let density = field_number_ci(table, "density", 1.0)?;
+    let burn_heat = field_number_ci(table, "burnHeat", 0.0)?;
+    let burn_rate = field_number_ci(table, "burnRate", 1.0)?;
+    let optional_threshold = |key: &str| -> mlua::Result<Option<f64>> {
+        let Some(value) = table_value_ci(table, key)? else {
+            return Ok(None);
+        };
+        if matches!(value, Value::Boolean(false)) {
+            return Ok(None);
+        }
+        let number = number_f64(&value)
+            .ok_or_else(|| Error::RuntimeError(format!("particle {key} must be finite")))?;
+        finite_number(number, &format!("particle {key} must be finite")).map(Some)
+    };
+    let freeze = optional_threshold("freeze")?;
+    let boil = optional_threshold("boil")?;
+    let ignition = optional_threshold("ignition")?;
+    let valid_temp = |value: f64| {
+        (physics::MIN_PARTICLE_TEMPERATURE..=physics::MAX_PARTICLE_TEMPERATURE).contains(&value)
+    };
+    if !valid_temp(temperature)
+        || !valid_temp(ambient)
+        || !(0.0..=100.0).contains(&cooling)
+        || !(0.0..=100.0).contains(&conduction)
+        || !(0.05..=100.0).contains(&density)
+        || !(0.0..=100_000.0).contains(&burn_heat)
+        || !(0.0..=100.0).contains(&burn_rate)
+        || freeze.is_some_and(|value| !valid_temp(value))
+        || boil.is_some_and(|value| !valid_temp(value))
+        || ignition.is_some_and(|value| !valid_temp(value))
+        || matches!((freeze, boil), (Some(f), Some(b)) if b < f)
+    {
+        return runtime("invalid particle temperature parameters");
+    }
+    let phase_color = |key: &str, default: [f64; 4]| -> mlua::Result<[f64; 4]> {
+        let Some(value) = table_value_ci(table, key)? else {
+            return Ok(default);
+        };
+        let parsed = color_value(draw, value)?;
+        Ok([
+            parsed[0] as f64,
+            parsed[1] as f64,
+            parsed[2] as f64,
+            parsed[3] as f64,
+        ])
+    };
+    let solid_color = phase_color(
+        "solidColor",
+        if powder { color } else { [0.8, 0.92, 1.0, 1.0] },
+    )?;
+    let liquid_color = phase_color(
+        "liquidColor",
+        if powder {
+            [1.0, 0.35, 0.08, 1.0]
+        } else {
+            color
+        },
+    )?;
+    let gas_color = phase_color(
+        "gasColor",
+        if powder {
+            [0.85, 0.88, 0.95, 0.4]
+        } else {
+            [0.9, 0.95, 1.0, 0.45]
+        },
+    )?;
     let mut system = ParticleSystem {
         kind,
         radius,
@@ -6873,6 +7753,21 @@ fn parse_particle_system(draw: &Draw, table: &Table) -> mlua::Result<ParticleSys
         pole,
         max_velocity,
         color,
+        solid_color,
+        liquid_color,
+        gas_color,
+        fire_color: phase_color("fireColor", [1.0, 0.55, 0.1, 0.95])?,
+        temperature,
+        ambient,
+        cooling,
+        conduction,
+        density,
+        ignition,
+        burn_heat,
+        burn_rate,
+        freeze,
+        boil,
+        metaballs: field_bool(table, "metaballs", true)?,
         ..ParticleSystem::default()
     };
     let count = field_u32(table, "count", 200)? as usize;
@@ -7121,6 +8016,7 @@ fn parse_physics_joint(
             joint.limit_min = limit_min;
             joint.limit_max = limit_max;
         }
+        joint.break_force = field_number_ci(table, "breakForce", 0.0)?;
     }
     if !joint.rest.is_finite()
         || joint.rest < 0.0
@@ -7136,6 +8032,8 @@ fn parse_physics_joint(
         || !joint.axis.y.is_finite()
         || !joint.limit_min.is_finite()
         || !joint.limit_max.is_finite()
+        || !joint.break_force.is_finite()
+        || !(0.0..=1e9).contains(&joint.break_force)
     {
         return runtime("draw.physicsjoint: invalid joint parameters");
     }
@@ -7164,10 +8062,11 @@ fn parse_physics_joint(
     Ok(joint)
 }
 
-fn parse_physics_field(value: Value) -> mlua::Result<Field> {
+fn parse_physics_field(value: Value) -> mlua::Result<(Field, Option<physics::CustomFieldFn>)> {
     let table = value
         .as_table()
         .ok_or_else(|| Error::RuntimeError("draw.physics.field: expected a table".into()))?;
+    let mut custom_fn = None;
     let kind_value: Value = table.get("kind")?;
     let kind_name = kind_value
         .as_string()
@@ -7183,6 +8082,22 @@ fn parse_physics_field(value: Value) -> mlua::Result<Field> {
         "buoyancy" => FieldKind::Buoyancy,
         "electric" => FieldKind::Electric,
         "magnetic" => FieldKind::Magnetic,
+        "heat" | "heater" | "cooler" => FieldKind::Heat,
+        "custom" | "script" => {
+            let function: Function = table_value_ci(table, "fn")?
+                .and_then(|value| value.as_function().cloned())
+                .ok_or_else(|| {
+                    Error::RuntimeError("draw.physics.field: custom requires fn".into())
+                })?;
+            let callback: physics::CustomFieldFn = Rc::new(move |x, y, vx, vy, temp, weight| {
+                match function.call::<(f64, f64, Option<f64>)>((x, y, vx, vy, temp, weight)) {
+                    Ok((fx, fy, dtemp)) => (fx, fy, dtemp.unwrap_or(0.0)),
+                    Err(_) => (0.0, 0.0, 0.0),
+                }
+            });
+            custom_fn = Some(callback);
+            FieldKind::Custom
+        }
         _ => return runtime("draw.physics.field: unknown field kind"),
     };
     let shape_value: Value = table.get("shape")?;
@@ -7236,7 +8151,13 @@ fn parse_physics_field(value: Value) -> mlua::Result<Field> {
         "constant" => Falloff::Constant,
         "linear" => Falloff::Linear,
         "inverse" => Falloff::Inverse,
-        _ => return runtime("draw.physics.field: falloff must be constant, linear, or inverse"),
+        "gaussian" => Falloff::Gaussian,
+        "smooth" | "smoothstep" => Falloff::Smooth,
+        _ => {
+            return runtime(
+                "draw.physics.field: falloff must be constant, linear, inverse, gaussian, or smooth",
+            );
+        }
     };
     if !field.x.is_finite()
         || !field.y.is_finite()
@@ -7250,7 +8171,229 @@ fn parse_physics_field(value: Value) -> mlua::Result<Field> {
     {
         return runtime("draw.physics.field: invalid field parameters");
     }
-    Ok(field)
+    Ok((field, custom_fn))
+}
+
+fn physics_material(lua: &Lua, name: &str, overrides: Option<Table>) -> mlua::Result<Table> {
+    let base = lua.create_table()?;
+    let entries: &[(&str, Value)] = match name {
+        "water" => &[
+            ("kind", Value::String(lua.create_string("fluid")?)),
+            (
+                "color",
+                Value::Table(lua.create_sequence_from([0.25, 0.6, 1.0, 1.0])?),
+            ),
+            ("pressure", Value::Number(18.0)),
+            ("viscosity", Value::Number(0.3)),
+            ("cohesion", Value::Number(20_000.0)),
+            ("density", Value::Number(1.0)),
+            ("freeze", Value::Number(0.0)),
+            ("boil", Value::Number(100.0)),
+            ("cooling", Value::Number(0.05)),
+            ("conduction", Value::Number(4.0)),
+            ("metaballs", Value::Boolean(true)),
+        ],
+        "ice" => &[
+            ("kind", Value::String(lua.create_string("powder")?)),
+            (
+                "color",
+                Value::Table(lua.create_sequence_from([0.75, 0.9, 1.0, 1.0])?),
+            ),
+            ("friction", Value::Number(0.25)),
+            ("cohesion", Value::Number(100.0)),
+            ("density", Value::Number(0.92)),
+            ("freeze", Value::Number(0.0)),
+            ("boil", Value::Number(100.0)),
+            ("cooling", Value::Number(0.2)),
+            ("conduction", Value::Number(3.0)),
+            ("metaballs", Value::Boolean(false)),
+        ],
+        "steam" => &[
+            ("kind", Value::String(lua.create_string("fluid")?)),
+            (
+                "color",
+                Value::Table(lua.create_sequence_from([0.85, 0.9, 1.0, 0.35])?),
+            ),
+            (
+                "gasColor",
+                Value::Table(lua.create_sequence_from([0.85, 0.9, 1.0, 0.35])?),
+            ),
+            ("temperature", Value::Number(130.0)),
+            ("freeze", Value::Number(0.0)),
+            ("boil", Value::Number(100.0)),
+            ("cooling", Value::Number(0.1)),
+            ("density", Value::Number(0.2)),
+            ("pressure", Value::Number(4.0)),
+            ("metaballs", Value::Boolean(false)),
+        ],
+        "sand" => &[
+            ("kind", Value::String(lua.create_string("powder")?)),
+            (
+                "color",
+                Value::Table(lua.create_sequence_from([0.85, 0.72, 0.45, 1.0])?),
+            ),
+            ("friction", Value::Number(0.8)),
+            ("cohesion", Value::Number(4.0)),
+            ("density", Value::Number(1.6)),
+            ("freeze", Value::Number(1400.0)),
+            ("metaballs", Value::Boolean(false)),
+        ],
+        "lava" => &[
+            ("kind", Value::String(lua.create_string("powder")?)),
+            (
+                "color",
+                Value::Table(lua.create_sequence_from([0.9, 0.25, 0.04, 1.0])?),
+            ),
+            (
+                "solidColor",
+                Value::Table(lua.create_sequence_from([0.35, 0.32, 0.3, 1.0])?),
+            ),
+            (
+                "liquidColor",
+                Value::Table(lua.create_sequence_from([1.0, 0.35, 0.05, 1.0])?),
+            ),
+            (
+                "gasColor",
+                Value::Table(lua.create_sequence_from([0.5, 0.5, 0.55, 0.3])?),
+            ),
+            ("temperature", Value::Number(1200.0)),
+            ("freeze", Value::Number(700.0)),
+            ("boil", Value::Number(2500.0)),
+            ("cooling", Value::Number(0.08)),
+            ("conduction", Value::Number(3.0)),
+            ("density", Value::Number(2.8)),
+            ("friction", Value::Number(0.4)),
+            ("viscosity", Value::Number(0.8)),
+            ("metaballs", Value::Boolean(true)),
+        ],
+        "oil" => &[
+            ("kind", Value::String(lua.create_string("fluid")?)),
+            (
+                "color",
+                Value::Table(lua.create_sequence_from([0.35, 0.28, 0.12, 1.0])?),
+            ),
+            ("density", Value::Number(0.8)),
+            ("pressure", Value::Number(12.0)),
+            ("viscosity", Value::Number(0.8)),
+            ("cohesion", Value::Number(18_000.0)),
+            ("freeze", Value::Number(-20.0)),
+            ("boil", Value::Number(300.0)),
+            ("cooling", Value::Number(0.05)),
+            ("conduction", Value::Number(1.5)),
+            ("ignition", Value::Number(250.0)),
+            ("burnHeat", Value::Number(600.0)),
+            (
+                "fireColor",
+                Value::Table(lua.create_sequence_from([1.0, 0.6, 0.15, 0.95])?),
+            ),
+        ],
+        "gunpowder" => &[
+            ("kind", Value::String(lua.create_string("powder")?)),
+            (
+                "color",
+                Value::Table(lua.create_sequence_from([0.3, 0.3, 0.32, 1.0])?),
+            ),
+            (
+                "gasColor",
+                Value::Table(lua.create_sequence_from([0.35, 0.35, 0.38, 0.5])?),
+            ),
+            (
+                "fireColor",
+                Value::Table(lua.create_sequence_from([1.0, 0.5, 0.1, 0.95])?),
+            ),
+            ("friction", Value::Number(0.85)),
+            ("cohesion", Value::Number(2.0)),
+            ("density", Value::Number(1.4)),
+            ("ignition", Value::Number(180.0)),
+            ("burnHeat", Value::Number(1200.0)),
+            ("burnRate", Value::Number(1.2)),
+            ("metaballs", Value::Boolean(false)),
+        ],
+        "mud" => &[
+            ("kind", Value::String(lua.create_string("fluid")?)),
+            (
+                "color",
+                Value::Table(lua.create_sequence_from([0.38, 0.28, 0.18, 1.0])?),
+            ),
+            ("density", Value::Number(1.4)),
+            ("pressure", Value::Number(8.0)),
+            ("viscosity", Value::Number(1.6)),
+            ("cohesion", Value::Number(26_000.0)),
+            ("friction", Value::Number(0.5)),
+            ("freeze", Value::Number(-2.0)),
+            ("boil", Value::Number(100.0)),
+            ("metaballs", Value::Boolean(true)),
+        ],
+        "fire" => &[
+            ("kind", Value::String(lua.create_string("fluid")?)),
+            (
+                "color",
+                Value::Table(lua.create_sequence_from([1.0, 0.5, 0.1, 0.85])?),
+            ),
+            (
+                "gasColor",
+                Value::Table(lua.create_sequence_from([1.0, 0.55, 0.12, 0.7])?),
+            ),
+            ("temperature", Value::Number(900.0)),
+            ("ignition", Value::Number(100.0)),
+            ("burnHeat", Value::Number(1500.0)),
+            ("burnRate", Value::Number(2.0)),
+            ("cooling", Value::Number(1.5)),
+            ("density", Value::Number(0.1)),
+            ("pressure", Value::Number(2.0)),
+            ("boil", Value::Number(50.0)),
+            ("metaballs", Value::Boolean(false)),
+        ],
+        "smoke" => &[
+            ("kind", Value::String(lua.create_string("fluid")?)),
+            (
+                "color",
+                Value::Table(lua.create_sequence_from([0.35, 0.35, 0.38, 0.35])?),
+            ),
+            (
+                "gasColor",
+                Value::Table(lua.create_sequence_from([0.35, 0.35, 0.38, 0.35])?),
+            ),
+            ("temperature", Value::Number(120.0)),
+            ("cooling", Value::Number(0.4)),
+            ("density", Value::Number(0.15)),
+            ("pressure", Value::Number(2.0)),
+            ("boil", Value::Number(20.0)),
+            ("metaballs", Value::Boolean(false)),
+        ],
+        "metal" => &[
+            ("kind", Value::String(lua.create_string("powder")?)),
+            (
+                "color",
+                Value::Table(lua.create_sequence_from([0.65, 0.68, 0.72, 1.0])?),
+            ),
+            (
+                "liquidColor",
+                Value::Table(lua.create_sequence_from([1.0, 0.8, 0.4, 1.0])?),
+            ),
+            ("density", Value::Number(7.8)),
+            ("friction", Value::Number(0.6)),
+            ("cohesion", Value::Number(20.0)),
+            ("freeze", Value::Number(1500.0)),
+            ("boil", Value::Number(3000.0)),
+            ("conduction", Value::Number(12.0)),
+            ("cooling", Value::Number(0.2)),
+            ("metaballs", Value::Boolean(false)),
+        ],
+        _ => {
+            return runtime(
+                "draw.physics.material: unknown material (water, ice, steam, sand, lava, oil, gunpowder, mud, fire, smoke, metal)",
+            );
+        }
+    };
+    for (key, value) in entries {
+        base.set(*key, value.clone())?;
+    }
+    if let Some(overrides) = overrides {
+        merge_spec_tables(lua, &base, &overrides)
+    } else {
+        Ok(base)
+    }
 }
 
 fn parse_u32_value(value: &Value, label: &str) -> mlua::Result<u32> {
@@ -8351,21 +9494,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
     {
         let state = state.clone();
         table.set(
-            "title",
-            lua.create_function(move |_, title: String| {
-                let mut draw = state.borrow_mut();
-                draw.title = title.clone();
-                if let Some(runtime) = &draw.runtime {
-                    runtime.set_title(&title);
-                }
-                Ok(true)
-            })?,
-        )?;
-    }
-
-    {
-        let state = state.clone();
-        table.set(
             "clear",
             lua.create_function(move |_, value: Value| {
                 let color = {
@@ -8620,8 +9748,16 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 if args.len() < 2 {
                     return runtime("draw.term expects width, height or no arguments");
                 }
-                let width = (number_f64(&args[0]).unwrap_or(1.0).abs().round() as usize).max(1);
-                let height = (number_f64(&args[1]).unwrap_or(1.0).abs().round() as usize).max(1);
+                let width = (number_f64(&args[0])
+                    .ok_or_else(|| Error::RuntimeError("draw.term expects numeric width".into()))?
+                    .abs()
+                    .round() as usize)
+                    .clamp(1, 1000);
+                let height = (number_f64(&args[1])
+                    .ok_or_else(|| Error::RuntimeError("draw.term expects numeric height".into()))?
+                    .abs()
+                    .round() as usize)
+                    .clamp(1, 1000);
                 let mut draw = state.borrow_mut();
                 if let Some(terminal) = draw.terminal.as_mut() {
                     terminal.resize(width, height, [255, 255, 255]);
@@ -10680,20 +11816,43 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 if args.len() < 6 {
                     return runtime("draw.emit expects x, y, count, speed, life, color");
                 }
+                let numeric = |index: usize, label: &str| {
+                    number_f64(&args[index])
+                        .filter(|value| value.is_finite())
+                        .ok_or_else(|| {
+                            Error::RuntimeError(format!("draw.emit expects numeric {}", label))
+                        })
+                };
+                let optional = |index: usize, default: f64| -> mlua::Result<f64> {
+                    match args.get(index) {
+                        None | Some(Value::Nil) => Ok(default),
+                        Some(value) => number_f64(value)
+                            .filter(|value| value.is_finite())
+                            .ok_or_else(|| {
+                                Error::RuntimeError(format!(
+                                    "draw.emit expects numeric argument {}",
+                                    index + 1
+                                ))
+                            }),
+                    }
+                };
+                let x = numeric(0, "x")?;
+                let y = numeric(1, "y")?;
+                let count = args[2]
+                    .as_integer()
+                    .ok_or_else(|| Error::RuntimeError("draw.emit expects numeric count".into()))?
+                    .max(0) as usize;
+                let speed = numeric(3, "speed")?;
+                let life = numeric(4, "life")?.max(0.0);
+                let size = optional(6, 1.0)?.max(0.0);
+                let angle = optional(7, 0.0)?;
+                let spread = optional(8, 360.0)?;
+                let gravity = optional(9, 0.0)?;
+                let drag = optional(10, 0.0)?;
                 let color = {
                     let draw = state.borrow();
                     color_value(&draw, args[5].clone())?
                 };
-                let x = number_f64(&args[0]).unwrap_or(0.0);
-                let y = number_f64(&args[1]).unwrap_or(0.0);
-                let count = args[2].as_integer().unwrap_or(0).max(0) as usize;
-                let speed = number_f64(&args[3]).unwrap_or(0.0);
-                let life = number_f64(&args[4]).unwrap_or(1.0).max(0.0);
-                let size = args.get(6).and_then(number_f64).unwrap_or(1.0).max(0.0);
-                let angle = args.get(7).and_then(number_f64).unwrap_or(0.0);
-                let spread = args.get(8).and_then(number_f64).unwrap_or(360.0);
-                let gravity = args.get(9).and_then(number_f64).unwrap_or(0.0);
-                let drag = args.get(10).and_then(number_f64).unwrap_or(0.0);
                 let mut draw = state.borrow_mut();
                 let mut created = 0;
                 for index in 0..count {
@@ -11221,8 +12380,12 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 if args.len() < 4 {
                     return runtime("draw.ttftext expects x, y, font, text");
                 }
-                let x = number_f64(&args[0]).unwrap_or(0.0);
-                let y = number_f64(&args[1]).unwrap_or(0.0);
+                let x = number_f64(&args[0])
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| Error::RuntimeError("draw.ttftext expects numeric x".into()))?;
+                let y = number_f64(&args[1])
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| Error::RuntimeError("draw.ttftext expects numeric y".into()))?;
                 let font = {
                     let draw = state.borrow();
                     resolve_name(lua, &draw, args[2].clone())?
@@ -11465,10 +12628,9 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
             lua.create_function(move |lua, path: Option<String>| {
                 let path = path.unwrap_or_else(|| ".".to_string());
                 let table = lua.create_table()?;
-                let entries = match std::fs::read_dir(&path) {
-                    Ok(entries) => entries,
-                    Err(_) => return Ok(table),
-                };
+                let entries = std::fs::read_dir(&path).map_err(|err| {
+                    Error::RuntimeError(format!("draw.listDir: cannot read '{}': {}", path, err))
+                })?;
                 let mut items = Vec::new();
                 for entry in entries.flatten() {
                     if let Some(name) = entry.file_name().to_str() {
@@ -11907,6 +13069,16 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                             Ok(result)
                         })?,
                     )?;
+                } else if new_name == "draw" {
+                    let state = state.clone();
+                    physics.set(
+                        new_name,
+                        lua.create_function(move |_, args: MultiValue| {
+                            let result = function.call::<MultiValue>(args)?;
+                            draw_physics_effects(&mut state.borrow_mut());
+                            Ok(result)
+                        })?,
+                    )?;
                 } else if new_name == "raycast" {
                     let state = state.clone();
                     physics.set(
@@ -12140,11 +13312,16 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
             physics.set(
                 "field",
                 lua.create_function(move |lua, spec: Value| {
-                    let field = parse_physics_field(spec)?;
-                    let id =
-                        state.borrow_mut().physics.add_field(field).ok_or_else(|| {
-                            Error::RuntimeError("physics field limit reached".into())
-                        })?;
+                    let (mut field, custom_fn) = parse_physics_field(spec)?;
+                    let mut draw = state.borrow_mut();
+                    if let Some(callback) = custom_fn {
+                        field.fn_id = draw.physics.add_custom_field_fn(callback);
+                    }
+                    let id = draw
+                        .physics
+                        .add_field(field)
+                        .ok_or_else(|| Error::RuntimeError("physics field limit reached".into()))?;
+                    drop(draw);
                     field_userdata(lua, &state, id)
                 })?,
             )?;
@@ -12858,12 +14035,38 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
         }
         {
             let base = state.clone();
+            let particle_defaults: Rc<RefCell<Option<Table>>> = Rc::new(RefCell::new(None));
+            {
+                let defaults = particle_defaults.clone();
+                physics.set(
+                    "defaults",
+                    lua.create_function(move |_, spec: Option<Table>| {
+                        let mut defaults = defaults.borrow_mut();
+                        if let Some(spec) = spec {
+                            *defaults = Some(spec);
+                        }
+                        Ok(match defaults.as_ref() {
+                            Some(table) => Value::Table(table.clone()),
+                            None => Value::Nil,
+                        })
+                    })?,
+                )?;
+            }
+            {
+                physics.set(
+                    "material",
+                    lua.create_function(move |lua, (name, overrides): (String, Option<Table>)| {
+                        physics_material(lua, &name.to_ascii_lowercase(), overrides)
+                    })?,
+                )?;
+            }
             for (name, force_kind) in [
                 ("particles", None),
                 ("powder", Some(ParticleKind::Powder)),
                 ("fluid", Some(ParticleKind::Fluid)),
             ] {
                 let state = base.clone();
+                let defaults = particle_defaults.clone();
                 physics.set(
                     name,
                     lua.create_function(move |lua, options: Table| {
@@ -12883,6 +14086,10 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                             spec
                         } else {
                             options
+                        };
+                        let spec = match defaults.borrow().as_ref() {
+                            Some(defaults) => merge_spec_tables(lua, defaults, &spec)?,
+                            None => spec,
                         };
                         let system = {
                             let draw = state.borrow();
@@ -12959,6 +14166,230 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     let mut draw = state.borrow_mut();
                     draw_physics_particles(&mut draw, default_color);
                     Ok(true)
+                })?,
+            )?;
+        }
+        {
+            let shared = state.clone();
+            let step_fn: Function = physics.get("step")?;
+            let draw_fn: Function = physics.get("draw")?;
+            let draw_particles_fn: Function = physics.get("drawParticles")?;
+            let draw_arcs_fn: Function = physics.get("drawArcs")?;
+            physics.set(
+                "update",
+                lua.create_function(move |_, dt: Option<Value>| {
+                    let contacts = match dt {
+                        Some(value) if !matches!(value, Value::Nil) => {
+                            step_fn.call::<i64>(value)?
+                        }
+                        _ => step_fn.call::<i64>(MultiValue::new())?,
+                    };
+                    draw_fn.call::<()>(MultiValue::new())?;
+                    draw_particles_fn.call::<()>(MultiValue::new())?;
+                    draw_arcs_fn.call::<()>(MultiValue::new())?;
+                    Ok(contacts)
+                })?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "debug",
+                lua.create_function(move |_, options: Option<Table>| {
+                    let (mut velocities, mut grid, mut heat) = (false, false, false);
+                    if let Some(options) = options {
+                        velocities = field_bool(&options, "velocities", false)?;
+                        grid = field_bool(&options, "grid", false)?;
+                        heat = field_bool(&options, "heat", false)?;
+                    }
+                    draw_physics_debug(&mut state.borrow_mut(), velocities, grid, heat);
+                    Ok(true)
+                })?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "explode",
+                lua.create_function(
+                    move |_,
+                          (x, y, radius, power, heat, color): (
+                        f64,
+                        f64,
+                        f64,
+                        f64,
+                        Option<f64>,
+                        Option<Value>,
+                    )| {
+                        let x = finite_number(x, "explode x must be finite")?;
+                        let y = finite_number(y, "explode y must be finite")?;
+                        let radius = finite_number(radius, "explode radius must be finite")?;
+                        let power = finite_number(power, "explode power must be finite")?;
+                        let heat = heat.unwrap_or(0.0);
+                        let heat = finite_number(heat, "explode heat must be finite")?;
+                        if !(0.0..=10_000.0).contains(&radius) {
+                            return runtime("explode radius must be 0..10000");
+                        }
+                        let tint = match color {
+                            Some(value) if !matches!(value, Value::Nil) => {
+                                let draw = state.borrow();
+                                let color = color_value(&draw, value)?;
+                                [
+                                    color[0] as f64,
+                                    color[1] as f64,
+                                    color[2] as f64,
+                                    color[3] as f64,
+                                ]
+                            }
+                            _ => [1.0, 0.55, 0.15, 0.9],
+                        };
+                        Ok(state
+                            .borrow_mut()
+                            .physics
+                            .explode(x, y, radius, power, heat, tint)
+                            as i64)
+                    },
+                )?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "model",
+                lua.create_function(move |_, spec: Table| {
+                    let force_value = table_value_ci(&spec, "fn")?
+                        .or(table_value_ci(&spec, "force")?)
+                        .unwrap_or(Value::Nil);
+                    let body_force_value =
+                        table_value_ci(&spec, "bodyForce")?.unwrap_or(Value::Nil);
+                    let phase_value = table_value_ci(&spec, "phase")?.unwrap_or(Value::Nil);
+                    let on_phase_value = table_value_ci(&spec, "onPhase")?.unwrap_or(Value::Nil);
+                    let make_force = |function: Function| -> physics::ModelForceFn {
+                        Rc::new(move |particle: &physics::Particle, dt: f64| {
+                            let phase = match particle.phase {
+                                physics::ParticlePhase::Solid => "solid",
+                                physics::ParticlePhase::Liquid => "liquid",
+                                physics::ParticlePhase::Gas => "gas",
+                            };
+                            match function.call::<(f64, f64, Option<f64>)>((
+                                particle.x,
+                                particle.y,
+                                particle.vx,
+                                particle.vy,
+                                particle.temperature,
+                                phase,
+                                dt,
+                            )) {
+                                Ok((fx, fy, dtemp)) => (fx, fy, dtemp.unwrap_or(0.0)),
+                                Err(_) => (0.0, 0.0, 0.0),
+                            }
+                        })
+                    };
+                    let force = force_value.as_function().cloned().map(make_force);
+                    let body_force =
+                        body_force_value
+                            .as_function()
+                            .cloned()
+                            .map(|function: Function| {
+                                let callback: physics::ModelBodyForceFn =
+                                    Rc::new(move |body: &physics::Body, dt: f64| {
+                                        match function.call::<(f64, f64, Option<f64>)>((
+                                            body.x,
+                                            body.y,
+                                            body.vx,
+                                            body.vy,
+                                            body.mass,
+                                            body.temperature,
+                                            dt,
+                                        )) {
+                                            Ok((fx, fy, dtemp)) => (fx, fy, dtemp.unwrap_or(0.0)),
+                                            Err(_) => (0.0, 0.0, 0.0),
+                                        }
+                                    });
+                                callback
+                            });
+                    let phase = phase_value
+                        .as_function()
+                        .cloned()
+                        .map(|function: Function| {
+                            let callback: physics::ModelPhaseFn =
+                                Rc::new(move |particle: &physics::Particle| {
+                                    let current = match particle.phase {
+                                        physics::ParticlePhase::Solid => "solid",
+                                        physics::ParticlePhase::Liquid => "liquid",
+                                        physics::ParticlePhase::Gas => "gas",
+                                    };
+                                    match function.call::<Option<String>>((
+                                        particle.x,
+                                        particle.y,
+                                        particle.vx,
+                                        particle.vy,
+                                        particle.temperature,
+                                        current,
+                                    )) {
+                                        Ok(Some(name)) => {
+                                            match name.to_ascii_lowercase().as_str() {
+                                                "solid" => Some(physics::ParticlePhase::Solid),
+                                                "liquid" => Some(physics::ParticlePhase::Liquid),
+                                                "gas" => Some(physics::ParticlePhase::Gas),
+                                                _ => None,
+                                            }
+                                        }
+                                        _ => None,
+                                    }
+                                });
+                            callback
+                        });
+                    let on_phase =
+                        on_phase_value
+                            .as_function()
+                            .cloned()
+                            .map(|function: Function| {
+                                let callback: physics::PhaseEventFn = Rc::new(
+                                move |particle: &physics::Particle,
+                                      from: physics::ParticlePhase,
+                                      to: physics::ParticlePhase| {
+                                    let from = match from {
+                                        physics::ParticlePhase::Solid => "solid",
+                                        physics::ParticlePhase::Liquid => "liquid",
+                                        physics::ParticlePhase::Gas => "gas",
+                                    };
+                                    let to = match to {
+                                        physics::ParticlePhase::Solid => "solid",
+                                        physics::ParticlePhase::Liquid => "liquid",
+                                        physics::ParticlePhase::Gas => "gas",
+                                    };
+                                    let _ = function.call::<()>((
+                                        particle.x,
+                                        particle.y,
+                                        particle.temperature,
+                                        from,
+                                        to,
+                                    ));
+                                },
+                            );
+                                callback
+                            });
+                    if force.is_none()
+                        && body_force.is_none()
+                        && phase.is_none()
+                        && on_phase.is_none()
+                    {
+                        return runtime(
+                            "draw.physics.model: fn, bodyForce, phase, or onPhase required",
+                        );
+                    }
+                    let model = physics::PhysicsModel {
+                        category: field_u32(&spec, "category", u32::MAX)?,
+                        mask: field_u32(&spec, "mask", u32::MAX)?,
+                        force,
+                        body_force,
+                        phase,
+                        on_phase,
+                        ..physics::PhysicsModel::default()
+                    };
+                    Ok(state.borrow_mut().physics.add_model(model) as i64)
+                })?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "modelRemove",
+                lua.create_function(move |_, id: Value| {
+                    Ok(state.borrow_mut().physics.remove_model(physics_id(id)?))
                 })?,
             )?;
         }
@@ -13574,6 +15005,83 @@ mod tests {
             assert(not pcall(function()
                 draw.shader.new("bad_zero_step", "for i = 0, 2, 0 do end return v4(0, 0, 0, 1)")
             end), "zero step should fail")
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn shadran_supports_loop_break_and_continue() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.shader.new("loops_break", [[
+                local c = v4(0, 0, 0, 1)
+                local i = 0
+                while i < 20 do
+                    i += 1
+                    if i % 2 == 0 then
+                        continue
+                    end
+                    if i > 10 then
+                        break
+                        i = 999
+                    end
+                    c += v4(0.01 * i, 0, 0, 0)
+                end
+                for k = 0, 10 do
+                    if k == 3 then break end
+                    c += v4(0, 0.01 * k, 0, 0)
+                end
+                repeat
+                    i -= 1
+                    if i == 5 then continue end
+                    if i <= 0 then break end
+                until i < -100
+                return c
+            ]])
+            local src = draw.shader.source("loops_break")
+            assert(select(2, src:gsub("break;", "")) >= 3, "missing break in GLSL:\n" .. src)
+            assert(select(2, src:gsub("continue;", "")) >= 2, "missing continue in GLSL:\n" .. src)
+            assert(not src:find("999", 1, true), "unreachable code emitted")
+
+            draw.shader.new("dsl_break", {
+                frag = function(s, u)
+                    local c = s.var(s.v4(0, 0, 0, 1))
+                    s.loop_while(s.lt(c.r, 5.0), function()
+                        c:set(c + s.v4(0.1, 0, 0, 0))
+                        s.when(s.lt(c.r, 1.0), function()
+                            s.loop_continue()
+                        end)
+                        s.loop_break()
+                    end)
+                    return c
+                end,
+            })
+            local dsrc = draw.shader.source("dsl_break")
+            assert(dsrc:find("continue;", 1, true) and dsrc:find("break;", 1, true))
+            assert(not dsrc:find("loop_continue();", 1, true) and not dsrc:find("loop_break();", 1, true))
+
+            for _, src_bad in ipairs({
+                "break return v4(1, 0, 0, 1)",
+                "continue return v4(1, 0, 0, 1)",
+                "if uv.x > 0.5 then break end return v4(1, 0, 0, 1)",
+                "for k, v in pairs({1}) do break end",
+            }) do
+                local ok, err = pcall(function() draw.shader.new("bad_loop", src_bad) end)
+                assert(not ok, "expected failure for: " .. src_bad)
+            end
+            local ok_dsl = pcall(function()
+                draw.shader.new("bad_dsl_break", {
+                    frag = function(s, u)
+                        s.loop_break()
+                        return s.v4(1, 0, 0, 1)
+                    end,
+                })
+            end)
+            assert(not ok_dsl, "loop_break outside loop must fail")
             "##,
         )
         .exec()?;
@@ -14755,6 +16263,517 @@ mod tests {
     }
 
     #[test]
+    fn fluid_holds_droplets_and_splashes_inelastically() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            local function bounds(sys)
+                local minx, maxx, miny, maxy = 1e9, -1e9, 1e9, -1e9
+                for i = 1, sys:count() do
+                    local x, y = sys:particle(i)
+                    minx = math.min(minx, x)
+                    maxx = math.max(maxx, x)
+                    miny = math.min(miny, y)
+                    maxy = math.max(maxy, y)
+                end
+                return { width = maxx - minx, height = maxy - miny, miny = miny }
+            end
+            draw.physics.clear()
+            draw.physics.world(0, 600)
+            local drop = draw.physics.particles({
+                kind = "fluid", x = 0, y = 0, count = 25,
+                radius = 2.5, spacing = 5.2, collision = false, maxVelocity = 2000
+            })
+            for _ = 1, 60 do draw.physics.step(1 / 60) end
+            local held = bounds(drop)
+            assert(held.width < 40 and held.height < 40, "dropCohesion "..tostring(held.width).."x"..tostring(held.height))
+            drop:remove()
+
+            draw.physics.clear()
+            draw.physics.world(0, 600)
+            draw.physics.body({ shape = "box", width = 500, height = 20, x = 0, y = 200, type = "static" })
+            draw.physics.body({ shape = "box", width = 20, height = 200, x = -250, y = 100, type = "static" })
+            draw.physics.body({ shape = "box", width = 20, height = 200, x = 250, y = 100, type = "static" })
+            local splash = draw.physics.particles({
+                kind = "fluid", x = 0, y = -100, vx = 120, count = 80,
+                radius = 2.5, spacing = 5.2, maxVelocity = 2000
+            })
+            local rebound = 1e9
+            for i = 1, 180 do
+                draw.physics.step(1 / 60)
+                if i > 55 then rebound = math.min(rebound, bounds(splash).miny) end
+            end
+            assert(rebound > 100, "splashRebound "..tostring(rebound))
+            local settled = bounds(splash)
+            assert(settled.miny > 160 and settled.height < 30, "splashSettle "..tostring(settled.miny).." h="..tostring(settled.height))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn fluid_splash_damping_follows_viscosity_independently_of_cohesion() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            local function splash(viscosity)
+                draw.physics.clear()
+                draw.physics.world(0, 600)
+                draw.physics.body({ shape = "box", width = 500, height = 20, x = 0, y = 200, type = "static" })
+                draw.physics.body({ shape = "box", width = 20, height = 200, x = -250, y = 100, type = "static" })
+                draw.physics.body({ shape = "box", width = 20, height = 200, x = 250, y = 100, type = "static" })
+                local sys = draw.physics.particles({
+                    kind = "fluid", x = 0, y = -100, vx = 120, count = 80,
+                    radius = 2.5, spacing = 5.2, cohesion = 0,
+                    viscosity = viscosity, maxVelocity = 2000
+                })
+                local rebound = 1e9
+                for i = 1, 180 do
+                    draw.physics.step(1 / 60)
+                    if i > 55 then
+                        for j = 1, sys:count() do
+                            local _, y = sys:particle(j)
+                            rebound = math.min(rebound, y)
+                        end
+                    end
+                end
+                local miny, maxy = 1e9, -1e9
+                for j = 1, sys:count() do
+                    local _, y = sys:particle(j)
+                    miny = math.min(miny, y)
+                    maxy = math.max(maxy, y)
+                end
+                return { rebound = rebound, miny = miny, height = maxy - miny }
+            end
+            local damped = splash(0.3)
+            local elastic = splash(0)
+            assert(damped.rebound > elastic.rebound + 40,
+                "viscosityDamping "..tostring(damped.rebound).." vs "..tostring(elastic.rebound))
+            assert(damped.miny > 160 and damped.height < 30,
+                "viscositySettle "..tostring(damped.miny).." h="..tostring(damped.height))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn fluid_walls_contain_extreme_impact() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.physics.clear()
+            draw.physics.world(0, 1200)
+            draw.physics.body({ shape = "box", width = 200, height = 1.5, x = 0, y = 100, type = "static" })
+            draw.physics.body({ shape = "box", width = 2, height = 260, x = -70, y = -20, type = "static" })
+            draw.physics.body({ shape = "box", width = 2, height = 260, x = 70, y = -20, type = "static" })
+            draw.physics.body({ shape = "circle", radius = 12, x = 0, y = 70, type = "static" })
+            local s = draw.physics.fluid({
+                x = 0, y = -200, count = 160, radius = 2, spacing = 4.1,
+                vy = 2500, pressure = 150, maxVelocity = 6000, friction = 0.05,
+            })
+            for _ = 1, 180 do draw.physics.step(1 / 60) end
+            for i = 1, s:count() do
+                local x, y = s:particle(i)
+                assert(x == x and y == y, "nan particle " .. i)
+                assert(y < 99.25, "escaped floor at " .. tostring(y) .. " particle " .. i)
+                assert(x > -69 and x < 69, "escaped side wall x=" .. tostring(x) .. " particle " .. i)
+            end
+            draw.physics.clear()
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn particle_coupling_and_sleep_behavior() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            local function stream_hit(coupling)
+                draw.physics.clear()
+                draw.physics.world(0, 0)
+                local box = draw.physics.body({ shape = "box", width = 20, height = 20, x = 0, y = 0 })
+                draw.physics.fluid({
+                    x = -80, y = 0, count = 81, radius = 2, spacing = 4.1,
+                    vx = 400, gravityScale = 0, coupling = coupling, damping = 0,
+                    cohesion = 0, viscosity = 0.2,
+                })
+                for _ = 1, 60 do draw.physics.step(1 / 60) end
+                local vx = box:velocity()
+                box:remove()
+                return vx
+            end
+            local vx0 = stream_hit(0)
+            local vx1 = stream_hit(1)
+            local vx2 = stream_hit(2)
+            assert(math.abs(vx0) < 1e-3, "coupling=0 velocity " .. tostring(vx0))
+            assert(vx1 > 100 and math.abs(vx2 - 2 * vx1) < vx1 * 0.1,
+                "coupling scale " .. tostring(vx1) .. " " .. tostring(vx2))
+
+            draw.physics.clear()
+            draw.physics.world(0, 600)
+            draw.physics.sleeping(true)
+            draw.physics.body({ shape = "box", width = 200, height = 20, x = 0, y = 20, type = "static" })
+            local sleeper = draw.physics.body({ shape = "circle", radius = 10, x = 0, y = -5 })
+            for _ = 1, 120 do draw.physics.step(1 / 60) end
+            assert(sleeper:sleeping(), "sleeper did not fall asleep")
+            local sx0, sy0 = sleeper:position()
+            draw.physics.fluid({
+                x = 0, y = -40, count = 30, radius = 2, spacing = 4.1,
+                collision = true, coupling = 0,
+            })
+            for _ = 1, 90 do draw.physics.step(1 / 60) end
+            local sx1, sy1 = sleeper:position()
+            assert(sleeper:sleeping(), "coupling=0 particles woke sleeping body")
+            assert(math.abs(sx1 - sx0) < 1e-3 and math.abs(sy1 - sy0) < 1e-3,
+                "coupling=0 particles moved sleeping body")
+            draw.physics.clear()
+            draw.physics.sleeping(true)
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn fluid_buoyancy_floats_light_body_more_than_without_coupling() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            local function buoy(mass, coupling)
+                draw.physics.clear()
+                draw.physics.world(0, 600)
+                draw.physics.body({ shape = "box", width = 260, height = 20, x = 0, y = 200, type = "static" })
+                draw.physics.body({ shape = "box", width = 20, height = 400, x = -120, y = 0, type = "static" })
+                draw.physics.body({ shape = "box", width = 20, height = 400, x = 120, y = 0, type = "static" })
+                local w = draw.physics.fluid({
+                    x = 0, y = 40, count = 400, radius = 2, spacing = 4.1, coupling = coupling,
+                })
+                for _ = 1, 100 do draw.physics.step(1 / 60) end
+                local miny = 1e9
+                for i = 1, w:count() do local _, y = w:particle(i); miny = math.min(miny, y) end
+                local b = draw.physics.body({
+                    shape = "box", width = 30, height = 30, x = 0, y = miny - 35, mass = mass,
+                })
+                for _ = 1, 200 do draw.physics.step(1 / 60) end
+                local _, by = b:position()
+                b:remove()
+                return by
+            end
+            local floating = buoy(6, 1)
+            local sunk = buoy(6, 0)
+            assert(floating < sunk - 10,
+                "buoyancy float " .. tostring(floating) .. " sunk " .. tostring(sunk))
+            assert(floating < 178 and sunk > 168,
+                "buoyancy bounds float " .. tostring(floating) .. " sunk " .. tostring(sunk))
+            draw.physics.clear()
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn fluid_metaballs_render_smooth_connected_water() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.palette("mb_bg", 10, 20, 30)
+            local canvas = draw.canvas(160, 120, "mb_bg")
+            draw.setCanvas(canvas)
+            draw.physics.clear()
+            draw.physics.world(0, 0)
+
+            local water = draw.physics.fluid({
+                x = 0, y = 0, count = 4, radius = 3, spacing = 6.15,
+                gravityScale = 0, collision = false, color = { 200, 40, 60 },
+            })
+            assert(water:metaballs() == true, "fluid metaballs default")
+            water:setParticle(1, 40, 40)
+            water:setParticle(2, 48, 40)
+            water:setParticle(3, 120, 20)
+            water:setParticle(4, 120, 95)
+
+            local function is_water(x, y)
+                local r, g, b = draw.getpixel(x, y)
+                return r > 180 and g < 70 and b < 90
+            end
+            local function is_solid_water(x, y)
+                local r, g, b = draw.getpixel(x, y)
+                return r == 200 and g == 40 and b == 60
+            end
+            local function is_bg(x, y)
+                local r, g, b = draw.getpixel(x, y)
+                return r < 20 and g > 10 and g < 30 and b > 20 and b < 40
+            end
+
+            draw.clear("mb_bg")
+            draw.physics.drawParticles()
+            assert(is_solid_water(40, 40) and is_solid_water(48, 40), "droplet centers missing")
+            assert(is_solid_water(44, 40), "metaballs did not bridge close droplets")
+            assert(is_bg(80, 40) and is_bg(20, 40), "metaballs leaked into empty space")
+
+            assert(water:metaballs(false) == false and water:metaballs() == false)
+            draw.clear("mb_bg")
+            draw.physics.drawParticles()
+            local c1r = select(1, draw.getpixel(40, 40))
+            local c2r = select(1, draw.getpixel(48, 40))
+            local bridger = select(1, draw.getpixel(44, 40))
+            assert(c1r > 170 and c2r > 170, "circle fallback centers missing: " .. tostring(c1r))
+            assert(bridger < c1r - 20, "metaballs=false still drew solid bridge: " .. tostring(bridger))
+
+            water:remove()
+            local sand = draw.physics.powder({
+                x = 0, y = 0, count = 2, radius = 3, spacing = 8,
+                gravityScale = 0, collision = false, metaballs = true, color = { 40, 200, 60 },
+            })
+            sand:setParticle(1, 40, 80)
+            sand:setParticle(2, 48, 80)
+            draw.clear("mb_bg")
+            draw.physics.drawParticles()
+            local r = select(1, draw.getpixel(40, 80))
+            assert(r < 100 and select(2, draw.getpixel(40, 80)) > 180, "powder missing")
+            assert(is_bg(44, 80), "powder used metaballs")
+            sand:remove()
+            draw.physics.clear()
+            draw.setCanvas(nil)
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn particle_temperature_freezes_ice_and_boils_steam() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.physics.clear()
+            draw.physics.world(0, 600)
+            local water = draw.physics.fluid({
+                x = 0, y = 0, count = 64, radius = 2.5, spacing = 5.2,
+                freeze = 0, boil = 100, temperature = 20, cooling = 0, conduction = 0,
+                collision = false, metaballs = false, maxVelocity = 2000,
+            })
+            assert(water:temperature() == 20 and water:ambient() == 20, "defaultTemp")
+            assert(water:phase(1) == "liquid", "initialLiquid")
+
+            water:temperature(-10)
+            draw.physics.step(1 / 60)
+            assert(water:phase(1) == "solid" and water:heat(1) == -10, "iceFroze")
+
+            water:temperature(150)
+            draw.physics.step(1 / 60)
+            assert(water:phase(1) == "gas", "steamBoiled")
+            local before = select(2, water:particle(1))
+            for _ = 1, 45 do draw.physics.step(1 / 60) end
+            local after = select(2, water:particle(1))
+            assert(after < before - 20, "steamRises "..tostring(before).." -> "..tostring(after))
+
+            water:temperature(20)
+            draw.physics.step(1 / 60)
+            assert(water:phase(1) == "liquid", "steamCondensed")
+
+            water:temperature(-20)
+            draw.physics.step(1 / 60)
+            assert(water:phase(1) == "solid", "waterRefroze")
+            water:temperature(5)
+            draw.physics.step(1 / 60)
+            assert(water:phase(1) == "liquid", "iceMelted")
+            water:remove()
+            draw.physics.clear()
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn sand_melts_to_lava_and_resolidifies() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.palette("thermal_bg", 10, 20, 30)
+            local canvas = draw.canvas(240, 180, "thermal_bg")
+            draw.setCanvas(canvas)
+            draw.physics.clear()
+            draw.physics.world(0, 600)
+            draw.physics.body({ shape = "box", width = 300, height = 20, x = 120, y = 160, type = "static" })
+            local sand = draw.physics.powder({
+                x = 120, y = 30, count = 120, radius = 2.5, spacing = 5.2,
+                freeze = 1500, temperature = 20, cooling = 0, conduction = 0,
+                collision = true, metaballs = false, maxVelocity = 2000,
+                color = { 210, 180, 120 }, liquidColor = { 255, 80, 20 },
+            })
+            local function bounds()
+                local minx, maxx = 1e9, -1e9
+                for i = 1, sand:count() do
+                    local x = select(1, sand:particle(i))
+                    minx = math.min(minx, x)
+                    maxx = math.max(maxx, x)
+                end
+                return maxx - minx
+            end
+            for _ = 1, 120 do draw.physics.step(1 / 60) end
+            local cold = bounds()
+            assert(sand:phase(1) == "solid", "coldSand")
+
+            sand:temperature(1600)
+            draw.physics.step(1 / 60)
+            assert(sand:phase(1) == "liquid", "sandMelted")
+            for _ = 1, 120 do draw.physics.step(1 / 60) end
+            local hot = bounds()
+            assert(hot > cold * 1.3, "lavaFlows "..tostring(cold).." -> "..tostring(hot))
+
+            local px = math.floor(select(1, sand:particle(1)) + 0.5)
+            local py = math.floor(select(2, sand:particle(1)) + 0.5)
+            draw.clear("thermal_bg")
+            draw.physics.drawParticles()
+            local r, g, b = draw.getpixel(px, py)
+            assert(r > 200 and g < 120 and b < 70, "lavaColor "..tostring(r)..","..tostring(g))
+
+            sand:temperature(20)
+            draw.physics.step(1 / 60)
+            assert(sand:phase(1) == "solid", "lavaSolidified")
+            draw.clear("thermal_bg")
+            draw.physics.drawParticles()
+            local r2, g2, b2 = draw.getpixel(px, py)
+            assert(r2 > 170 and g2 > 140 and b2 > 90, "sandColor "..tostring(r2)..","..tostring(g2))
+            sand:remove()
+            draw.physics.clear()
+            draw.setCanvas(nil)
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn heat_fields_heat_and_cool_particles_without_moving_bodies() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.physics.clear()
+            draw.physics.world(0, 0)
+            local water = draw.physics.fluid({
+                x = 100, y = 100, count = 16, radius = 2.5, spacing = 5.2,
+                freeze = 0, boil = 100, temperature = 20, cooling = 0, conduction = 0,
+                collision = false, gravityScale = 0,
+            })
+            local heater = draw.physics.field({
+                kind = "heat", x = 100, y = 100, radius = 60,
+                strength = 400, falloff = "constant",
+            })
+            local body = draw.physics.body({
+                shape = "circle", radius = 10, x = 100, y = 100, type = "dynamic",
+            })
+            for _ = 1, 15 do draw.physics.step(1 / 60) end
+            assert(water:heat(1) > 100 and water:phase(1) == "gas", "heater "..tostring(water:heat(1)))
+            local bx, by = body:position()
+            assert(math.abs(bx - 100) < 0.01 and math.abs(by - 100) < 0.01, "heatMovedBody")
+
+            heater:strength(-600)
+            for _ = 1, 30 do draw.physics.step(1 / 60) end
+            assert(water:heat(1) < 0 and water:phase(1) == "solid", "cooler "..tostring(water:heat(1)))
+            heater:remove()
+            water:remove()
+            body:remove()
+            draw.physics.clear()
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn particle_conduction_spreads_heat_and_validates_temperature() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.physics.clear()
+            draw.physics.world(0, 0)
+            local pair = draw.physics.fluid({
+                x = 100, y = 100, count = 2, radius = 2, spacing = 4.1,
+                temperature = 20, cooling = 0, conduction = 10,
+                collision = false, gravityScale = 0,
+            })
+            pair:heat(1, 200)
+            for _ = 1, 10 do draw.physics.step(1 / 60) end
+            assert(pair:heat(1) < 200 and pair:heat(2) > 25, "conduction "..tostring(pair:heat(1)).." "..tostring(pair:heat(2)))
+            assert(not pcall(function() return pair:temperature(1e9) end), "tempRange")
+            assert(not pcall(function() return pair:freeze("cold") end), "freezeType")
+            assert(pair:freeze(0) == 0, "freezeSet")
+            assert(not pcall(function() return pair:boil(-500) end), "boilOrder")
+            assert(pair:freeze(false) == nil and pair:boil(false) == nil, "thresholdClear")
+            assert(pair:cooling(0.5) == 0.5 and pair:conduction(1.5) == 1.5, "rates")
+            pair:remove()
+            draw.physics.clear()
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn api_contracts_match_help_and_docs() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let help = super::MODULE_HELP
+            .iter()
+            .find(|(name, _)| *name == "shader")
+            .expect("shader help")
+            .1;
+        let start = help.find("[[").expect("shader example") + 2;
+        let end = help[start..].find("]]").expect("shader example end") + start;
+        lua.globals()
+            .set("HELP_FRAG", help[start..end].to_string())?;
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            local sh = draw.shader.new("help_example", HELP_FRAG)
+            assert(sh:source():find("v3 += 0.5", 1, true))
+            sh:remove()
+            assert(draw.help("open") == "draw.open(width, height) -> boolean")
+            assert(draw.help("title") == "draw.title([text]) -> string")
+            local previous_title = draw.title("Contract test")
+            assert(type(previous_title) == "string")
+            assert(draw.title() == "Contract test")
+            assert(draw.mode() == "compatible")
+            assert(draw.mode("fast") == true)
+            assert(draw.mode() == "fast")
+            assert(draw.mode("compatible") == true)
+            local previous_alpha = draw.alpha(128)
+            assert(type(previous_alpha) == "number")
+            assert(draw.alpha(255) == 128)
+            assert(draw.term.open(2000, 2000))
+            draw.term.close()
+            local ok, err = pcall(draw.term.open, "bad", 10)
+            assert(not ok and tostring(err):find("numeric width"))
+            local ok2, err2 = pcall(draw.listDir, "/nonexistent/draw_test_dir")
+            assert(not ok2 and tostring(err2):find("draw.listDir"))
+            local ok3, err3 = pcall(draw.emit, "bad", 0, 1, 1, 1, "white")
+            assert(not ok3 and tostring(err3):find("numeric x"))
+            local ok4, err4 = pcall(draw.ttfText, "bad", 0, "ui", "A")
+            assert(not ok4 and tostring(err4):find("numeric x"))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
     fn legacy_api_surface_is_complete() -> mlua::Result<()> {
         let lua = Lua::new();
         let draw = create_module(&lua)?;
@@ -15399,6 +17418,85 @@ mod tests {
     }
 
     #[test]
+    fn ttf_styles_and_outline_render() -> mlua::Result<()> {
+        let font_path =
+            std::env::temp_dir().join(format!("draw_test_{}_style.ttf", std::process::id()));
+        std::fs::write(
+            &font_path,
+            include_bytes!("../tests/fixtures/Cantarell-Regular.ttf"),
+        )
+        .expect("write ttf");
+        let font_path_str = font_path.to_string_lossy().to_string();
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.globals().set("FONT_PATH", font_path_str)?;
+        lua.load(
+            r##"
+            draw.palette("ttf_bg", 0, 0, 0)
+            draw.palette("ttf_fg", 255, 255, 255)
+            local canvas = draw.canvas(200, 100, "ttf_bg")
+            draw.setCanvas(canvas)
+
+            local function render(name, style, outline, alpha)
+                local id = draw.import.ttf(name, FONT_PATH, { size = 36, style = style, outline = outline })
+                assert(id)
+                draw.clear("ttf_bg")
+                assert(draw.ttfText(10, 10, name, "Ag", "ttf_fg", alpha))
+                local count, minx, maxx, miny, maxy, peak = 0, 999, 0, 999, 0, 0
+                for y = 0, 99 do
+                    for x = 0, 199 do
+                        local r = draw.getpixel(x, y)
+                        if r and r > 20 then
+                            count = count + 1
+                            minx = math.min(minx, x)
+                            maxx = math.max(maxx, x)
+                            miny = math.min(miny, y)
+                            maxy = math.max(maxy, y)
+                            peak = math.max(peak, r)
+                        end
+                    end
+                end
+                local w, h = draw.ttfSize(name, "Ag\nHi")
+                return { px = count, minx = minx, maxx = maxx, miny = miny, maxy = maxy, peak = peak, w = w, h = h }
+            end
+
+            local normal = render("ttf_normal", "normal", 0)
+            local bold = render("ttf_bold", "bold", 0)
+            local italic = render("ttf_italic", "italic", 0)
+            local bold_italic = render("ttf_bolditalic", "bold italic", 0)
+            local outlined = render("ttf_outlined", "normal", 2)
+            local bold_outlined = render("ttf_bold_outlined", "bolditalic", 2)
+            local faded = render("ttf_faded", "normal", 0, 0.5)
+
+            assert(bold.px > normal.px * 1.4, "bold did not thicken glyphs")
+            assert(outlined.px > normal.px * 1.8, "outline did not expand glyphs")
+            assert(bold_outlined.px > outlined.px * 1.1, "bold + outline did not expand")
+            assert(italic.px > 0 and bold_italic.px > italic.px * 1.4)
+            assert(italic.maxx > normal.maxx + 1 and italic.minx >= normal.minx,
+                "italic did not slant right")
+            assert(outlined.miny <= normal.miny - 2 and outlined.maxy >= normal.maxy + 2,
+                "outline did not expand vertically")
+            assert(italic.w > normal.w and outlined.h > normal.h)
+            assert(faded.peak < normal.peak * 0.7, "alpha not applied")
+
+            local bad_style, style_err = pcall(draw.import.ttf, "bad", FONT_PATH, { style = "underline" })
+            assert(not bad_style and tostring(style_err):find("is not supported", 1, true))
+            local bad_outline, outline_err = pcall(draw.import.ttf, "bad", FONT_PATH, { outline = -1 })
+            assert(not bad_outline and tostring(outline_err):find("0..32", 1, true))
+
+            for _, name in ipairs({"ttf_normal", "ttf_bold", "ttf_italic", "ttf_bolditalic",
+                "ttf_outlined", "ttf_bold_outlined", "ttf_faded"}) do
+                assert(draw.ttfRemove(name))
+            end
+            draw.setCanvas(nil)
+            "##,
+        )
+        .exec()?;
+        let _ = std::fs::remove_file(font_path);
+        Ok(())
+    }
+
+    #[test]
     fn terminal_api_writes_reads_gradients_and_palette() -> mlua::Result<()> {
         let lua = Lua::new();
         lua.globals().set("draw", create_module(&lua)?)?;
@@ -15435,6 +17533,93 @@ mod tests {
             assert(not draw.term.write(0, 0, "x"))
             assert(not draw.term.clear())
             assert(not draw.term.physics())
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn physics_materials_defaults_models_and_effects_api() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.physics.clear()
+            draw.physics.world(0, 0)
+
+            local water_spec = draw.physics.material("water", { count = 3, x = 100, y = 40 })
+            assert(water_spec.kind == "fluid" and water_spec.density == 1)
+            assert(water_spec.count == 3 and water_spec.x == 100)
+            assert(draw.physics.defaults({ radius = 2.5, damping = 0.1 }) ~= nil)
+            local water = draw.physics.fluid({
+                count = 3, x = 100, y = 40, temperature = 20, density = 1,
+            })
+            assert(water:count() == 3)
+            assert(math.abs(water:density() - 1) < 0.001)
+            assert(water:radius() == 2.5)
+            assert(#water:queryCircle(100, 40, 50) == 3)
+            local index, distance = water:nearest(100, 40)
+            assert(index >= 1 and index <= 3 and distance >= 0)
+            assert(draw.physics.defaults(nil).radius == 2.5)
+            draw.physics.defaults({})
+
+            local fuel = draw.physics.powder({
+                count = 2, x = 100, y = 40, temperature = 400,
+                ignition = 200, burnHeat = 800, fuel = 1,
+            })
+            assert(fuel:ignition() == 200)
+            assert(fuel:burnHeat() == 800)
+            draw.physics.step(1 / 60)
+            assert(fuel:heat(1) > 400)
+
+            local body = draw.physics.body({
+                circle = { radius = 5 }, x = 100, y = 80,
+                temperature = 30, thermalConductivity = 2,
+            })
+            assert(body:temperature() == 30)
+            assert(body:thermalConductivity() == 2)
+            assert(body:temperature(45) == 45)
+
+            local hits = draw.physics.explode(100, 80, 60, 600, 120)
+            assert(hits >= 1)
+            assert(body:temperature() > 45)
+
+            local anchor = draw.physics.body({ circle = { radius = 5 }, x = 100, y = 80 })
+            local hanging = draw.physics.body({ circle = { radius = 5 }, x = 100, y = 90 })
+            draw.physics.joint("distance", anchor, hanging, { breakForce = 0.001 })
+            assert(draw.physics.jointCount() == 1)
+            hanging:setVelocity(0, 500)
+            draw.physics.step(1 / 60)
+            assert(draw.physics.jointCount() == 0)
+
+            local fired = 0
+            local model = draw.physics.model({
+                fn = function(x, y, vx, vy, temp, phase, dt)
+                    return 0, 200, 0
+                end,
+                bodyForce = function(x, y, vx, vy, mass, temp, dt)
+                    return 0, 0, 10
+                end,
+                onPhase = function(x, y, temp, from, to)
+                    fired = fired + 1
+                end,
+            })
+            assert(type(model) == "number")
+            draw.physics.field({
+                kind = "custom", x = 100, y = 40, radius = 100,
+                strength = 100, falloff = "smooth",
+                fn = function(x, y, vx, vy, temp, weight)
+                    return 50, 0, 5
+                end,
+            })
+            local before_temp = body:temperature()
+            draw.physics.update(1 / 60)
+            assert(water:heat(1) > 20)
+            assert(body:temperature() > before_temp)
+            assert(draw.physics.debug({ heat = true, velocities = true, grid = true }))
+            assert(draw.physics.modelRemove(model))
+            assert(not draw.physics.modelRemove(model))
             "##,
         )
         .exec()?;
