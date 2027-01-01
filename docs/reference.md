@@ -488,6 +488,17 @@ draw.fullscreen(false)
 | `draw.alpha([0..255])` | number | Глобальная прозрачность; возвращает предыдущее значение. |
 | `draw.pixel(x, y, color)` | boolean | Один пиксель текущей цели. |
 | `draw.getpixel(x, y)` | `r, g, b, a` или `nil` | Компоненты `0..255`; `nil` за границами текущей цели. |
+| `draw.fps()` | number | Текущий FPS (скользящее окно). |
+| `draw.frameMs()` | number | Длительность последнего кадра в миллисекундах. |
+| `draw.overlay([enabled])` | boolean | Включает/выключает perf-overlay (FPS, ms, счётчики физики); без аргумента возвращает состояние. |
+| `draw.timer(seconds[, name])` | id | Одноразовый таймер; срабатывает в `present()`, добавляя событие `{type="timer", id, name}`. |
+| `draw.interval(seconds[, name])` | id | Повторяющийся таймер. |
+| `draw.timerCancel(id)` | boolean | Отменяет таймер. |
+| `draw.timerClear()` | true | Удаляет все таймеры. |
+| `draw.pollEvent()` | event или `nil` | Забирает одно событие из очереди. |
+| `draw.events()` | table | Забирает все события из очереди. |
+
+Таймеры отсчитывают время в `draw.present()`; события забираются `draw.pollEvent()` или `draw.events()`.
 
 > `draw.present()` возвращает `false` не только при закрытии окна, но и когда терминальный вывод
 > завершился. В цикле всегда проверяйте результат.
@@ -1289,7 +1300,14 @@ local ship = draw.physics.body({
 | `draw.physics.resistance(body[, value])` | number | |
 | `draw.physics.pole(body[, value])` | number | |
 | `draw.physics.ccd(body[, enabled])` | boolean | CCD для тела. |
-| `draw.physics.stats()` | table | Счётчики и тайминги последнего шага: `bodies`, `activeBodies`, `sleepingBodies`, `colliders`, `joints`, `fields`, `softBodies`, `particles`, `particleSystems`, `contacts`, `arcs`, `emPairs`, `emArcs`, `stepMs`, `emMs`, `syncMs`, `contactsMs`, `particlesMs`. |
+| `draw.physics.bounds(minX, minY, maxX, maxY[, remove])` | `minX, minY, maxX, maxY, remove` | Границы мира; `remove=true` (по умолчанию) удаляет тела и частицы вне границ с запасом 256 px. `bounds(false)` сбрасывает. Без аргументов возвращает текущие границы. |
+| `draw.physics.limits([bodies, particles, effects] \| spec)` | `bodies, particles, effects` | Лимиты симуляции (`maxBodies`, `maxParticles`, `maxEffects`); без аргументов возвращает текущие. |
+| `draw.physics.gc()` | `systems, particles, effects` | Удаляет пустые системы частиц, невалидные частицы и устаревшие эффекты. |
+| `draw.physics.prune()` | number | Удаляет только невалидные частицы. |
+| `draw.physics.effectsClear()` | boolean | Очищает визуальные эффекты физики. |
+| `body:lifetime([seconds])` | number | Время жизни тела в секундах; `<= 0` отключает. То же задаётся полями `lifetime`/`ttl` в spec тела. |
+| `body:sprite([name])` | boolean или string или `nil` | Привязать спрайт из `draw.import.sprite` к телу или получить его имя; спрайт проходит через активный шейдер/postFx. |
+| `draw.physics.stats()` | table | Счётчики и тайминги последнего шага: `bodies`, `activeBodies`, `sleepingBodies`, `colliders`, `joints`, `fields`, `softBodies`, `particles`, `particleSystems`, `contacts`, `arcs`, `effects`, `emPairs`, `emArcs`, `stepMs`, `emMs`, `syncMs`, `contactsMs`, `particlesMs`. |
 | `draw.physics.breakdown([value])` | number | Порог пробоя воздуха; без аргумента возвращает текущий. |
 | `draw.physics.arcs()` | table | Дуги последнего шага: `{a=Body, b=Body, x1=, y1=, x2=, y2=, current=, voltage=, resistance=}`. |
 | `draw.physics.drawArcs([color])` | boolean | Рисует дуги последнего шага. |

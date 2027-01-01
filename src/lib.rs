@@ -81,6 +81,21 @@ const HELP: &[(&str, &str)] = &[
     ("height", "draw.height() -> number"),
     ("title", "draw.title([text]) -> string"),
     ("delta", "draw.delta() -> number"),
+    ("fps", "draw.fps() -> number"),
+    ("frameMs", "draw.frameMs() -> number"),
+    (
+        "timer",
+        "draw.timer(seconds[, name]) -> id; событие type=timer",
+    ),
+    (
+        "interval",
+        "draw.interval(seconds[, name]) -> id; повторяющийся timer",
+    ),
+    ("timerCancel", "draw.timerCancel(id) -> boolean"),
+    ("timerClear", "draw.timerClear() -> true"),
+    ("pollEvent", "draw.pollEvent() -> event|nil"),
+    ("events", "draw.events() -> table"),
+    ("overlay", "draw.overlay([enabled]) -> boolean"),
     ("alpha", "draw.alpha([a]) -> number"),
     ("mouse", "draw.mouse() -> dx, dy"),
     (
@@ -325,6 +340,15 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "height",
             "title",
             "delta",
+            "fps",
+            "frameMs",
+            "overlay",
+            "timer",
+            "interval",
+            "timerCancel",
+            "timerClear",
+            "pollEvent",
+            "events",
             "alpha",
         ],
     ),
@@ -620,6 +644,11 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
   draw.physics.update([dt]) -> contacts (step + draw + drawParticles + drawArcs + effects)
   draw.physics.debug({ velocities, grid, heat }) -> boolean
   draw.physics.explode(x, y, radius, power[, heat[, color]]) -> affected
+  draw.physics.bounds([minX,minY,maxX,maxY[,remove]]) -> ... (nil/false clears; remove=true auto-deletes out-of-bounds)
+  draw.physics.limits([bodies, particles, effects] | {bodies,particles,effects}) -> bodies, particles, effects
+  draw.physics.gc() -> systems, particles, effects
+  draw.physics.prune() -> particles
+  draw.physics.effectsClear() -> boolean
   draw.physics.sleeping([enabled]) -> enabled
 
 Тела (Body или числовой id):
@@ -702,7 +731,7 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
   draw.physics.softBodyCount(); draw.physics.softBodies()
   soft kinds: rope, disk, grid, polygon; pinned, stiffness, damping
   soft collisions: collision, friction, restitution; color, width, filled
-  draw.physics.stats() -> bodies, joints, softBodies, particles, particleSystems, contacts, ...
+  draw.physics.stats() -> bodies, joints, softBodies, particles, particleSystems, contacts, effects, ...
 
 Порошки и жидкости:
   draw.physics.material(name[, overrides]) -> spec (water, ice, steam, sand, lava, oil, gunpowder, mud, fire, smoke, metal)
@@ -753,8 +782,8 @@ Body userdata:
   body:gravityScale([scale]); body:sleeping(); body:wake()
   body:mass(); body:weight(); body:inertia(); body:energy()
   body:containsPoint(x, y); body:filter([category[, mask]])
-  body:draw([color]); body:remove()
-  body spec: mass (alias weight); body:weight() = mass * gravity length
+  body:draw([color]); body:sprite([name]); body:lifetime([seconds]); body:remove()
+  body spec: mass (alias weight); lifetime/ttl seconds; sprite name; body:weight() = mass * gravity length
 
 SoftBody userdata:
   body:id(); body:alive(); body:remove(); body:wake(); body:center()
@@ -874,6 +903,8 @@ struct Draw {
     audio: Option<MixerDeviceSink>,
     players: Vec<Player>,
     audio_extra: AudioExtra,
+    timers: support::Timers,
+    events: Vec<(String, i64, String)>,
     frame: Vec<u8>,
     width: usize,
     height: usize,
@@ -893,6 +924,13 @@ struct Draw {
     rumbles: Vec<(gilrs::ff::Effect, Instant)>,
     physics: World,
     physics_callback: Option<Function>,
+    perf_overlay: bool,
+    fps_frames: u32,
+    fps_last: Instant,
+    fps_value: f64,
+    frame_ms: f64,
+    perf_stats: physics::PhysicsStats,
+    perf_limits: (usize, usize, usize),
     title: String,
     fullscreen: bool,
     resizable: bool,
@@ -901,6 +939,93 @@ struct Draw {
     started: Instant,
     last: Instant,
     closed: bool,
+}
+
+impl Draw {
+    fn clone_for_overlay(
+        &self,
+        perf_stats: physics::PhysicsStats,
+        perf_limits: (usize, usize, usize),
+    ) -> Self {
+        Self {
+            shaders: HashMap::new(),
+            sprites: HashMap::new(),
+            sprite_order: Vec::new(),
+            ids: HashMap::new(),
+            next_id: 0,
+            active: None,
+            postfx: Vec::new(),
+            palette: HashMap::new(),
+            palette_slots: Vec::new(),
+            palette_order: Vec::new(),
+            alpha: self.alpha,
+            canvases: Canvases::new(),
+            terminal: None,
+            animations: Animations::new(),
+            tilemaps: TileMaps::new(),
+            camera: self.camera,
+            mouse: MouseState {
+                dx: self.mouse.dx,
+                dy: self.mouse.dy,
+                x: self.mouse.x,
+                y: self.mouse.y,
+                button: self.mouse.button.clone(),
+                pressed: self.mouse.pressed.clone(),
+                wheel_x: self.mouse.wheel_x,
+                wheel_y: self.mouse.wheel_y,
+                last_key: self.mouse.last_key.clone(),
+                text: self.mouse.text.clone(),
+            },
+            particles: Particles::new(),
+            tweens: Tweens::new(),
+            melodies: HashMap::new(),
+            midi_speeds: HashMap::new(),
+            ttf_fonts: HashMap::new(),
+            ttf_order: Vec::new(),
+            bitmap_fonts: HashMap::new(),
+            bitmap_order: Vec::new(),
+            listener_spread: 0.0,
+            audio: None,
+            players: Vec::new(),
+            audio_extra: AudioExtra::new(),
+            timers: support::Timers::new(),
+            events: Vec::new(),
+            frame: self.frame.clone(),
+            width: self.width,
+            height: self.height,
+            gpu_mode: false,
+            gpu_batch: Vec::new(),
+            gpu_clear: self.gpu_clear,
+            vsync: self.vsync,
+            runtime: None,
+            held: HashSet::new(),
+            pressed: HashSet::new(),
+            gamepad: None,
+            gamepad_held: HashSet::new(),
+            gamepad_pressed: HashSet::new(),
+            gamepad_axes: HashMap::new(),
+            gamepad_slots: Vec::new(),
+            gamepad_count: 0,
+            rumbles: Vec::new(),
+            physics: World::default(),
+            physics_callback: None,
+            perf_overlay: self.perf_overlay,
+            fps_frames: self.fps_frames,
+            fps_last: self.fps_last,
+            fps_value: self.fps_value,
+            frame_ms: self.frame_ms,
+            perf_stats,
+            perf_limits,
+            title: String::new(),
+            fullscreen: false,
+            resizable: false,
+            cursor: String::new(),
+            ime: false,
+            started: self.started,
+            last: self.last,
+            closed: false,
+        }
+    }
 }
 
 impl Default for Draw {
@@ -936,6 +1061,8 @@ impl Default for Draw {
             audio: None,
             players: Vec::new(),
             audio_extra: AudioExtra::new(),
+            timers: support::Timers::new(),
+            events: Vec::new(),
             frame: vec![0; 4],
             width: 1,
             height: 1,
@@ -955,6 +1082,13 @@ impl Default for Draw {
             rumbles: Vec::new(),
             physics: World::default(),
             physics_callback: None,
+            perf_overlay: false,
+            fps_frames: 0,
+            fps_last: now,
+            fps_value: 0.0,
+            frame_ms: 0.0,
+            perf_stats: physics::PhysicsStats::default(),
+            perf_limits: (usize::MAX, usize::MAX, 256),
             title: "draw".to_string(),
             fullscreen: false,
             resizable: true,
@@ -1420,6 +1554,42 @@ impl UserData for BodyHandle {
             draw_physics_body(&mut draw, &body, default_color);
             Ok(true)
         });
+        methods.add_method("sprite", |lua, this, name: Option<String>| {
+            let mut draw = this.state.borrow_mut();
+            if let Some(name) = name {
+                if !draw.sprites.contains_key(&name) {
+                    return runtime(format!("unknown sprite '{}'", name));
+                }
+                let Some(body) = draw.physics.body_mut(this.id) else {
+                    return runtime(format!("body {} is not defined", this.id));
+                };
+                body.sprite = name;
+                body.has_sprite = true;
+                return Ok(Value::Boolean(true));
+            }
+            let Some(body) = draw.physics.body(this.id) else {
+                return runtime(format!("body {} is not defined", this.id));
+            };
+            if body.has_sprite {
+                Ok(Value::String(lua.create_string(&body.sprite)?))
+            } else {
+                Ok(Value::Nil)
+            }
+        });
+        methods.add_method("lifetime", |_, this, value: Option<f64>| {
+            let mut draw = this.state.borrow_mut();
+            let Some(body) = draw.physics.body_mut(this.id) else {
+                return runtime(format!("body {} is not defined", this.id));
+            };
+            if let Some(value) = value {
+                if value > 0.0 {
+                    body.lifetime = Some(value);
+                } else {
+                    body.lifetime = None;
+                }
+            }
+            Ok(body.lifetime.unwrap_or(-1.0))
+        });
     }
 }
 
@@ -1652,7 +1822,10 @@ impl UserData for ParticleSystemUserData {
                     ))
                 })?;
                 system.emit(count as usize, x, y, vx, vy);
-                Ok(system.particles.len() as i64)
+                let len = system.particles.len() as i64;
+                let _ = system;
+                draw.physics.enforce_limits();
+                Ok(len)
             },
         );
         methods.add_method("particle", |_, this, index: i64| {
@@ -5977,6 +6150,40 @@ fn draw_physics_body(state: &mut Draw, body: &Body, default_color: Option<[f32; 
     }
 }
 
+fn draw_perf_overlay(state: &mut Draw) {
+    let stats = state.perf_stats;
+    let (max_bodies, max_particles, max_effects) = state.perf_limits;
+    let lines = [
+        format!("FPS {:.1}  frame {:.2}ms", state.fps_value, state.frame_ms),
+        format!(
+            "step {:.2}ms em {:.2}ms part {:.2}ms sync {:.2}ms contact {:.2}ms",
+            stats.step_ms, stats.em_ms, stats.particles_ms, stats.sync_ms, stats.contacts_ms
+        ),
+        format!(
+            "bodies {}/{} joints {} soft {} fields {}",
+            stats.bodies, max_bodies, stats.joints, stats.soft_bodies, stats.fields
+        ),
+        format!(
+            "particles {}/{} systems {} effects {}/{}",
+            stats.particles, max_particles, stats.particle_systems, stats.effects, max_effects
+        ),
+        format!(
+            "contacts {} arcs {} emPairs {}",
+            stats.contacts, stats.arcs, stats.em_pairs
+        ),
+    ];
+    let mut max_len = 0usize;
+    for line in &lines {
+        max_len = max_len.max(line.len());
+    }
+    let w = (max_len as i32 * 5 + 8).max(120);
+    let h = (lines.len() as i32 * 6 + 6).max(20);
+    fill_rect(state, 4, 4, w, h, [0.0, 0.0, 0.0, 0.55]);
+    for (i, line) in lines.iter().enumerate() {
+        draw_text(state, 8, 7 + i as i32 * 6, line, 0, [0.9, 1.0, 0.9, 1.0]);
+    }
+}
+
 fn draw_physics_arcs(state: &mut Draw, color: [f32; 4]) {
     let arcs = state.physics.arcs.clone();
     if arcs.is_empty() {
@@ -7172,6 +7379,13 @@ fn parse_physics_body(draw: &Draw, value: Value) -> mlua::Result<Body> {
         || !(0.0..=100.0).contains(&body.thermal_conductivity)
     {
         return runtime("draw.physicsbody: invalid temperature parameters");
+    }
+    let lifetime = field_number_ci(table, "lifetime", field_number_ci(table, "ttl", -1.0)?)?;
+    if lifetime > 0.0 {
+        if !lifetime.is_finite() || lifetime > 1_000_000.0 {
+            return runtime("draw.physicsbody: lifetime must be finite and <= 1000000");
+        }
+        body.lifetime = Some(lifetime);
     }
     let body_type: Value = table.get("type")?;
     let body_type_name = body_type
@@ -9633,6 +9847,121 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
     {
         let state = state.clone();
         table.set(
+            "overlay",
+            lua.create_function(move |_, enabled: Option<bool>| {
+                let mut draw = state.borrow_mut();
+                if let Some(enabled) = enabled {
+                    draw.perf_overlay = enabled;
+                }
+                Ok(draw.perf_overlay)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "fps",
+            lua.create_function(move |_, ()| Ok(state.borrow().fps_value))?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "frameMs",
+            lua.create_function(move |_, ()| Ok(state.borrow().frame_ms))?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
+            "timer",
+            lua.create_function(move |_, (seconds, name): (f64, Option<String>)| {
+                if !seconds.is_finite() || seconds < 0.0 {
+                    return runtime("draw.timer: seconds must be finite and >= 0");
+                }
+                Ok(state
+                    .borrow_mut()
+                    .timers
+                    .after(seconds, name.unwrap_or_default()) as i64)
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "interval",
+            lua.create_function(move |_, (seconds, name): (f64, Option<String>)| {
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return runtime("draw.interval: seconds must be finite and > 0");
+                }
+                Ok(state
+                    .borrow_mut()
+                    .timers
+                    .every(seconds, name.unwrap_or_default()) as i64)
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "timerCancel",
+            lua.create_function(move |_, id: i64| {
+                Ok(state.borrow_mut().timers.cancel(id.max(0) as usize))
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "timerClear",
+            lua.create_function(move |_, ()| {
+                state.borrow_mut().timers.clear();
+                Ok(true)
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "pollEvent",
+            lua.create_function(move |lua, ()| {
+                let mut draw = state.borrow_mut();
+                if draw.events.is_empty() {
+                    return Ok(Value::Nil);
+                }
+                let (kind, id, name) = draw.events.remove(0);
+                let t = lua.create_table()?;
+                t.set("type", kind)?;
+                t.set("id", id)?;
+                t.set("name", name)?;
+                Ok(Value::Table(t))
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "events",
+            lua.create_function(move |lua, ()| {
+                let mut draw = state.borrow_mut();
+                let out = lua.create_table()?;
+                for (kind, id, name) in draw.events.drain(..) {
+                    let t = lua.create_table()?;
+                    t.set("type", kind)?;
+                    t.set("id", id)?;
+                    t.set("name", name)?;
+                    out.raw_push(t)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+    }
+
+    {
+        let state = state.clone();
+        table.set(
             "present",
             lua.create_function(move |_, ()| {
                 let mut draw = state.borrow_mut();
@@ -9641,6 +9970,17 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 let now = Instant::now();
                 let delta = now.duration_since(draw.last).as_secs_f32();
                 draw.last = now;
+                draw.frame_ms = delta as f64 * 1000.0;
+                draw.fps_frames += 1;
+                let fps_elapsed = now.duration_since(draw.fps_last).as_secs_f64();
+                if fps_elapsed >= 0.5 {
+                    draw.fps_value = draw.fps_frames as f64 / fps_elapsed;
+                    draw.fps_frames = 0;
+                    draw.fps_last = now;
+                }
+                for (id, name) in draw.timers.update(delta as f64) {
+                    draw.events.push(("timer".to_string(), id as i64, name));
+                }
                 draw.rumbles.retain(|(_, until)| *until > now);
                 draw.players.retain(|player| !player.empty());
                 let Some(mut runtime) = draw.runtime.take() else {
@@ -9689,13 +10029,24 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     }
                 }
                 let elapsed = draw.started.elapsed().as_secs_f32();
+                let show_overlay = draw.perf_overlay;
+                let perf_stats = draw.physics.stats();
+                let perf_limits = draw.physics.limits();
                 let use_batch = draw.gpu_mode && draw.gpu_batch.len() <= BATCH_CAPACITY;
                 let batch = if use_batch {
                     Some((draw.gpu_batch.as_slice(), draw.gpu_clear))
                 } else {
                     None
                 };
-                let result = runtime.render(&draw.frame, &passes, elapsed, delta, batch);
+                let overlay_frame = if show_overlay {
+                    let mut overlay = draw.clone_for_overlay(perf_stats, perf_limits);
+                    draw_perf_overlay(&mut overlay);
+                    Some(overlay.frame)
+                } else {
+                    None
+                };
+                let frame = overlay_frame.as_deref().unwrap_or(&draw.frame);
+                let result = runtime.render(frame, &passes, elapsed, delta, batch);
                 draw.gpu_batch.clear();
                 draw.runtime = Some(runtime);
                 result.map_err(Error::RuntimeError)?;
@@ -9722,6 +10073,8 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 }
                 draw.players.clear();
                 draw.rumbles.clear();
+                draw.timers.clear();
+                draw.events.clear();
                 draw.physics.reset();
                 clear_tilemap_body_ids(&mut draw, None);
                 if let Some(runtime) = draw.runtime.as_mut() {
@@ -13489,6 +13842,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     table.set("arcs", stats.arcs)?;
                     table.set("emPairs", stats.em_pairs)?;
                     table.set("emArcs", stats.em_arcs)?;
+                    table.set("effects", stats.effects)?;
                     table.set("stepMs", stats.step_ms)?;
                     table.set("emMs", stats.em_ms)?;
                     table.set("syncMs", stats.sync_ms)?;
@@ -13676,6 +14030,82 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
             )?;
             let state = base.clone();
             physics.set(
+                "limits",
+                lua.create_function(move |_, args: MultiValue| {
+                    let mut draw = state.borrow_mut();
+                    if args.is_empty() {
+                        let (bodies, particles, effects) = draw.physics.limits();
+                        return Ok(MultiValue::from_vec(vec![
+                            Value::Integer(bodies.min(i64::MAX as usize) as i64),
+                            Value::Integer(particles.min(i64::MAX as usize) as i64),
+                            Value::Integer(effects.min(i64::MAX as usize) as i64),
+                        ]));
+                    }
+                    let (mut bodies, mut particles, mut effects) = draw.physics.limits();
+                    if let Some(table) = args.front().and_then(Value::as_table) {
+                        if let Some(v) = table.get::<Option<i64>>("bodies")? {
+                            bodies = v.max(1) as usize;
+                        }
+                        if let Some(v) = table.get::<Option<i64>>("particles")? {
+                            particles = v.max(1) as usize;
+                        }
+                        if let Some(v) = table.get::<Option<i64>>("effects")? {
+                            effects = v.max(1) as usize;
+                        }
+                        if let Some(v) = table.get::<Option<i64>>("maxBodies")? {
+                            bodies = v.max(1) as usize;
+                        }
+                        if let Some(v) = table.get::<Option<i64>>("maxParticles")? {
+                            particles = v.max(1) as usize;
+                        }
+                        if let Some(v) = table.get::<Option<i64>>("maxEffects")? {
+                            effects = v.max(1) as usize;
+                        }
+                    } else {
+                        if let Some(v) = args.front().and_then(number_f64) {
+                            bodies = (v as i64).max(1) as usize;
+                        }
+                        if let Some(v) = args.get(1).and_then(number_f64) {
+                            particles = (v as i64).max(1) as usize;
+                        }
+                        if let Some(v) = args.get(2).and_then(number_f64) {
+                            effects = (v as i64).max(1) as usize;
+                        }
+                    }
+                    draw.physics.set_limits(bodies, particles, effects);
+                    let (bodies, particles, effects) = draw.physics.limits();
+                    Ok(MultiValue::from_vec(vec![
+                        Value::Integer(bodies.min(i64::MAX as usize) as i64),
+                        Value::Integer(particles.min(i64::MAX as usize) as i64),
+                        Value::Integer(effects.min(i64::MAX as usize) as i64),
+                    ]))
+                })?,
+            )?;
+            let state = base.clone();
+            physics.set(
+                "gc",
+                lua.create_function(move |_, ()| {
+                    let (systems, particles, effects) = state.borrow_mut().physics.gc();
+                    Ok((systems as i64, particles as i64, effects as i64))
+                })?,
+            )?;
+            let state = base.clone();
+            physics.set(
+                "prune",
+                lua.create_function(move |_, ()| {
+                    Ok(state.borrow_mut().physics.prune_particles() as i64)
+                })?,
+            )?;
+            let state = base.clone();
+            physics.set(
+                "effectsClear",
+                lua.create_function(move |_, ()| {
+                    state.borrow_mut().physics.effects.clear();
+                    Ok(true)
+                })?,
+            )?;
+            let state = base.clone();
+            physics.set(
                 "arcs",
                 lua.create_function(move |lua, ()| {
                     let arcs = state.borrow().physics.arcs.clone();
@@ -13694,6 +14124,49 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                         result.raw_push(table)?;
                     }
                     Ok(result)
+                })?,
+            )?;
+            let state = base.clone();
+            physics.set(
+                "bounds",
+                lua.create_function(move |_, args: MultiValue| {
+                    let mut draw = state.borrow_mut();
+                    if args.is_empty() {
+                        if let Some((min_x, min_y, max_x, max_y)) = draw.physics.bounds {
+                            return Ok(MultiValue::from_vec(vec![
+                                Value::Number(min_x),
+                                Value::Number(min_y),
+                                Value::Number(max_x),
+                                Value::Number(max_y),
+                                Value::Boolean(draw.physics.auto_remove_out_of_bounds),
+                            ]));
+                        }
+                        return Ok(MultiValue::new());
+                    }
+                    if args.len() == 1
+                        && matches!(args.front(), Some(Value::Boolean(false)) | Some(Value::Nil))
+                    {
+                        draw.physics.clear_bounds();
+                        return Ok(MultiValue::new());
+                    }
+                    let min_x = args.front().and_then(number_f64).ok_or_else(|| {
+                        Error::RuntimeError("bounds: min_x must be number".into())
+                    })?;
+                    let min_y = args.get(1).and_then(number_f64).ok_or_else(|| {
+                        Error::RuntimeError("bounds: min_y must be number".into())
+                    })?;
+                    let max_x = args.get(2).and_then(number_f64).ok_or_else(|| {
+                        Error::RuntimeError("bounds: max_x must be number".into())
+                    })?;
+                    let max_y = args.get(3).and_then(number_f64).ok_or_else(|| {
+                        Error::RuntimeError("bounds: max_y must be number".into())
+                    })?;
+                    if ![min_x, min_y, max_x, max_y].iter().all(|v| v.is_finite()) {
+                        return runtime("bounds: coordinates must be finite");
+                    }
+                    let remove = args.get(4).and_then(|v| v.as_boolean()).unwrap_or(true);
+                    draw.physics.set_bounds(min_x, min_y, max_x, max_y, remove);
+                    Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
                 })?,
             )?;
             let state = base.clone();
@@ -14709,6 +15182,34 @@ mod tests {
             assert(src:find("in_uv", 1, true))
             assert(src:find("clamp(", 1, true))
             assert(src:find("out_color =", 1, true))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn timers_events_bounds_lifetime_and_physics_sprite() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            draw.import.sprite("box", { rows = { "1" }, palette = { { 255, 0, 0 } } })
+            draw.physics.bounds(0, 0, 64, 64, true)
+            local b = draw.physics.box(10, 10, 8, 8, { lifetime = 0.2 })
+            assert(b:lifetime() > 0, "lifetime")
+            assert(b:sprite("box"), "sprite set")
+            assert(b:sprite() == "box", "sprite")
+            local t = draw.timer(0.1, "ping")
+            assert(draw.timerCancel(t), "cancel")
+            for _ = 1, 10 do draw.physics.step(0.05) end
+            assert(not b:alive(), "ttl")
+            assert(draw.pollEvent() == nil, "poll")
+            local far = draw.physics.box(1000, 1000, 4, 4)
+            draw.physics.step(1 / 60)
+            assert(not far:alive(), "bounds")
+            draw.timerClear()
+            draw.physics.bounds(false)
             "##,
         )
         .exec()?;

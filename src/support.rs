@@ -920,3 +920,83 @@ mod tests {
         assert_eq!(tweens.value(id), None);
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct Timer {
+    pub id: usize,
+    pub name: String,
+    pub remaining: f64,
+    pub interval: Option<f64>,
+    pub repeat: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Timers {
+    pub items: Vec<Timer>,
+    pub next_id: usize,
+}
+
+impl Timers {
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            next_id: 1,
+        }
+    }
+    pub fn after(&mut self, seconds: f64, name: String) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.push(Timer {
+            id,
+            name,
+            remaining: seconds.max(0.0),
+            interval: None,
+            repeat: false,
+        });
+        id
+    }
+    pub fn every(&mut self, seconds: f64, name: String) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        let s = seconds.max(0.001);
+        self.items.push(Timer {
+            id,
+            name,
+            remaining: s,
+            interval: Some(s),
+            repeat: true,
+        });
+        id
+    }
+    pub fn cancel(&mut self, id: usize) -> bool {
+        let len = self.items.len();
+        self.items.retain(|t| t.id != id);
+        self.items.len() != len
+    }
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+    pub fn count(&self) -> usize {
+        self.items.len()
+    }
+    pub fn update(&mut self, dt: f64) -> Vec<(usize, String)> {
+        let mut fired = Vec::new();
+        let mut i = 0;
+        while i < self.items.len() {
+            self.items[i].remaining -= dt;
+            if self.items[i].remaining <= 0.0 {
+                fired.push((self.items[i].id, self.items[i].name.clone()));
+                if self.items[i].repeat {
+                    let interval = self.items[i].interval.unwrap_or(0.001).max(0.001);
+                    self.items[i].remaining = interval;
+                    i += 1;
+                } else {
+                    self.items.remove(i);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        fired
+    }
+}

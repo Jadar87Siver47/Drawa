@@ -162,6 +162,7 @@ pub struct Body {
     pub has_sprite: bool,
     pub color: String,
     pub has_color: bool,
+    pub lifetime: Option<f64>,
 }
 
 impl Default for Body {
@@ -214,6 +215,7 @@ impl Default for Body {
             has_sprite: false,
             color: String::new(),
             has_color: false,
+            lifetime: None,
         }
     }
 }
@@ -917,6 +919,7 @@ pub struct PhysicsStats {
     pub particle_systems: usize,
     pub contacts: usize,
     pub arcs: usize,
+    pub effects: usize,
     pub em_pairs: usize,
     pub em_arcs: usize,
     pub step_ms: f64,
@@ -940,6 +943,11 @@ pub struct World {
     pub gravity: Vec2,
     pub sleep_enabled: bool,
     pub breakdown: f64,
+    pub max_bodies: usize,
+    pub max_particles: usize,
+    pub max_effects: usize,
+    pub bounds: Option<(f64, f64, f64, f64)>,
+    pub auto_remove_out_of_bounds: bool,
     rigid_bodies: RigidBodySet,
     colliders: ColliderSet,
     impulse_joints: ImpulseJointSet,
@@ -988,6 +996,11 @@ impl Default for World {
             gravity: Vec2::new(0.0, 0.0),
             sleep_enabled: false,
             breakdown: DEFAULT_BREAKDOWN,
+            max_bodies: usize::MAX,
+            max_particles: usize::MAX,
+            max_effects: 256,
+            bounds: None,
+            auto_remove_out_of_bounds: false,
             rigid_bodies: RigidBodySet::new(),
             colliders: ColliderSet::new(),
             impulse_joints: ImpulseJointSet::new(),
@@ -1573,6 +1586,8 @@ impl World {
         self.gravity = Vec2::new(0.0, 0.0);
         self.sleep_enabled = false;
         self.breakdown = DEFAULT_BREAKDOWN;
+        self.bounds = None;
+        self.auto_remove_out_of_bounds = false;
     }
 
     pub fn wake(&mut self, id: usize) {
@@ -1659,6 +1674,9 @@ impl World {
     }
 
     pub fn add_body(&mut self, mut body: Body) -> Option<usize> {
+        if self.body_count() >= self.max_bodies {
+            return None;
+        }
         let id = self.bodies.len() + 1;
         body.id = id;
         body.used = true;
@@ -1829,6 +1847,73 @@ impl World {
         true
     }
 
+    pub fn set_limits(&mut self, max_bodies: usize, max_particles: usize, max_effects: usize) {
+        self.max_bodies = max_bodies.max(1);
+        self.max_particles = max_particles.max(1);
+        self.max_effects = max_effects.max(1);
+        self.enforce_limits();
+    }
+
+    pub fn limits(&self) -> (usize, usize, usize) {
+        (self.max_bodies, self.max_particles, self.max_effects)
+    }
+
+    pub fn enforce_limits(&mut self) {
+        let mut remaining = self.max_particles;
+        for system in &mut self.particle_systems {
+            if !system.used {
+                continue;
+            }
+            system.max_particles = system.max_particles.min(self.max_particles);
+            if system.particles.len() > remaining {
+                system.particles.truncate(remaining);
+                remaining = 0;
+            } else {
+                remaining -= system.particles.len();
+            }
+        }
+        if self.effects.len() > self.max_effects {
+            let drain = self.effects.len() - self.max_effects;
+            self.effects.drain(0..drain);
+        }
+    }
+
+    pub fn prune_particles(&mut self) -> usize {
+        let mut removed = 0usize;
+        for system in &mut self.particle_systems {
+            if !system.used {
+                continue;
+            }
+            let before = system.particles.len();
+            system.particles.retain(|particle| {
+                particle.x.is_finite()
+                    && particle.y.is_finite()
+                    && particle.vx.is_finite()
+                    && particle.vy.is_finite()
+                    && particle.temperature.is_finite()
+                    && particle.mass.is_finite()
+                    && particle.mass > 0.0
+            });
+            removed += before - system.particles.len();
+        }
+        removed
+    }
+
+    pub fn gc(&mut self) -> (usize, usize, usize) {
+        let before_systems = self.particle_systems.iter().filter(|s| s.used).count();
+        self.particle_systems
+            .retain(|system| system.used && !system.particles.is_empty());
+        let removed_systems =
+            before_systems.saturating_sub(self.particle_systems.iter().filter(|s| s.used).count());
+        let removed_particles = self.prune_particles();
+        let before_effects = self.effects.len();
+        self.effects
+            .retain(|effect| effect.age < effect.duration && effect.radius.is_finite());
+        let removed_effects = before_effects - self.effects.len();
+        self.enforce_limits();
+        (removed_systems, removed_particles, removed_effects)
+    }
+
     pub fn explode(
         &mut self,
         x: f64,
@@ -1900,8 +1985,10 @@ impl World {
                 duration: 0.45,
                 color,
             });
-            if self.effects.len() > 64 {
-                self.effects.remove(0);
+            let max_effects = self.max_effects.max(1);
+            if self.effects.len() > max_effects {
+                let drain = self.effects.len() - max_effects;
+                self.effects.drain(0..drain);
             }
         }
         affected
@@ -1966,6 +2053,7 @@ impl World {
                 .count(),
             contacts: self.contacts.len(),
             arcs: self.arcs.len(),
+            effects: self.effects.len(),
             em_pairs: self.last_em_pairs,
             em_arcs: self.last_em_arcs,
             step_ms: self.last_step_ms,
@@ -2053,10 +2141,13 @@ impl World {
     }
 
     pub fn add_particle_system(&mut self, mut system: ParticleSystem) -> usize {
+        let remaining = self.max_particles.saturating_sub(self.particle_count());
+        system.max_particles = system.max_particles.min(remaining);
         let id = self.particle_systems.len() + 1;
         system.id = id;
         system.used = true;
         self.particle_systems.push(system);
+        self.enforce_limits();
         id
     }
 
@@ -2613,6 +2704,21 @@ impl World {
         Some(self.impulse_joints.insert(body1, body2, data, true))
     }
 
+    pub fn set_bounds(&mut self, min_x: f64, min_y: f64, max_x: f64, max_y: f64, remove: bool) {
+        self.bounds = Some((
+            min_x.min(max_x),
+            min_y.min(max_y),
+            min_x.max(max_x),
+            min_y.max(max_y),
+        ));
+        self.auto_remove_out_of_bounds = remove;
+    }
+
+    pub fn clear_bounds(&mut self) {
+        self.bounds = None;
+        self.auto_remove_out_of_bounds = false;
+    }
+
     pub fn step(&mut self, dt: f64) -> usize {
         self.contacts.clear();
         self.arcs.clear();
@@ -2625,6 +2731,42 @@ impl World {
             effect.age += dt;
         }
         self.effects.retain(|effect| effect.age < effect.duration);
+        let mut removed_bodies = Vec::new();
+        for body in &mut self.bodies {
+            if !body.used {
+                continue;
+            }
+            if let Some(life) = body.lifetime {
+                let next = life - dt;
+                body.lifetime = Some(next);
+                if next <= 0.0 {
+                    removed_bodies.push(body.id);
+                }
+            }
+        }
+        for id in removed_bodies {
+            self.remove_body(id);
+        }
+        if self.auto_remove_out_of_bounds
+            && let Some((min_x, min_y, max_x, max_y)) = self.bounds
+        {
+            let margin = 256.0;
+            let ids: Vec<usize> = self
+                .bodies
+                .iter()
+                .filter(|b| b.used)
+                .filter(|b| {
+                    b.x < min_x - margin
+                        || b.x > max_x + margin
+                        || b.y < min_y - margin
+                        || b.y > max_y + margin
+                })
+                .map(|b| b.id)
+                .collect();
+            for id in ids {
+                self.remove_body(id);
+            }
+        }
         for index in 0..self.joints.len() {
             let joint = self.joints[index];
             if joint.used {
@@ -2681,13 +2823,28 @@ impl World {
     }
 
     fn step_particles(&mut self, dt: f64) {
+        let bounds = if self.auto_remove_out_of_bounds {
+            self.bounds
+        } else {
+            None
+        };
         let mut systems = std::mem::take(&mut self.particle_systems);
         for system in &mut systems {
             if system.used && !system.particles.is_empty() {
                 self.step_particle_system(system, dt);
+                if let Some((min_x, min_y, max_x, max_y)) = bounds {
+                    let margin = 256.0;
+                    system.particles.retain(|p| {
+                        p.x >= min_x - margin
+                            && p.x <= max_x + margin
+                            && p.y >= min_y - margin
+                            && p.y <= max_y + margin
+                    });
+                }
             }
         }
         self.particle_systems = systems;
+        self.enforce_limits();
     }
 
     fn apply_model_body_forces(&mut self, dt: f64) {
@@ -2984,6 +3141,10 @@ impl World {
                 duration: 0.2,
                 color: [1.0, 0.8, 0.35, 0.9],
             });
+        }
+        if self.effects.len() > self.max_effects {
+            let drain = self.effects.len() - self.max_effects;
+            self.effects.drain(0..drain);
         }
     }
 
