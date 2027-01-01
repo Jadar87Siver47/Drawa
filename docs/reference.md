@@ -496,10 +496,22 @@ draw.fullscreen(false)
 | `draw.interval(seconds[, name])` | id | Повторяющийся таймер. |
 | `draw.timerCancel(id)` | boolean | Отменяет таймер. |
 | `draw.timerClear()` | true | Удаляет все таймеры. |
+| `draw.timerPause(id)` | boolean | Приостанавливает таймер. |
+| `draw.timerResume(id)` | boolean | Продолжает таймер. |
+| `draw.timerRemaining(id)` | number или `nil` | Остаток времени до срабатывания. |
+| `draw.timerSet(id, seconds)` | boolean | Задаёт новый остаток. |
+| `draw.timerInfo(id)` | table или `nil` | `{id, name, remaining, interval, repeat, paused}`. |
+| `draw.timers()` | table | Массив id всех активных таймеров. |
+| `draw.timerSpeed([scale])` | number | Масштаб времени таймеров (`1` по умолчанию, `0` — стоп). |
+| `draw.eventLimit([limit])` | number | Лимит очереди событий (по умолчанию `256`, `0` — без лимита); при переполнении старые события отбрасываются. |
+| `draw.autoClick(name, [opts])` | boolean или `nil` | Автоповтор удерживаемой клавиши (`"space"`, `"*"`) или кнопки мыши (`"mouse:left"`); `opts`: `true`, `false` или `{enabled, delay, interval}` (по умолчанию `delay=0.3`, `interval=0.08`). Повторы добавляют событие `{type="autoclick", id=0, name}` и срабатывают в `draw.keypress` / `draw.mousepress`. |
+| `draw.autoClickClear()` | true | Удаляет все настройки автоповтора. |
 | `draw.pollEvent()` | event или `nil` | Забирает одно событие из очереди. |
 | `draw.events()` | table | Забирает все события из очереди. |
 
-Таймеры отсчитывают время в `draw.present()`; события забираются `draw.pollEvent()` или `draw.events()`.
+Таймеры отсчитывают время в `draw.present()` без накопления дрейфа и не теряют тики при лагах
+(до 32 срабатываний за кадр на таймер); несколько таймеров работают независимо. События
+забираются `draw.pollEvent()` или `draw.events()`.
 
 > `draw.present()` возвращает `false` не только при закрытии окна, но и когда терминальный вывод
 > завершился. В цикле всегда проверяйте результат.

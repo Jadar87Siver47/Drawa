@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::time::Instant;
 
@@ -928,12 +928,22 @@ pub struct Timer {
     pub remaining: f64,
     pub interval: Option<f64>,
     pub repeat: bool,
+    pub paused: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Timers {
     pub items: Vec<Timer>,
     pub next_id: usize,
+    pub speed: f64,
+}
+
+const MAX_FIRES_PER_TIMER: usize = 32;
+
+impl Default for Timers {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Timers {
@@ -941,6 +951,7 @@ impl Timers {
         Self {
             items: Vec::new(),
             next_id: 1,
+            speed: 1.0,
         }
     }
     pub fn after(&mut self, seconds: f64, name: String) -> usize {
@@ -952,6 +963,7 @@ impl Timers {
             remaining: seconds.max(0.0),
             interval: None,
             repeat: false,
+            paused: false,
         });
         id
     }
@@ -965,6 +977,7 @@ impl Timers {
             remaining: s,
             interval: Some(s),
             repeat: true,
+            paused: false,
         });
         id
     }
@@ -979,24 +992,260 @@ impl Timers {
     pub fn count(&self) -> usize {
         self.items.len()
     }
+    pub fn ids(&self) -> Vec<usize> {
+        self.items.iter().map(|t| t.id).collect()
+    }
+    pub fn get(&self, id: usize) -> Option<&Timer> {
+        self.items.iter().find(|t| t.id == id)
+    }
+    pub fn get_mut(&mut self, id: usize) -> Option<&mut Timer> {
+        self.items.iter_mut().find(|t| t.id == id)
+    }
+    pub fn pause(&mut self, id: usize) -> bool {
+        if let Some(timer) = self.get_mut(id) {
+            timer.paused = true;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn resume(&mut self, id: usize) -> bool {
+        if let Some(timer) = self.get_mut(id) {
+            timer.paused = false;
+            true
+        } else {
+            false
+        }
+    }
+    pub fn set_remaining(&mut self, id: usize, seconds: f64) -> bool {
+        if let Some(timer) = self.get_mut(id) {
+            timer.remaining = seconds.max(0.0);
+            true
+        } else {
+            false
+        }
+    }
+    pub fn set_speed(&mut self, speed: f64) -> f64 {
+        if speed.is_finite() {
+            self.speed = speed.max(0.0);
+        }
+        self.speed
+    }
     pub fn update(&mut self, dt: f64) -> Vec<(usize, String)> {
         let mut fired = Vec::new();
+        if dt <= 0.0 || self.speed <= 0.0 {
+            return fired;
+        }
+        let dt = dt * self.speed;
         let mut i = 0;
         while i < self.items.len() {
-            self.items[i].remaining -= dt;
-            if self.items[i].remaining <= 0.0 {
-                fired.push((self.items[i].id, self.items[i].name.clone()));
-                if self.items[i].repeat {
-                    let interval = self.items[i].interval.unwrap_or(0.001).max(0.001);
-                    self.items[i].remaining = interval;
-                    i += 1;
-                } else {
-                    self.items.remove(i);
-                }
-            } else {
+            let timer = &mut self.items[i];
+            if timer.paused {
                 i += 1;
+                continue;
             }
+            timer.remaining -= dt;
+            if timer.remaining > 0.0 {
+                i += 1;
+                continue;
+            }
+            if !timer.repeat {
+                fired.push((timer.id, timer.name.clone()));
+                self.items.remove(i);
+                continue;
+            }
+            let interval = timer.interval.unwrap_or(0.001).max(0.001);
+            let mut bursts = 0;
+            while timer.remaining <= 0.0 && bursts < MAX_FIRES_PER_TIMER {
+                fired.push((timer.id, timer.name.clone()));
+                timer.remaining += interval;
+                bursts += 1;
+            }
+            if timer.remaining <= 0.0 {
+                timer.remaining = interval;
+            }
+            i += 1;
         }
         fired
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AutoClickConfig {
+    pub delay: f64,
+    pub interval: f64,
+}
+
+impl AutoClickConfig {
+    pub fn new(delay: f64, interval: f64) -> Self {
+        Self {
+            delay: delay.max(0.0),
+            interval: interval.max(0.01),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AutoClick {
+    pub configs: HashMap<String, AutoClickConfig>,
+    active: HashMap<String, f64>,
+}
+
+const MAX_AUTOCLICK_BURSTS: usize = 8;
+
+impl AutoClick {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn configure(&mut self, name: String, config: Option<AutoClickConfig>) -> bool {
+        match config {
+            Some(config) => {
+                self.active.remove(&name);
+                self.configs.insert(name, config);
+                true
+            }
+            None => {
+                self.active.remove(&name);
+                self.configs.remove(&name).is_some()
+            }
+        }
+    }
+
+    pub fn config(&self, name: &str) -> Option<&AutoClickConfig> {
+        self.configs.get(name).or_else(|| self.configs.get("*"))
+    }
+
+    pub fn clear(&mut self) {
+        self.configs.clear();
+        self.active.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update(
+        &mut self,
+        dt: f64,
+        held_keys: &HashSet<String>,
+        held_mouse: &HashSet<String>,
+        pressed: &mut HashSet<String>,
+        mouse_pressed: &mut HashSet<String>,
+        events: &mut Vec<(String, i64, String)>,
+        event_limit: usize,
+    ) {
+        if self.configs.is_empty() || dt <= 0.0 {
+            self.active.clear();
+            return;
+        }
+        let mut held: Vec<(String, bool)> = Vec::new();
+        for name in held_keys {
+            if self.configs.contains_key(name) || self.configs.contains_key("*") {
+                held.push((name.clone(), false));
+            }
+        }
+        for name in held_mouse {
+            let mouse_name = format!("mouse:{name}");
+            if self.configs.contains_key(&mouse_name) || self.configs.contains_key("*") {
+                held.push((mouse_name, true));
+            }
+        }
+        let mut active_now = HashSet::new();
+        for (name, is_mouse) in held {
+            let Some(config) = self.config(name.as_str()).cloned() else {
+                continue;
+            };
+            active_now.insert(name.clone());
+            let remaining = self.active.entry(name.clone()).or_insert(config.delay);
+            *remaining -= dt;
+            let mut bursts = 0;
+            while *remaining <= 0.0 && bursts < MAX_AUTOCLICK_BURSTS {
+                let raw = if is_mouse {
+                    name.trim_start_matches("mouse:").to_string()
+                } else {
+                    name.clone()
+                };
+                if is_mouse {
+                    mouse_pressed.insert(raw.clone());
+                } else {
+                    pressed.insert(raw.clone());
+                }
+                if event_limit > 0 {
+                    if events.len() >= event_limit {
+                        events.remove(0);
+                    }
+                    events.push(("autoclick".to_string(), 0, raw));
+                }
+                *remaining += config.interval;
+                bursts += 1;
+            }
+            if *remaining <= 0.0 {
+                *remaining = config.interval;
+            }
+        }
+        self.active.retain(|name, _| active_now.contains(name));
+    }
+}
+
+#[cfg(test)]
+mod autoclick_tests {
+    use super::*;
+
+    #[test]
+    fn autoclick_repeats_only_when_held() {
+        let mut click = AutoClick::new();
+        click.configure("space".into(), Some(AutoClickConfig::new(0.2, 0.1)));
+        let mut held = HashSet::from(["space".to_string()]);
+        let mouse = HashSet::new();
+        let mut pressed = HashSet::new();
+        let mut mouse_pressed = HashSet::new();
+        let mut events = Vec::new();
+        click.update(
+            0.1,
+            &held,
+            &mouse,
+            &mut pressed,
+            &mut mouse_pressed,
+            &mut events,
+            64,
+        );
+        assert!(pressed.is_empty());
+        click.update(
+            0.1,
+            &held,
+            &mouse,
+            &mut pressed,
+            &mut mouse_pressed,
+            &mut events,
+            64,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].2, "space");
+        assert!(pressed.contains("space"));
+        held.clear();
+        click.update(
+            0.5,
+            &held,
+            &mouse,
+            &mut pressed,
+            &mut mouse_pressed,
+            &mut events,
+            64,
+        );
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn timers_pause_speed_and_drift_free_repeat() {
+        let mut timers = Timers::new();
+        let id = timers.every(0.1, "tick".into());
+        assert!(timers.pause(id));
+        assert_eq!(timers.update(1.0).len(), 0);
+        assert!(timers.resume(id));
+        timers.set_speed(2.0);
+        let fired = timers.update(0.24);
+        assert_eq!(fired.len(), 4);
+        assert!((timers.get(id).unwrap().remaining - 0.02).abs() < 1e-9);
+        assert!(timers.set_remaining(id, 0.0));
+        assert_eq!(timers.update(0.0).len(), 0);
+        assert_eq!(timers.update(0.01).len(), 1);
     }
 }

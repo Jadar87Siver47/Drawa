@@ -207,6 +207,16 @@ draw.close()
 | `draw.interval(seconds[, name]) -> id` | Повторяющийся таймер. |
 | `draw.timerCancel(id) -> boolean` | Отменяет таймер. |
 | `draw.timerClear() -> true` | Удаляет все таймеры. |
+| `draw.timerPause(id) -> boolean` | Приостанавливает таймер. |
+| `draw.timerResume(id) -> boolean` | Продолжает таймер. |
+| `draw.timerRemaining(id) -> number \| nil` | Остаток времени таймера. |
+| `draw.timerSet(id, seconds) -> boolean` | Задаёт остаток времени. |
+| `draw.timerInfo(id) -> table \| nil` | Информация о таймере. |
+| `draw.timers() -> table` | Список id активных таймеров. |
+| `draw.timerSpeed([scale]) -> number` | Масштаб времени таймеров. |
+| `draw.eventLimit([limit]) -> number` | Лимит очереди событий (по умолчанию 256). |
+| `draw.autoClick(name, [opts]) -> boolean \| nil` | Автоповтор удерживаемой клавиши или кнопки мыши. |
+| `draw.autoClickClear() -> true` | Сбрасывает настройки автоповтора. |
 | `draw.pollEvent() -> event \| nil` | Забирает одно событие из очереди. |
 | `draw.events() -> table` | Забирает все события из очереди. |
 

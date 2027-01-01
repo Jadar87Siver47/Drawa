@@ -201,6 +201,7 @@ pub struct MouseState {
     pub y: f64,
     pub button: Option<String>,
     pub pressed: HashSet<String>,
+    pub held: HashSet<String>,
     pub wheel_x: f64,
     pub wheel_y: f64,
     pub last_key: Option<String>,
@@ -929,6 +930,7 @@ impl Runtime {
                         held.clear();
                         pressed.clear();
                         mouse.pressed.clear();
+                        mouse.held.clear();
                         mouse.button = None;
                     }
                     WindowEvent::CursorMoved { position, .. } => {
@@ -940,11 +942,17 @@ impl Runtime {
                         mouse.y = y;
                     }
                     WindowEvent::MouseInput { button, state, .. } => {
-                        if let Some(name) = mouse_button_name(button)
-                            && state == ElementState::Pressed
-                        {
-                            mouse.button = Some(name.to_string());
-                            mouse.pressed.insert(name.to_string());
+                        if let Some(name) = mouse_button_name(button) {
+                            match state {
+                                ElementState::Pressed => {
+                                    mouse.button = Some(name.to_string());
+                                    mouse.pressed.insert(name.to_string());
+                                    mouse.held.insert(name.to_string());
+                                }
+                                ElementState::Released => {
+                                    mouse.held.remove(name);
+                                }
+                            }
                         }
                     }
                     WindowEvent::MouseWheel { delta, .. } => match delta {

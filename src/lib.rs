@@ -93,6 +93,19 @@ const HELP: &[(&str, &str)] = &[
     ),
     ("timerCancel", "draw.timerCancel(id) -> boolean"),
     ("timerClear", "draw.timerClear() -> true"),
+    ("timerPause", "draw.timerPause(id) -> boolean"),
+    ("timerResume", "draw.timerResume(id) -> boolean"),
+    ("timerRemaining", "draw.timerRemaining(id) -> number|nil"),
+    ("timerSet", "draw.timerSet(id, seconds) -> boolean"),
+    ("timerInfo", "draw.timerInfo(id) -> table|nil"),
+    ("timers", "draw.timers() -> table"),
+    ("timerSpeed", "draw.timerSpeed([scale]) -> number"),
+    ("eventLimit", "draw.eventLimit([limit]) -> number"),
+    (
+        "autoClick",
+        "draw.autoClick(name, [opts]) -> boolean|nil; автоповтор кнопки",
+    ),
+    ("autoClickClear", "draw.autoClickClear() -> true"),
     ("pollEvent", "draw.pollEvent() -> event|nil"),
     ("events", "draw.events() -> table"),
     ("overlay", "draw.overlay([enabled]) -> boolean"),
@@ -347,6 +360,16 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
             "interval",
             "timerCancel",
             "timerClear",
+            "timerPause",
+            "timerResume",
+            "timerRemaining",
+            "timerSet",
+            "timerInfo",
+            "timers",
+            "timerSpeed",
+            "eventLimit",
+            "autoClick",
+            "autoClickClear",
             "pollEvent",
             "events",
             "alpha",
@@ -904,7 +927,9 @@ struct Draw {
     players: Vec<Player>,
     audio_extra: AudioExtra,
     timers: support::Timers,
+    auto_click: support::AutoClick,
     events: Vec<(String, i64, String)>,
+    event_limit: usize,
     frame: Vec<u8>,
     width: usize,
     height: usize,
@@ -971,6 +996,7 @@ impl Draw {
                 y: self.mouse.y,
                 button: self.mouse.button.clone(),
                 pressed: self.mouse.pressed.clone(),
+                held: self.mouse.held.clone(),
                 wheel_x: self.mouse.wheel_x,
                 wheel_y: self.mouse.wheel_y,
                 last_key: self.mouse.last_key.clone(),
@@ -989,7 +1015,9 @@ impl Draw {
             players: Vec::new(),
             audio_extra: AudioExtra::new(),
             timers: support::Timers::new(),
+            auto_click: support::AutoClick::new(),
             events: Vec::new(),
+            event_limit: 256,
             frame: self.frame.clone(),
             width: self.width,
             height: self.height,
@@ -1028,6 +1056,33 @@ impl Draw {
     }
 }
 
+impl Draw {
+    fn update_timers(&mut self, dt: f64) {
+        let Self {
+            auto_click,
+            timers,
+            events,
+            event_limit,
+            held,
+            pressed,
+            mouse,
+            ..
+        } = self;
+        auto_click.update(
+            dt,
+            held,
+            &mouse.held,
+            pressed,
+            &mut mouse.pressed,
+            events,
+            *event_limit,
+        );
+        for (id, name) in timers.update(dt) {
+            push_event(events, *event_limit, ("timer".to_string(), id as i64, name));
+        }
+    }
+}
+
 impl Default for Draw {
     fn default() -> Self {
         let now = Instant::now();
@@ -1062,7 +1117,9 @@ impl Default for Draw {
             players: Vec::new(),
             audio_extra: AudioExtra::new(),
             timers: support::Timers::new(),
+            auto_click: support::AutoClick::new(),
             events: Vec::new(),
+            event_limit: 256,
             frame: vec![0; 4],
             width: 1,
             height: 1,
@@ -5556,6 +5613,15 @@ fn opaque_bytes(color: [f32; 4]) -> [u8; 4] {
     ]
 }
 
+fn push_event(events: &mut Vec<(String, i64, String)>, limit: usize, event: (String, i64, String)) {
+    if limit > 0 {
+        if events.len() >= limit {
+            events.remove(0);
+        }
+        events.push(event);
+    }
+}
+
 fn effective_alpha(state: &Draw, color: [f32; 4]) -> f32 {
     (color[3].clamp(0.0, 1.0) * state.alpha as f32 / 255.0).clamp(0.0, 1.0)
 }
@@ -9681,7 +9747,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                         Ok(Value::String(lua.create_string(name)?))
                     }
                     Value::String(name) => {
-                        let name = name.to_str()?;
+                        let name = name.to_str()?.to_string();
                         match &name[..] {
                             "fast" => {
                                 draw.gpu_mode = true;
@@ -9938,6 +10004,195 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
     {
         let state = state.clone();
         table.set(
+            "timerPause",
+            lua.create_function(move |_, id: i64| {
+                Ok(state.borrow_mut().timers.pause(id.max(0) as usize))
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "timerResume",
+            lua.create_function(move |_, id: i64| {
+                Ok(state.borrow_mut().timers.resume(id.max(0) as usize))
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "timerRemaining",
+            lua.create_function(move |_, id: i64| {
+                Ok(state
+                    .borrow()
+                    .timers
+                    .get(id.max(0) as usize)
+                    .map(|timer| timer.remaining))
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "timerSet",
+            lua.create_function(move |_, (id, seconds): (i64, f64)| {
+                if !seconds.is_finite() {
+                    return runtime("draw.timerSet: seconds must be finite");
+                }
+                Ok(state
+                    .borrow_mut()
+                    .timers
+                    .set_remaining(id.max(0) as usize, seconds))
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "timerInfo",
+            lua.create_function(move |lua, id: i64| {
+                let draw = state.borrow();
+                let Some(timer) = draw.timers.get(id.max(0) as usize) else {
+                    return Ok(Value::Nil);
+                };
+                let t = lua.create_table()?;
+                t.set("id", timer.id as i64)?;
+                t.set("name", timer.name.as_str())?;
+                t.set("remaining", timer.remaining)?;
+                t.set("interval", timer.interval)?;
+                t.set("repeat", timer.repeat)?;
+                t.set("paused", timer.paused)?;
+                Ok(Value::Table(t))
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "timers",
+            lua.create_function(move |lua, ()| {
+                let out = lua.create_table()?;
+                for id in state.borrow().timers.ids() {
+                    out.raw_push(id as i64)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "timerSpeed",
+            lua.create_function(move |_, scale: Option<f64>| {
+                let mut draw = state.borrow_mut();
+                if let Some(scale) = scale {
+                    draw.timers.set_speed(scale);
+                }
+                Ok(draw.timers.speed)
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "eventLimit",
+            lua.create_function(move |_, limit: Option<i64>| {
+                let mut draw = state.borrow_mut();
+                if let Some(limit) = limit {
+                    draw.event_limit = limit.clamp(0, 4096) as usize;
+                    if draw.event_limit > 0 {
+                        while draw.events.len() > draw.event_limit {
+                            draw.events.remove(0);
+                        }
+                    }
+                }
+                Ok(draw.event_limit as i64)
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "autoClick",
+            lua.create_function(move |_, args: Variadic<Value>| {
+                let args: Vec<Value> = args.into_iter().collect();
+                if args.is_empty() {
+                    return runtime("draw.autoClick expects a button name");
+                }
+                let Some(name) = args[0].as_string() else {
+                    return runtime("draw.autoClick: button name must be a string");
+                };
+                let name = name.to_str()?;
+                let canonical = if name == "*" {
+                    "*".to_string()
+                } else if let Some(mouse) = name.strip_prefix("mouse:") {
+                    match mouse.to_ascii_lowercase().as_str() {
+                        "left" | "middle" | "right" => {
+                            format!("mouse:{}", mouse.to_ascii_lowercase())
+                        }
+                        _ => {
+                            return runtime(
+                                "draw.autoClick: mouse button must be left, middle or right",
+                            );
+                        }
+                    }
+                } else {
+                    key_alias(&name)
+                };
+                let mut draw = state.borrow_mut();
+                match args.get(1) {
+                    None => Ok(if draw.auto_click.config(&canonical).is_some() {
+                        Value::Boolean(true)
+                    } else {
+                        Value::Nil
+                    }),
+                    Some(Value::Nil) | Some(Value::Boolean(false)) => {
+                        draw.auto_click.configure(canonical, None);
+                        Ok(Value::Boolean(false))
+                    }
+                    Some(Value::Boolean(true)) => {
+                        draw.auto_click
+                            .configure(canonical, Some(support::AutoClickConfig::new(0.3, 0.08)));
+                        Ok(Value::Boolean(true))
+                    }
+                    Some(Value::Table(options)) => {
+                        let enabled = options.get::<Option<bool>>("enabled")?.unwrap_or(true);
+                        if !enabled {
+                            draw.auto_click.configure(canonical, None);
+                            return Ok(Value::Boolean(false));
+                        }
+                        let delay = options.get::<Option<f64>>("delay")?.unwrap_or(0.3);
+                        let interval = options.get::<Option<f64>>("interval")?.unwrap_or(0.08);
+                        if !delay.is_finite() || !interval.is_finite() || interval <= 0.0 {
+                            return runtime(
+                                "draw.autoClick: delay and interval must be finite, interval > 0",
+                            );
+                        }
+                        draw.auto_click.configure(
+                            canonical,
+                            Some(support::AutoClickConfig::new(delay, interval)),
+                        );
+                        Ok(Value::Boolean(true))
+                    }
+                    _ => runtime("draw.autoClick options must be boolean or table"),
+                }
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
+            "autoClickClear",
+            lua.create_function(move |_, ()| {
+                state.borrow_mut().auto_click.clear();
+                Ok(true)
+            })?,
+        )?;
+    }
+    {
+        let state = state.clone();
+        table.set(
             "pollEvent",
             lua.create_function(move |lua, ()| {
                 let mut draw = state.borrow_mut();
@@ -9991,9 +10246,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     draw.fps_frames = 0;
                     draw.fps_last = now;
                 }
-                for (id, name) in draw.timers.update(delta as f64) {
-                    draw.events.push(("timer".to_string(), id as i64, name));
-                }
                 draw.rumbles.retain(|(_, until)| *until > now);
                 draw.players.retain(|player| !player.empty());
                 let Some(mut runtime) = draw.runtime.take() else {
@@ -10017,6 +10269,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     }
                     return Ok(false);
                 }
+                draw.update_timers(delta as f64);
                 let mut passes = Vec::new();
                 if draw.postfx.is_empty() {
                     if let Some(name) = draw.active.as_ref()
@@ -10087,6 +10340,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 draw.players.clear();
                 draw.rumbles.clear();
                 draw.timers.clear();
+                draw.auto_click.clear();
                 draw.events.clear();
                 draw.physics.reset();
                 clear_tilemap_body_ids(&mut draw, None);
@@ -15147,7 +15401,7 @@ fn draw(lua: &Lua) -> mlua::Result<Table> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Draw, color_value, create_module, note_frequency, parse_notes};
+    use super::{Draw, color_value, create_module, note_frequency, parse_notes, support};
     use mlua::{Lua, Value};
 
     #[test]
@@ -15198,6 +15452,54 @@ mod tests {
             assert(src:find("in_uv", 1, true))
             assert(src:find("clamp(", 1, true))
             assert(src:find("out_color =", 1, true))
+            "##,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn autoclick_fires_repeat_for_held_button() {
+        let mut draw = Draw::default();
+        draw.auto_click.configure(
+            "space".to_string(),
+            Some(support::AutoClickConfig::new(0.1, 0.05)),
+        );
+        draw.auto_click.configure(
+            "mouse:left".to_string(),
+            Some(support::AutoClickConfig::new(0.1, 0.05)),
+        );
+        draw.held.insert("space".to_string());
+        draw.mouse.held.insert("left".to_string());
+        draw.update_timers(0.15);
+        assert!(draw.pressed.contains("space"));
+        assert!(draw.mouse.pressed.contains("left"));
+        assert_eq!(draw.events.len(), 2);
+        assert!(draw.events.iter().all(|event| event.0 == "autoclick"));
+    }
+
+    #[test]
+    fn timer_controls_and_autoclick_config() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("draw", create_module(&lua)?)?;
+        lua.load(
+            r##"
+            local a = draw.interval(0.1, "a")
+            local b = draw.interval(0.2, "b")
+            assert(#draw.timers() == 2, "two timers")
+            assert(draw.timerInfo(b).name == "b", "info name")
+            assert(draw.timerPause(a), "pause")
+            assert(draw.timerInfo(a).paused == true, "paused flag")
+            assert(draw.timerSpeed(2.0) == 2.0, "speed")
+            assert(draw.timerSet(b, 0.5), "set")
+            assert(math.abs(draw.timerRemaining(b) - 0.5) < 1e-9, "remaining")
+            assert(draw.eventLimit(8) == 8, "event limit")
+            assert(draw.autoClick("space", { delay = 0.2, interval = 0.05 }) == true, "key autoclick")
+            assert(draw.autoClick("mouse:left", true) == true, "mouse autoclick")
+            assert(draw.autoClick("space") == true, "autoclick query")
+            assert(draw.autoClickClear() == true, "autoclick clear")
+            assert(draw.autoClick("space") == nil, "autoclick cleared")
+            assert(draw.timerCancel(a) and draw.timerCancel(b), "cancel")
             "##,
         )
         .exec()?;
