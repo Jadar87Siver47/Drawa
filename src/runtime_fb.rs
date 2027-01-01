@@ -14,11 +14,10 @@ use wgpu::{
     RenderPipelineDescriptor, Sampler, SamplerDescriptor, ShaderModule, ShaderModuleDescriptor,
     ShaderSource, ShaderStages, StoreOp, TexelCopyBufferInfo, TexelCopyBufferLayout,
     TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor, TextureDimension,
-    TextureFormat, TextureUsages, TextureView, TextureViewDescriptor, VertexAttribute,
-    VertexBufferLayout, VertexState, VertexStepMode,
+    TextureFormat, TextureUsages, TextureView, TextureViewDescriptor, VertexState,
 };
 
-use crate::runtime::{MouseState, PostPass, RectInstance};
+use crate::runtime::{MouseState, PostPass};
 use crate::shader::codegen::MAX_TEXTURES;
 
 const VERTEX: &str = r#"
@@ -50,42 +49,6 @@ fn fs(input: In) -> @location(0) vec4f {
     return textureSample(frame, frame_sampler, input.uv);
 }
 "#;
-
-fn batch_shader(width: u32, height: u32) -> String {
-    format!(
-        r#"
-struct Out {{
-    @builtin(position) position: vec4f,
-    @location(0) color: vec4f,
-}};
-
-@vertex
-fn vs(
-    @builtin(vertex_index) vertex: u32,
-    @location(0) rect: vec4f,
-    @location(1) color: vec4f,
-) -> Out {{
-    let corners = array<vec2f, 6>(
-        vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
-        vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0),
-    );
-    let point = rect.xy + corners[vertex] * rect.zw;
-    let size = vec2f({:?}, {:?});
-    var out: Out;
-    out.position = vec4f(point.x / size.x * 2.0 - 1.0, point.y / size.y * 2.0 - 1.0, 0.0, 1.0);
-    out.color = color;
-    return out;
-}}
-
-@fragment
-fn fs(input: Out) -> @location(0) vec4f {{
-    return input.color;
-}}
-"#,
-        width.max(1) as f32,
-        height.max(1) as f32,
-    )
-}
 
 struct PostPipeline {
     source: String,
@@ -119,8 +82,6 @@ pub struct Runtime {
     blit_pipeline: RenderPipeline,
     blit_bind_group: BindGroup,
     blit_post_bind_groups: [BindGroup; 2],
-    batch_buffer: Buffer,
-    batch_frame_pipeline: RenderPipeline,
     post_layout: BindGroupLayout,
     post_pipelines: HashMap<String, PostPipeline>,
     fb: File,
@@ -378,61 +339,6 @@ impl Runtime {
                 ],
             })
         });
-        let batch_shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("batch shader"),
-            source: ShaderSource::Wgsl(batch_shader(frame_width, frame_height).into()),
-        });
-        let batch_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("batch pipeline layout"),
-            bind_group_layouts: &[],
-            immediate_size: 0,
-        });
-        let batch_frame_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("batch"),
-            layout: Some(&batch_layout),
-            vertex: VertexState {
-                module: &batch_shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(VertexBufferLayout {
-                    array_stride: std::mem::size_of::<RectInstance>() as u64,
-                    step_mode: VertexStepMode::Instance,
-                    attributes: &[
-                        VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: 16,
-                            shader_location: 1,
-                        },
-                    ],
-                })],
-            },
-            fragment: Some(FragmentState {
-                module: &batch_shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(ColorTargetState {
-                    format: TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            primitive: PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let batch_buffer = device.create_buffer(&BufferDescriptor {
-            label: Some("batch buffer"),
-            size: (crate::runtime::BATCH_CAPACITY * std::mem::size_of::<RectInstance>()) as u64,
-            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let post_layout = post_layout(&device);
 
         let readback_stride = align_up(fb_width * 4, 256);
@@ -470,8 +376,6 @@ impl Runtime {
             blit_pipeline,
             blit_bind_group,
             blit_post_bind_groups,
-            batch_buffer,
-            batch_frame_pipeline,
             post_layout,
             post_pipelines: HashMap::new(),
             fb,
@@ -524,75 +428,7 @@ impl Runtime {
         passes: &[PostPass<'_>],
         time: f32,
         delta: f32,
-        batch: Option<(&[RectInstance], [f32; 4])>,
     ) -> Result<(), String> {
-        let mut frame_from_batch = false;
-        if let Some((rects, clear)) = batch {
-            if !rects.is_empty() {
-                self.queue
-                    .write_buffer(&self.batch_buffer, 0, bytemuck::cast_slice(rects));
-            }
-            let mut encoder = self
-                .device
-                .create_command_encoder(&CommandEncoderDescriptor::default());
-            {
-                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                    label: None,
-                    color_attachments: &[Some(RenderPassColorAttachment {
-                        view: &self.frame_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: LoadOp::Clear(Color {
-                                r: clear[0] as f64,
-                                g: clear[1] as f64,
-                                b: clear[2] as f64,
-                                a: clear[3] as f64,
-                            }),
-                            store: StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                if !rects.is_empty() {
-                    pass.set_pipeline(&self.batch_frame_pipeline);
-                    pass.set_vertex_buffer(0, self.batch_buffer.slice(..));
-                    pass.draw(0..6, 0..rects.len() as u32);
-                }
-            }
-            self.queue.submit(Some(encoder.finish()));
-            frame_from_batch = true;
-        }
-        if !frame_from_batch {
-            let width = self.frame_width as usize;
-            let height = self.frame_height as usize;
-            if pixels.len() < width * height * 4 {
-                return Err("frame buffer too small".into());
-            }
-            self.queue.write_texture(
-                TexelCopyTextureInfo {
-                    texture: &self.frame,
-                    mip_level: 0,
-                    origin: Origin3d::ZERO,
-                    aspect: TextureAspect::All,
-                },
-                bytemuck::cast_slice(&pixels[..width * height * 4]),
-                TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width as u32 * 4),
-                    rows_per_image: Some(self.frame_height),
-                },
-                Extent3d {
-                    width: self.frame_width,
-                    height: self.frame_height,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-
         let mut globals = [0.0f32; 8];
         globals[0] = self.fb_width as f32;
         globals[1] = self.fb_height as f32;

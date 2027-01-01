@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytemuck::{Pod, Zeroable};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use wgpu::naga::ShaderStage;
 use wgpu::{
@@ -16,7 +15,7 @@ use wgpu::{
     StoreOp, Surface, SurfaceColorSpace, SurfaceConfiguration, SurfaceTargetUnsafe,
     TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor,
     TextureDimension, TextureFormat, TextureUsages, TextureView, TextureViewDescriptor,
-    VertexAttribute, VertexBufferLayout, VertexState, VertexStepMode,
+    VertexState,
 };
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Event, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -63,51 +62,6 @@ fn fs(input: In) -> @location(0) vec4f {
     return textureSample(frame, frame_sampler, input.uv);
 }
 "#;
-
-fn batch_shader(width: u32, height: u32) -> String {
-    format!(
-        r#"
-struct Out {{
-    @builtin(position) position: vec4f,
-    @location(0) color: vec4f,
-}};
-
-@vertex
-fn vs(
-    @builtin(vertex_index) vertex: u32,
-    @location(0) rect: vec4f,
-    @location(1) color: vec4f,
-) -> Out {{
-    let corners = array<vec2f, 6>(
-        vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
-        vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0),
-    );
-    let point = rect.xy + corners[vertex] * rect.zw;
-    let size = vec2f({:?}, {:?});
-    var out: Out;
-    out.position = vec4f(point.x / size.x * 2.0 - 1.0, point.y / size.y * 2.0 - 1.0, 0.0, 1.0);
-    out.color = color;
-    return out;
-}}
-
-@fragment
-fn fs(input: Out) -> @location(0) vec4f {{
-    return input.color;
-}}
-"#,
-        width.max(1) as f32,
-        height.max(1) as f32,
-    )
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct RectInstance {
-    pub rect: [f32; 4],
-    pub color: [f32; 4],
-}
-
-pub const BATCH_CAPACITY: usize = 16384;
 
 fn dirty_rects(
     uploaded: &[u8],
@@ -276,54 +230,6 @@ fn create_blit_bind_group(
     })
 }
 
-fn create_batch_pipeline(
-    device: &Device,
-    layout: &wgpu::PipelineLayout,
-    shader: &ShaderModule,
-    format: TextureFormat,
-) -> RenderPipeline {
-    device.create_render_pipeline(&RenderPipelineDescriptor {
-        label: Some("batch"),
-        layout: Some(layout),
-        vertex: VertexState {
-            module: shader,
-            entry_point: Some("vs"),
-            compilation_options: Default::default(),
-            buffers: &[Some(VertexBufferLayout {
-                array_stride: std::mem::size_of::<RectInstance>() as u64,
-                step_mode: VertexStepMode::Instance,
-                attributes: &[
-                    VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x4,
-                        offset: 0,
-                        shader_location: 0,
-                    },
-                    VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x4,
-                        offset: 16,
-                        shader_location: 1,
-                    },
-                ],
-            })],
-        },
-        fragment: Some(FragmentState {
-            module: shader,
-            entry_point: Some("fs"),
-            compilation_options: Default::default(),
-            targets: &[Some(ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: ColorWrites::ALL,
-            })],
-        }),
-        primitive: PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
 pub fn cursor_name(name: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
         "default" | "arrow" => Some("default"),
@@ -384,9 +290,6 @@ pub struct Runtime {
     blit_layout: BindGroupLayout,
     blit_bind_group: BindGroup,
     blit_post_bind_groups: [BindGroup; 2],
-    batch_buffer: Buffer,
-    batch_pipeline: RenderPipeline,
-    batch_frame_pipeline: RenderPipeline,
     vsync_supported: bool,
     no_vsync_supported: bool,
     fallback_mode: PresentMode,
@@ -648,65 +551,6 @@ impl Runtime {
                 ],
             })
         });
-        let batch_shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("batch shader"),
-            source: ShaderSource::Wgsl(batch_shader(frame_width, frame_height).into()),
-        });
-        let batch_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("batch pipeline layout"),
-            bind_group_layouts: &[],
-            immediate_size: 0,
-        });
-        let create_batch_pipeline = |format: TextureFormat| {
-            device.create_render_pipeline(&RenderPipelineDescriptor {
-                label: Some("batch"),
-                layout: Some(&batch_layout),
-                vertex: VertexState {
-                    module: &batch_shader,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(VertexBufferLayout {
-                        array_stride: std::mem::size_of::<RectInstance>() as u64,
-                        step_mode: VertexStepMode::Instance,
-                        attributes: &[
-                            VertexAttribute {
-                                format: wgpu::VertexFormat::Float32x4,
-                                offset: 0,
-                                shader_location: 0,
-                            },
-                            VertexAttribute {
-                                format: wgpu::VertexFormat::Float32x4,
-                                offset: 16,
-                                shader_location: 1,
-                            },
-                        ],
-                    })],
-                },
-                fragment: Some(FragmentState {
-                    module: &batch_shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: ColorWrites::ALL,
-                    })],
-                }),
-                primitive: PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let batch_pipeline = create_batch_pipeline(format);
-        let batch_frame_pipeline = create_batch_pipeline(TextureFormat::Rgba8Unorm);
-        let batch_buffer = device.create_buffer(&BufferDescriptor {
-            label: Some("batch buffer"),
-            size: (BATCH_CAPACITY * std::mem::size_of::<RectInstance>()) as u64,
-            usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let post_layout = post_layout(&device);
 
         Ok(Self {
@@ -734,9 +578,6 @@ impl Runtime {
             blit_layout,
             blit_bind_group,
             blit_post_bind_groups,
-            batch_buffer,
-            batch_pipeline,
-            batch_frame_pipeline,
             vsync_supported,
             no_vsync_supported,
             fallback_mode,
@@ -814,29 +655,6 @@ impl Runtime {
         self.blit_post_bind_groups = [&self.post_a_view, &self.post_b_view].map(|view| {
             create_blit_bind_group(&self.device, &self.blit_layout, view, &self.nearest)
         });
-        let batch_shader = self.device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("batch shader"),
-            source: ShaderSource::Wgsl(batch_shader(width, height).into()),
-        });
-        let batch_layout = self
-            .device
-            .create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: Some("batch pipeline layout"),
-                bind_group_layouts: &[],
-                immediate_size: 0,
-            });
-        self.batch_pipeline = create_batch_pipeline(
-            &self.device,
-            &batch_layout,
-            &batch_shader,
-            self.config.format,
-        );
-        self.batch_frame_pipeline = create_batch_pipeline(
-            &self.device,
-            &batch_layout,
-            &batch_shader,
-            TextureFormat::Rgba8Unorm,
-        );
         self.post_pipelines.clear();
         Ok(())
     }
@@ -979,7 +797,6 @@ impl Runtime {
         passes: &[PostPass<'_>],
         time: f32,
         delta: f32,
-        batch: Option<(&[RectInstance], [f32; 4])>,
     ) -> Result<(), String> {
         let size = self.window.inner_size();
         let surface_width = size.width.max(1);
@@ -989,159 +806,65 @@ impl Runtime {
             self.config.height = surface_height;
             self.surface.configure(&self.device, &self.config);
         }
-        let mut frame_from_batch = false;
-        if let Some((rects, clear)) = batch {
-            if !rects.is_empty() {
-                self.queue
-                    .write_buffer(&self.batch_buffer, 0, bytemuck::cast_slice(rects));
-            }
-            if passes.is_empty() {
-                let surface_texture = match self.surface.get_current_texture() {
-                    CurrentSurfaceTexture::Success(texture)
-                    | CurrentSurfaceTexture::Suboptimal(texture) => texture,
-                    CurrentSurfaceTexture::Timeout
-                    | CurrentSurfaceTexture::Occluded
-                    | CurrentSurfaceTexture::Outdated
-                    | CurrentSurfaceTexture::Lost
-                    | CurrentSurfaceTexture::Validation => {
-                        self.surface.configure(&self.device, &self.config);
-                        return Ok(());
-                    }
-                };
-                let view = surface_texture
-                    .texture
-                    .create_view(&TextureViewDescriptor::default());
-                let mut encoder = self
-                    .device
-                    .create_command_encoder(&CommandEncoderDescriptor::default());
-                {
-                    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                        label: None,
-                        color_attachments: &[Some(RenderPassColorAttachment {
-                            view: &view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: LoadOp::Clear(Color {
-                                    r: clear[0] as f64,
-                                    g: clear[1] as f64,
-                                    b: clear[2] as f64,
-                                    a: clear[3] as f64,
-                                }),
-                                store: StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    if !rects.is_empty() {
-                        pass.set_pipeline(&self.batch_pipeline);
-                        pass.set_vertex_buffer(0, self.batch_buffer.slice(..));
-                        pass.draw(0..6, 0..rects.len() as u32);
-                    }
-                }
-                self.queue.submit(Some(encoder.finish()));
-                self.queue.present(surface_texture);
-                return Ok(());
-            }
-            let mut encoder = self
-                .device
-                .create_command_encoder(&CommandEncoderDescriptor::default());
-            {
-                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                    label: None,
-                    color_attachments: &[Some(RenderPassColorAttachment {
-                        view: &self.frame_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: LoadOp::Clear(Color {
-                                r: clear[0] as f64,
-                                g: clear[1] as f64,
-                                b: clear[2] as f64,
-                                a: clear[3] as f64,
-                            }),
-                            store: StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                if !rects.is_empty() {
-                    pass.set_pipeline(&self.batch_frame_pipeline);
-                    pass.set_vertex_buffer(0, self.batch_buffer.slice(..));
-                    pass.draw(0..6, 0..rects.len() as u32);
-                }
-            }
-            self.queue.submit(Some(encoder.finish()));
-            frame_from_batch = true;
+        let width = self.frame_width as usize;
+        let height = self.frame_height as usize;
+        let row_bytes = width * 4;
+        if pixels.len() < row_bytes * height {
+            return Err("frame buffer too small".into());
         }
-        if !frame_from_batch {
-            let width = self.frame_width as usize;
-            let height = self.frame_height as usize;
-            let row_bytes = width * 4;
-            if pixels.len() < row_bytes * height {
-                return Err("frame buffer too small".into());
-            }
-            let rects = dirty_rects(
-                &self.uploaded,
-                &pixels[..row_bytes * height],
-                width,
-                height,
-                row_bytes,
+        let rects = dirty_rects(
+            &self.uploaded,
+            &pixels[..row_bytes * height],
+            width,
+            height,
+            row_bytes,
+        );
+        for (x0, y0, x1, y1) in rects {
+            let rect_width = x1 - x0 + 1;
+            let rect_rows = y1 - y0 + 1;
+            let data: &[u8] = if rect_width == width {
+                &pixels[y0 * row_bytes..(y1 + 1) * row_bytes]
+            } else {
+                let row_len = rect_width * 4;
+                if self.upload_scratch.len() < row_len * rect_rows {
+                    self.upload_scratch.resize(row_len * rect_rows, 0);
+                }
+                for row in 0..rect_rows {
+                    let src = (y0 + row) * row_bytes + x0 * 4;
+                    self.upload_scratch[row * row_len..(row + 1) * row_len]
+                        .copy_from_slice(&pixels[src..src + row_len]);
+                }
+                &self.upload_scratch[..row_len * rect_rows]
+            };
+            self.queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture: &self.frame,
+                    mip_level: 0,
+                    origin: Origin3d {
+                        x: x0 as u32,
+                        y: y0 as u32,
+                        z: 0,
+                    },
+                    aspect: TextureAspect::All,
+                },
+                data,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(rect_width as u32 * 4),
+                    rows_per_image: Some(rect_rows as u32),
+                },
+                Extent3d {
+                    width: rect_width as u32,
+                    height: rect_rows as u32,
+                    depth_or_array_layers: 1,
+                },
             );
-            for (x0, y0, x1, y1) in rects {
-                let rect_width = x1 - x0 + 1;
-                let rect_rows = y1 - y0 + 1;
-                let data: &[u8] = if rect_width == width {
-                    &pixels[y0 * row_bytes..(y1 + 1) * row_bytes]
-                } else {
-                    let row_len = rect_width * 4;
-                    if self.upload_scratch.len() < row_len * rect_rows {
-                        self.upload_scratch.resize(row_len * rect_rows, 0);
-                    }
-                    for row in 0..rect_rows {
-                        let src = (y0 + row) * row_bytes + x0 * 4;
-                        self.upload_scratch[row * row_len..(row + 1) * row_len]
-                            .copy_from_slice(&pixels[src..src + row_len]);
-                    }
-                    &self.upload_scratch[..row_len * rect_rows]
-                };
-                self.queue.write_texture(
-                    TexelCopyTextureInfo {
-                        texture: &self.frame,
-                        mip_level: 0,
-                        origin: Origin3d {
-                            x: x0 as u32,
-                            y: y0 as u32,
-                            z: 0,
-                        },
-                        aspect: TextureAspect::All,
-                    },
-                    data,
-                    TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(rect_width as u32 * 4),
-                        rows_per_image: Some(rect_rows as u32),
-                    },
-                    Extent3d {
-                        width: rect_width as u32,
-                        height: rect_rows as u32,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                for y in y0..=y1 {
-                    let start = y * row_bytes + x0 * 4;
-                    self.uploaded[start..start + rect_width * 4]
-                        .copy_from_slice(&pixels[start..start + rect_width * 4]);
-                }
+            for y in y0..=y1 {
+                let start = y * row_bytes + x0 * 4;
+                self.uploaded[start..start + rect_width * 4]
+                    .copy_from_slice(&pixels[start..start + rect_width * 4]);
             }
         }
-
         let mut globals = [0.0f32; 8];
         globals[0] = self.config.width as f32;
         globals[1] = self.config.height as f32;

@@ -181,17 +181,6 @@ draw.resizable(false)            -- окно фиксированного раз
 draw.vsync(true)
 ```
 
-### `draw.mode([name]) -> string | boolean`
-
-Выбирает режим рендера: `"compatible"` (пиксельный, точный) или `"fast"` (быстрый GPU-батч
-простых заливок). Без аргумента возвращает текущий режим.
-
-```lua
-draw.mode("fast")                -- ускорить рисование многих простых фигур
-local current = draw.mode()
-print("Режим:", current)
-```
-
 ### `draw.cursor([name]) -> string`
 
 Меняет вид курсора мыши: `"default"`, `"crosshair"`, `"hand"`, `"none"` и др. Без аргумента
@@ -2649,7 +2638,6 @@ print(draw.help("physics"))          -- справка по модулю
 | `draw.line.triangle` | [перейти →](#drawlinetrianglex1-y1-x2-y2-x3-y3-color-linewidth) |
 | `draw.listDir` | [перейти →](#drawlistdirpath---table) |
 | `draw.massive` | [перейти →](#drawmassivename--object----massive) |
-| `draw.mode` | [перейти →](#drawmodename---string--boolean) |
 | `draw.mouse` | [перейти →](#drawmouse---dx-dy) |
 | `draw.mousebutton` | [перейти →](#drawmousebutton---string--nil) |
 | `draw.mouseposition` | [перейти →](#drawmousepositionaxis---x-y--number) |

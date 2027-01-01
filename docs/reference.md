@@ -113,7 +113,6 @@ Drawa — это не отдельная программа и не движок
 ## Возможности
 
 - Оконный рендеринг через `winit` + `wgpu`: пиксели, линии, заливки, текст, спрайты и canvas.
-- Два режима вывода: `compatible` (пиксельный framebuffer) и `fast` (GPU-батч простых заливок).
 - Оптимизация вывода: быстрая заливка `draw.clear` и загрузка в GPU только изменённых областей кадра.
 - Цветовая палитра, глобальная прозрачность, камера, анимации, tilemap, частицы и tween.
 - Ввод с клавиатуры, мыши и геймпада; Unicode-ввод и IME; изменение размера окна, fullscreen,
@@ -193,7 +192,7 @@ cargo fmt --check
 По умолчанию используется оконный backend. Сборка с `cargo build --release --features framebuffer`
 вместо него включает Linux framebuffer backend. Это отдельный вариант для устройств с доступом
 на запись к `/dev/fb0`: он поддерживает 16-битный RGB565 и использует OpenGL backend `wgpu`.
-Его не следует путать с режимами рендеринга `draw.mode("fast")` и `draw.mode("compatible")`.
+Он использует тот же пиксельный буфер кадра, что и оконный backend.
 
 В этом backend нет обычной обработки событий окна для клавиатуры и мыши, `draw.resize` не
 поддерживается, а заголовок, fullscreen, курсор и vsync не управляют окном. Поэтому
@@ -488,7 +487,6 @@ draw.fullscreen(false)
 | `draw.resizable([enabled])` | boolean | Разрешает/запрещает ручное изменение размера. |
 | `draw.cursor([name])` | string | `default`, `crosshair`, `pointer`, `text`, `move`, `wait`, `progress`, `notAllowed`, `grab`, `grabbing`, `none`. Алиасы: `arrow`, `hand`, `not-allowed`. |
 | `draw.vsync([enabled])` | boolean | Вертикальная синхронизация. |
-| `draw.mode([name])` | string или boolean | Без аргумента возвращает режим; при установке возвращает `true`. `fast` — GPU-батч незавершённых `draw.rect`/`draw.square`; `compatible` — пиксельный рендер с загрузкой только изменённых областей. Сложные примитивы автоматически переключают режим в `compatible`. |
 | `draw.alpha([0..255])` | number | Глобальная прозрачность; возвращает предыдущее значение. |
 | `draw.pixel(x, y, color)` | boolean | Один пиксель текущей цели. |
 | `draw.getpixel(x, y)` | `r, g, b, a` или `nil` | Компоненты `0..255`; `nil` за границами текущей цели. |

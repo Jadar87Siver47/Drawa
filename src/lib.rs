@@ -34,7 +34,7 @@ use crate::physics::{
 };
 #[cfg(not(feature = "framebuffer"))]
 use crate::runtime::Runtime;
-use crate::runtime::{BATCH_CAPACITY, MouseState, PostPass, RectInstance};
+use crate::runtime::{MouseState, PostPass};
 #[cfg(feature = "framebuffer")]
 use crate::runtime_fb::Runtime;
 use crate::shader::dsl::{ShaderSpec, compile_shader};
@@ -62,7 +62,6 @@ const SOFT_SPEC: &str = r##"
 
 const HELP: &[(&str, &str)] = &[
     ("open", "draw.open(width, height) -> boolean"),
-    ("mode", "draw.mode([name]) -> string | boolean"),
     ("vsync", "draw.vsync([enabled]) -> boolean"),
     ("present", "draw.present() -> boolean"),
     ("close", "draw.close()"),
@@ -338,7 +337,6 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
         "Окно и кадр",
         &[
             "open",
-            "mode",
             "vsync",
             "present",
             "close",
@@ -933,9 +931,6 @@ struct Draw {
     frame: Vec<u8>,
     width: usize,
     height: usize,
-    gpu_mode: bool,
-    gpu_batch: Vec<RectInstance>,
-    gpu_clear: [f32; 4],
     vsync: bool,
     runtime: Option<Runtime>,
     held: HashSet<String>,
@@ -1021,9 +1016,6 @@ impl Draw {
             frame: self.frame.clone(),
             width: self.width,
             height: self.height,
-            gpu_mode: false,
-            gpu_batch: Vec::new(),
-            gpu_clear: self.gpu_clear,
             vsync: self.vsync,
             runtime: None,
             held: HashSet::new(),
@@ -1123,9 +1115,6 @@ impl Default for Draw {
             frame: vec![0; 4],
             width: 1,
             height: 1,
-            gpu_mode: false,
-            gpu_batch: Vec::new(),
-            gpu_clear: [0.0, 0.0, 0.0, 1.0],
             vsync: true,
             runtime: None,
             held: HashSet::new(),
@@ -1607,7 +1596,6 @@ impl UserData for BodyHandle {
                 Some(value) if !matches!(value, Value::Nil) => Some(color_value(&draw, value)?),
                 _ => None,
             };
-            disable_fast_mode(&mut draw);
             draw_physics_body(&mut draw, &body, default_color);
             Ok(true)
         });
@@ -2881,7 +2869,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
             primitive_sprite(&draw, object)?
         };
         let mut draw = state.borrow_mut();
-        disable_fast_mode(&mut draw);
         draw_sprite_advanced(&mut draw, &spec)?;
         return Ok(());
     }
@@ -2898,20 +2885,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 5)?
             };
             let mut draw = state.borrow_mut();
-            if draw.gpu_mode && angle % 360.0 == 0.0 && draw.gpu_batch.len() < BATCH_CAPACITY {
-                let alpha = effective_alpha(&draw, color);
-                draw.gpu_batch.push(RectInstance {
-                    rect: [
-                        x.min(x + width) as f32,
-                        y.min(y + height) as f32,
-                        (width.abs() + 1.0) as f32,
-                        (height.abs() + 1.0) as f32,
-                    ],
-                    color: [color[0], color[1], color[2], alpha],
-                });
-                return Ok(());
-            }
-            disable_fast_mode(&mut draw);
             fill_rotated_rect(
                 &mut draw,
                 x + width * 0.5,
@@ -2934,7 +2907,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 4)?
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             fill_circle(&mut draw, x, y, radius, color);
         }
         "fill.ellipse" => {
@@ -2950,7 +2922,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 5)?
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             fill_ellipse(&mut draw, x, y, rx as i32, ry as i32, None, color);
         }
         "fill.triangle" => {
@@ -2959,7 +2930,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 7)?
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             fill_triangle(
                 &mut draw,
                 primitive_number(&args, 1, "x1")? as i32,
@@ -2978,7 +2948,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 2)?
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             fill_polygon(&mut draw, &points, color);
         }
         "fill.roundRect" => {
@@ -2996,7 +2965,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 6)?
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             fill_round_rect(&mut draw, x, y, width, height, radius, angle, 0, color);
         }
         "fill.gradient" => {
@@ -3020,7 +2988,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 ]
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             let center_x = x as f64 + width as f64 * 0.5;
             let center_y = y as f64 + height as f64 * 0.5;
             let max_radius = (center_x.powi(2) + center_y.powi(2)).sqrt().max(1.0);
@@ -3058,7 +3025,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 5)?
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             draw_thick_line(
                 &mut draw,
                 primitive_number(&args, 1, "x1")? as i32,
@@ -3081,7 +3047,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 5)?
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             stroke_rect_shape(&mut draw, x, y, width, height, angle, line_width, color);
         }
         "line.circle" => {
@@ -3097,7 +3062,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 4)?
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             draw_circle_shape(
                 &mut draw,
                 x,
@@ -3121,7 +3085,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 5)?
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             let inner = if line_width >= rx || line_width >= ry {
                 None
             } else {
@@ -3150,7 +3113,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 ),
             ];
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             for index in 0..3 {
                 let a = points[index];
                 let b = points[(index + 1) % 3];
@@ -3167,7 +3129,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 2)?
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             for index in 0..points.len() {
                 let a = points[index];
                 let b = points[(index + 1) % points.len()];
@@ -3192,7 +3153,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 6)?
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             fill_round_rect(
                 &mut draw, x, y, width, height, radius, angle, line_width, color,
             );
@@ -3212,7 +3172,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 6)?
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             stroke_arc(
                 &mut draw,
                 x,
@@ -3243,7 +3202,6 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                     .map(|text| text.to_owned())
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             if let Some(font) = font {
                 draw_bitmap_text(&mut draw, x, y, &text, &font, color);
             } else {
@@ -5659,13 +5617,6 @@ fn fill_opaque_rect(
     }
 }
 
-fn disable_fast_mode(state: &mut Draw) {
-    if state.gpu_mode {
-        state.gpu_mode = false;
-        state.gpu_batch.clear();
-    }
-}
-
 fn put_pixel(state: &mut Draw, x: i32, y: i32, color: [f32; 4]) {
     if x < 0 || y < 0 || x as usize >= state.width || y as usize >= state.height {
         return;
@@ -6268,7 +6219,6 @@ fn draw_physics_arcs(state: &mut Draw, color: [f32; 4]) {
     if arcs.is_empty() {
         return;
     }
-    disable_fast_mode(state);
     for arc in arcs {
         let x1 = physics::round_half_away(arc.x1) as i32;
         let y1 = physics::round_half_away(arc.y1) as i32;
@@ -6283,7 +6233,6 @@ fn draw_soft_bodies(state: &mut Draw, default_color: Option<[f32; 4]>) {
     if entries.is_empty() {
         return;
     }
-    disable_fast_mode(state);
     for entry in entries {
         let Some(body) = state.physics.soft_body(entry.id) else {
             continue;
@@ -6494,7 +6443,6 @@ fn draw_physics_particles(state: &mut Draw, default_color: Option<[f32; 4]>) {
         state.physics.particle_systems = systems;
         return;
     }
-    disable_fast_mode(state);
     for system in &systems {
         if !system.used || system.particles.is_empty() {
             continue;
@@ -6646,7 +6594,6 @@ fn draw_physics_effects(state: &mut Draw) {
         state.physics.effects = effects;
         return;
     }
-    disable_fast_mode(state);
     for effect in &effects {
         let progress = (effect.age / effect.duration.max(1e-6)).clamp(0.0, 1.0);
         let alpha = effect.color[3] as f32 * (1.0 - progress) as f32;
@@ -6684,7 +6631,6 @@ fn draw_physics_effects(state: &mut Draw) {
 }
 
 fn draw_physics_debug(state: &mut Draw, velocities: bool, grid: bool, heat: bool) {
-    disable_fast_mode(state);
     if grid {
         let cell = 32.0;
         let width = state.width as f64;
@@ -8904,7 +8850,6 @@ fn draw_object(
                 color_value(&draw, color_spec)?
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             draw_circle_shape(&mut draw, x, y, radius, fill, color)?;
         }
         "sprite" => {
@@ -8966,7 +8911,6 @@ fn draw_object(
                 pivot_y,
             };
             let mut draw = state.borrow_mut();
-            disable_fast_mode(&mut draw);
             draw_sprite_advanced(&mut draw, &spec)?;
         }
         "line" | "ellipse" | "square" | "roundrect" | "gradient" | "triangle" | "polygon"
@@ -9377,7 +9321,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     pivot_y,
                 };
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 draw_sprite_advanced(&mut draw, &spec)?;
                 Ok(Value::Boolean(true))
             })?,
@@ -9419,7 +9362,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     color_value(&draw, args[3].clone())?
                 };
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 draw_circle_shape(&mut draw, x, y, radius, fill, color)?;
                 Ok(Value::Boolean(true))
             })?,
@@ -9483,7 +9425,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     return runtime("draw.triangle: fill must be non-negative");
                 }
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 if fill == 0 {
                     draw_line(&mut draw, x0, y0, x1, y1, color);
                     draw_line(&mut draw, x1, y1, x2, y2, color);
@@ -9538,7 +9479,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 let ry = ry as i32;
                 let fill = fill as i32;
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 if fill >= limit as i32 {
                     fill_ellipse(&mut draw, x, y, rx, ry, None, color);
                 } else {
@@ -9594,7 +9534,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     .unwrap_or(0);
                 let angle = args.get(7).and_then(number_f64).unwrap_or(0.0);
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 fill_round_rect(&mut draw, x, y, width, height, radius, angle, fill, color);
                 Ok(Value::Boolean(true))
             })?,
@@ -9626,7 +9565,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     return runtime("draw.polygon: fill must be non-negative");
                 }
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 if fill == 0 {
                     for index in 0..points.len() {
                         let a = points[index];
@@ -9683,7 +9621,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     .unwrap_or(1)
                     .max(1) as i32;
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 stroke_arc(
                     &mut draw,
                     x,
@@ -9721,7 +9658,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     draw.cursor.clone(),
                     draw.ime,
                 );
-                draw.gpu_batch.clear();
                 draw.runtime = Some(runtime);
                 if let Some(runtime) = draw.runtime.as_mut() {
                     runtime.set_vsync(vsync);
@@ -9731,38 +9667,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     runtime.set_cursor(&cursor).map_err(Error::RuntimeError)?;
                 }
                 Ok(true)
-            })?,
-        )?;
-    }
-
-    {
-        let state = state.clone();
-        table.set(
-            "mode",
-            lua.create_function(move |lua, value: Value| {
-                let mut draw = state.borrow_mut();
-                match value {
-                    Value::Nil => {
-                        let name = if draw.gpu_mode { "fast" } else { "compatible" };
-                        Ok(Value::String(lua.create_string(name)?))
-                    }
-                    Value::String(name) => {
-                        let name = name.to_str()?.to_string();
-                        match &name[..] {
-                            "fast" => {
-                                draw.gpu_mode = true;
-                                draw.gpu_batch.clear();
-                                Ok(Value::Boolean(true))
-                            }
-                            "compatible" => {
-                                disable_fast_mode(&mut draw);
-                                Ok(Value::Boolean(true))
-                            }
-                            _ => runtime("draw.mode expects fast or compatible"),
-                        }
-                    }
-                    _ => runtime("draw.mode expects [name]"),
-                }
             })?,
         )?;
     }
@@ -10298,12 +10202,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 let show_overlay = draw.perf_overlay;
                 let perf_stats = draw.physics.stats();
                 let perf_limits = draw.physics.limits();
-                let use_batch = draw.gpu_mode && draw.gpu_batch.len() <= BATCH_CAPACITY;
-                let batch = if use_batch {
-                    Some((draw.gpu_batch.as_slice(), draw.gpu_clear))
-                } else {
-                    None
-                };
                 let overlay_frame = if show_overlay {
                     let mut overlay = draw.clone_for_overlay(perf_stats, perf_limits);
                     draw_perf_overlay(&mut overlay);
@@ -10312,8 +10210,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     None
                 };
                 let frame = overlay_frame.as_deref().unwrap_or(&draw.frame);
-                let result = runtime.render(frame, &passes, elapsed, delta, batch);
-                draw.gpu_batch.clear();
+                let result = runtime.render(frame, &passes, elapsed, delta);
                 draw.runtime = Some(runtime);
                 result.map_err(Error::RuntimeError)?;
                 if let Some(terminal) = draw.terminal.as_mut()
@@ -10982,7 +10879,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 };
                 let bodies = state.borrow().physics.bodies.clone();
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 for body in bodies.iter().filter(|body| body.used) {
                     let color = if body.has_color {
                         match draw.palette.get(&body.color).copied() {
@@ -11410,14 +11306,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     (color[2].clamp(0.0, 1.0) * 255.0) as u8,
                     (alpha.clamp(0.0, 1.0) * 255.0) as u8,
                 ];
-                if draw.gpu_mode {
-                    draw.gpu_clear = [
-                        color[0].clamp(0.0, 1.0),
-                        color[1].clamp(0.0, 1.0),
-                        color[2].clamp(0.0, 1.0),
-                        color[3].clamp(0.0, 1.0) * alpha,
-                    ];
-                }
                 for pixel in draw.frame.as_chunks_mut::<4>().0 {
                     pixel.copy_from_slice(&rgba);
                 }
@@ -11436,7 +11324,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     color_value(&draw, value)?
                 };
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 put_pixel(&mut draw, x as i32, y as i32, color);
                 Ok(true)
             })?,
@@ -11530,7 +11417,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 draw.width = width as usize;
                 draw.height = height as usize;
                 draw.frame = vec![0; frame_len];
-                draw.gpu_batch.clear();
                 Ok(true)
             })?,
         )?;
@@ -11787,26 +11673,7 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     .unwrap_or(0);
                 let angle = args.get(6).and_then(number_f64).unwrap_or(0.0);
                 let mut draw = state.borrow_mut();
-                if fill != 0 {
-                    disable_fast_mode(&mut draw);
-                }
                 if fill == 0 {
-                    if draw.gpu_mode {
-                        if angle % 360.0 == 0.0 && draw.gpu_batch.len() < BATCH_CAPACITY {
-                            let alpha = effective_alpha(&draw, color);
-                            draw.gpu_batch.push(RectInstance {
-                                rect: [
-                                    x.min(x + width) as f32,
-                                    y.min(y + height) as f32,
-                                    (width.abs() + 1.0) as f32,
-                                    (height.abs() + 1.0) as f32,
-                                ],
-                                color: [color[0], color[1], color[2], alpha],
-                            });
-                            return Ok(Value::Boolean(true));
-                        }
-                        disable_fast_mode(&mut draw);
-                    }
                     fill_rotated_rect(
                         &mut draw,
                         x + width * 0.5,
@@ -11904,7 +11771,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     .unwrap_or(1)
                     .max(1);
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 for offset in 0..width {
                     let offset = offset as i32;
                     draw_line(&mut draw, x0, y0 + offset, x1, y1 + offset, color);
@@ -11948,7 +11814,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     .unwrap_or_else(|| "vertical".to_string())
                     .to_ascii_lowercase();
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 let center_x = x as f64 + width as f64 * 0.5;
                 let center_y = y as f64 + height as f64 * 0.5;
                 let max_radius = (center_x.powi(2) + center_y.powi(2)).sqrt().max(1.0);
@@ -12006,7 +11871,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     }
                 };
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 let font = args
                     .get(3)
                     .and_then(|value| value.as_string())
@@ -12230,7 +12094,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
             lua.create_function(move |_, id: Option<i64>| {
                 let id = id.unwrap_or(0).max(0) as usize;
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 Ok(select_canvas(&mut draw, id)? as i64)
             })?,
         )?;
@@ -12252,7 +12115,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     }
                 };
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 let alpha = draw.alpha as f32 / 255.0;
                 for pixel in draw.frame.as_chunks_mut::<4>().0 {
                     pixel[0] = (color[0] * 255.0) as u8;
@@ -12371,7 +12233,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 let c = radians.cos();
                 let s = radians.sin();
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 for sy in 0..canvas.height {
                     for sx in 0..canvas.width {
                         let index = (sy * canvas.width + sx) * 4;
@@ -12520,7 +12381,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
             "particledraw",
             lua.create_function(move |_, ()| {
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 let particles: Vec<_> = draw
                     .particles
                     .iter()
@@ -13027,7 +12887,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     .map(alpha_value)
                     .unwrap_or(1.0);
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 Ok(draw_ttf(&mut draw, &font, x, y, &text, color, alpha))
             })?,
         )?;
@@ -13103,7 +12962,6 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 let cam_y = args.get(2).and_then(number_f64).unwrap_or(camera.1);
                 let size = map.size.max(1) as f64;
                 let mut draw = state.borrow_mut();
-                disable_fast_mode(&mut draw);
                 let (width, height) = (draw.width as f64, draw.height as f64);
                 let first_col = (cam_x / size).floor().max(0.0) as usize;
                 let first_row = (cam_y / size).floor().max(0.0) as usize;
@@ -17569,10 +17427,6 @@ mod tests {
             local previous_title = draw.title("Contract test")
             assert(type(previous_title) == "string")
             assert(draw.title() == "Contract test")
-            assert(draw.mode() == "compatible")
-            assert(draw.mode("fast") == true)
-            assert(draw.mode() == "fast")
-            assert(draw.mode("compatible") == true)
             local previous_alpha = draw.alpha(128)
             assert(type(previous_alpha) == "number")
             assert(draw.alpha(255) == 128)
