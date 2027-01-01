@@ -2841,6 +2841,19 @@ fn primitive_render(lua: &Lua, state: &Rc<RefCell<Draw>>, object: &Table) -> mlu
                 primitive_color(&draw, &args, 5)?
             };
             let mut draw = state.borrow_mut();
+            if draw.gpu_mode && angle % 360.0 == 0.0 && draw.gpu_batch.len() < BATCH_CAPACITY {
+                let alpha = effective_alpha(&draw, color);
+                draw.gpu_batch.push(RectInstance {
+                    rect: [
+                        x.min(x + width) as f32,
+                        y.min(y + height) as f32,
+                        (width.abs() + 1.0) as f32,
+                        (height.abs() + 1.0) as f32,
+                    ],
+                    color: [color[0], color[1], color[2], alpha],
+                });
+                return Ok(());
+            }
             disable_fast_mode(&mut draw);
             fill_rotated_rect(
                 &mut draw,
@@ -11137,6 +11150,12 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 };
                 let mut draw = state.borrow_mut();
                 let alpha = draw.alpha as f32 / 255.0;
+                let rgba = [
+                    (color[0].clamp(0.0, 1.0) * 255.0) as u8,
+                    (color[1].clamp(0.0, 1.0) * 255.0) as u8,
+                    (color[2].clamp(0.0, 1.0) * 255.0) as u8,
+                    (alpha.clamp(0.0, 1.0) * 255.0) as u8,
+                ];
                 if draw.gpu_mode {
                     draw.gpu_clear = [
                         color[0].clamp(0.0, 1.0),
@@ -11145,11 +11164,8 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                         color[3].clamp(0.0, 1.0) * alpha,
                     ];
                 }
-                for index in (0..draw.frame.len()).step_by(4) {
-                    draw.frame[index] = (color[0].clamp(0.0, 1.0) * 255.0) as u8;
-                    draw.frame[index + 1] = (color[1].clamp(0.0, 1.0) * 255.0) as u8;
-                    draw.frame[index + 2] = (color[2].clamp(0.0, 1.0) * 255.0) as u8;
-                    draw.frame[index + 3] = (alpha * 255.0) as u8;
+                for pixel in draw.frame.as_chunks_mut::<4>().0 {
+                    pixel.copy_from_slice(&rgba);
                 }
                 Ok(true)
             })?,
@@ -11533,9 +11549,9 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                                 ],
                                 color: [color[0], color[1], color[2], alpha],
                             });
-                        } else {
-                            disable_fast_mode(&mut draw);
+                            return Ok(Value::Boolean(true));
                         }
+                        disable_fast_mode(&mut draw);
                     }
                     fill_rotated_rect(
                         &mut draw,

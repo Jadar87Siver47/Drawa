@@ -109,6 +109,82 @@ pub struct RectInstance {
 
 pub const BATCH_CAPACITY: usize = 16384;
 
+fn dirty_rects(
+    uploaded: &[u8],
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    row_bytes: usize,
+) -> Vec<(usize, usize, usize, usize)> {
+    const TILE: usize = 32;
+    let tiles_x = width.div_ceil(TILE);
+    let tiles_y = height.div_ceil(TILE);
+    let mut tiles = vec![None; tiles_x * tiles_y];
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for ty in 0..tiles_y {
+        let y0 = ty * TILE;
+        let y1 = (y0 + TILE).min(height);
+        if (y0..y1).all(|y| {
+            let start = y * row_bytes;
+            pixels[start..start + row_bytes] == uploaded[start..start + row_bytes]
+        }) {
+            continue;
+        }
+        for tx in 0..tiles_x {
+            let x0 = tx * TILE;
+            let x1 = (x0 + TILE).min(width);
+            let b0 = x0 * 4;
+            let b1 = x1 * 4;
+            let dirty = (y0..y1).any(|y| {
+                let start = y * row_bytes;
+                pixels[start + b0..start + b1] != uploaded[start + b0..start + b1]
+            });
+            if dirty {
+                tiles[ty * tiles_x + tx] = Some((x0, x1 - 1));
+                min_x = min_x.min(x0);
+                max_x = max_x.max(x1 - 1);
+                min_y = min_y.min(y0);
+                max_y = max_y.max(y1 - 1);
+            }
+        }
+    }
+    if max_x < min_x {
+        return Vec::new();
+    }
+    let mut rects = Vec::new();
+    let mut ty = 0;
+    while ty < tiles_y {
+        let mut tx = 0;
+        while tx < tiles_x {
+            let Some((x0, _)) = tiles[ty * tiles_x + tx] else {
+                tx += 1;
+                continue;
+            };
+            let mut tx_end = tx;
+            while tx_end + 1 < tiles_x && tiles[ty * tiles_x + tx_end + 1].is_some() {
+                tx_end += 1;
+            }
+            let rect_x1 = tiles[ty * tiles_x + tx_end].unwrap().1;
+            let mut y_end = ty;
+            while y_end + 1 < tiles_y
+                && (tx..=tx_end).all(|column| tiles[(y_end + 1) * tiles_x + column].is_some())
+            {
+                y_end += 1;
+            }
+            rects.push((x0, ty * TILE, rect_x1, ((y_end + 1) * TILE).min(height) - 1));
+            tx = tx_end + 1;
+        }
+        ty += 1;
+    }
+    if rects.len() > 8 {
+        return vec![(min_x, min_y, max_x, max_y)];
+    }
+    rects
+}
+
 struct PostPipeline {
     source: String,
     pipeline: RenderPipeline,
@@ -291,6 +367,8 @@ pub struct Runtime {
     frame_view: TextureView,
     frame_width: u32,
     frame_height: u32,
+    uploaded: Vec<u8>,
+    upload_scratch: Vec<u8>,
     #[allow(dead_code)]
     post_a: Texture,
     post_a_view: TextureView,
@@ -641,6 +719,8 @@ impl Runtime {
             frame_view,
             frame_width,
             frame_height,
+            uploaded: vec![0; (frame_width as usize) * (frame_height as usize) * 4],
+            upload_scratch: Vec::new(),
             post_a,
             post_a_view,
             post_b,
@@ -696,6 +776,7 @@ impl Runtime {
         }
         self.frame_width = width;
         self.frame_height = height;
+        self.uploaded = vec![0; (width as usize) * (height as usize) * 4];
         let frame = create_render_texture(
             &self.device,
             "draw frame",
@@ -994,28 +1075,63 @@ impl Runtime {
         if !frame_from_batch {
             let width = self.frame_width as usize;
             let height = self.frame_height as usize;
-            if pixels.len() < width * height * 4 {
+            let row_bytes = width * 4;
+            if pixels.len() < row_bytes * height {
                 return Err("frame buffer too small".into());
             }
-            self.queue.write_texture(
-                TexelCopyTextureInfo {
-                    texture: &self.frame,
-                    mip_level: 0,
-                    origin: Origin3d::ZERO,
-                    aspect: TextureAspect::All,
-                },
-                bytemuck::cast_slice(&pixels[..width * height * 4]),
-                TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width as u32 * 4),
-                    rows_per_image: Some(self.frame_height),
-                },
-                Extent3d {
-                    width: self.frame_width,
-                    height: self.frame_height,
-                    depth_or_array_layers: 1,
-                },
+            let rects = dirty_rects(
+                &self.uploaded,
+                &pixels[..row_bytes * height],
+                width,
+                height,
+                row_bytes,
             );
+            for (x0, y0, x1, y1) in rects {
+                let rect_width = x1 - x0 + 1;
+                let rect_rows = y1 - y0 + 1;
+                let data: &[u8] = if rect_width == width {
+                    &pixels[y0 * row_bytes..(y1 + 1) * row_bytes]
+                } else {
+                    let row_len = rect_width * 4;
+                    if self.upload_scratch.len() < row_len * rect_rows {
+                        self.upload_scratch.resize(row_len * rect_rows, 0);
+                    }
+                    for row in 0..rect_rows {
+                        let src = (y0 + row) * row_bytes + x0 * 4;
+                        self.upload_scratch[row * row_len..(row + 1) * row_len]
+                            .copy_from_slice(&pixels[src..src + row_len]);
+                    }
+                    &self.upload_scratch[..row_len * rect_rows]
+                };
+                self.queue.write_texture(
+                    TexelCopyTextureInfo {
+                        texture: &self.frame,
+                        mip_level: 0,
+                        origin: Origin3d {
+                            x: x0 as u32,
+                            y: y0 as u32,
+                            z: 0,
+                        },
+                        aspect: TextureAspect::All,
+                    },
+                    data,
+                    TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(rect_width as u32 * 4),
+                        rows_per_image: Some(rect_rows as u32),
+                    },
+                    Extent3d {
+                        width: rect_width as u32,
+                        height: rect_rows as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                for y in y0..=y1 {
+                    let start = y * row_bytes + x0 * 4;
+                    self.uploaded[start..start + rect_width * 4]
+                        .copy_from_slice(&pixels[start..start + rect_width * 4]);
+                }
+            }
         }
 
         let mut globals = [0.0f32; 8];
@@ -1421,5 +1537,41 @@ mod tests {
         assert_eq!(cursor_name("POINTER"), Some("pointer"));
         assert_eq!(cursor_name("not-allowed"), Some("notAllowed"));
         assert_eq!(cursor_name("bogus"), None);
+    }
+}
+
+#[cfg(test)]
+mod dirty_tests {
+    use super::dirty_rects;
+
+    #[test]
+    fn dirty_rects_cover_all_changes() {
+        let (width, height) = (97, 61);
+        let row_bytes = width * 4;
+        let base = vec![0u8; row_bytes * height];
+        let mut frame = base.clone();
+        for (x, y) in [(1, 1), (2, 1), (10, 9), (40, 30), (96, 60), (33, 5)] {
+            let i = y * row_bytes + x * 4;
+            frame[i..i + 4].copy_from_slice(&[1, 2, 3, 4]);
+        }
+        let rects = dirty_rects(&base, &frame, width, height, row_bytes);
+        let mut covered = vec![false; width * height];
+        for (x0, y0, x1, y1) in rects {
+            assert!(x0 <= x1 && y0 <= y1 && x1 < width && y1 < height);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    covered[y * width + x] = true;
+                }
+            }
+        }
+        for y in 0..height {
+            for x in 0..width {
+                let i = y * row_bytes + x * 4;
+                if frame[i..i + 4] != base[i..i + 4] {
+                    assert!(covered[y * width + x], "uncovered change at ({x}, {y})");
+                }
+            }
+        }
+        assert!(dirty_rects(&base, &base, width, height, row_bytes).is_empty());
     }
 }
