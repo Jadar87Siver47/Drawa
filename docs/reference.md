@@ -1273,7 +1273,8 @@ local ship = draw.physics.body({
 | `body:ccd([enabled])` | boolean | Включает/выключает continuous collision detection; без аргумента возвращает состояние. |
 | `body:sleeping()` | boolean | Тело спит. |
 | `body:wake()` | boolean | Будит тело. |
-| `body:filter([category[, mask]])` | `category, mask` | Без аргументов возвращает текущие значения. |
+| `body:filter([category[, mask]])` | `category, mask` | Без аргументов возвращает текущие значения; поддерживает именованные слои. |
+| `body:clone([dx, dy])` | Body | Копия тела со смещением (по умолчанию `0, 0`). |
 | `body:draw([color])` | boolean | Рисует тело. |
 | `body:remove()` | boolean | Удаляет тело и связанные соединения. |
 
@@ -1293,7 +1294,14 @@ local ship = draw.physics.body({
 | `draw.physics.edge(x1, y1, x2, y2[, opts])` | Body | Отрезок по мировым концам; алиасы `line`, `segment`. |
 | `draw.physics.step([dt])` | number | Шаг физики; возвращает **количество контактов**, не таблицу. `dt` в секундах; без аргумента — время с прошлого `present()`. |
 | `draw.physics.update([dt])` | number | `step` + отрисовка тел, частиц, дуг и эффектов одним вызовом. |
-| `draw.physics.debug([opts])` | boolean | Отладочные слои `{ velocities, grid, heat }`. |
+| `draw.physics.debug([opts])` | boolean | Отладочные слои `{ velocities, grid, heat, bounds, aabb, joints, contacts }`. |
+| `draw.physics.pause([enabled])` | boolean | Пауза симуляции; без аргумента возвращает состояние. |
+| `draw.physics.timeScale([scale])` | number | Масштаб времени `0..100`; без аргумента возвращает текущий. |
+| `draw.physics.substeps([count])` | number | Число подшагов `1..16`; без аргумента возвращает текущее. |
+| `draw.physics.fixedStep([seconds|false])` | number или `nil` | Фиксированный шаг `1/240..0.25` с аккумулятором; `false` отключает, без аргумента возвращает значение. |
+| `draw.physics.accumulator()` | number | Накопленное время для `fixedStep`. |
+| `draw.physics.save()` | snapshot | Снимок мира (тела, соединения, поля, системы частиц, настройки); методы `settings()`, `counts()`, `bodies()`. |
+| `draw.physics.load(snapshot)` | boolean | Восстанавливает мир из снимка после `clear()`/`reset()`. |
 | `draw.physics.explode(x, y, radius, power[, heat[, color]])` | number | Радиальный импульс + нагрев тел и частиц, ударная волна. |
 | `draw.physics.draw([color])` | boolean | Рисует тела (своим цветом или заданным). |
 | `draw.physics.position(body)` | `x, y, angle` | |
@@ -1334,12 +1342,21 @@ local ship = draw.physics.body({
 | `draw.physics.fieldClear()` | boolean | |
 | `draw.physics.contacts()` | table | Контакты последнего шага: `{a=Body, b=Body, x=, y=, nx=, ny=, sensor=}`. |
 | `draw.physics.callback([fn])` | boolean | Колбэк на каждый контакт; `nil` отключает. Аргументы: `Body a, Body b, x, y, nx, ny, sensor`. |
+| `draw.physics.contactEvents()` | table | События последнего шага: `{kind="start"|"end", a=Body, b=Body, sensor, x, y, nx, ny}`. |
+| `draw.physics.onContactStart([fn])` | boolean | Колбэк на начало контакта; `nil` отключает. Аргументы: `Body a, Body b, x, y, nx, ny, sensor`. |
+| `draw.physics.onContactEnd([fn])` | boolean | Колбэк на окончание контакта; `nil` отключает. Аргументы те же. |
+| `draw.physics.onSensor([fn])` | boolean | Колбэк на начало пересечения сенсора; `nil` отключает. |
+| `draw.physics.defer(fn)` | boolean | Отложить мутации мира до окончания шага Rapier (безопасно из контактных колбэков). |
 | `draw.physics.joint(kind, a, b[, opts])` | id | Соединение `distance`, `spring`, `pin`, `prismatic`, `pinSlot`, `rope`, `weld` или `motor`. |
 | `draw.physics.spring(a, b[, opts])` | id | Короткие формы: `distance`, `spring`, `pin`, `prismatic`, `pinSlot`, `rope`, `weld`, `motor`. |
 | `draw.physics.jointRemove(id)` | boolean | |
+| `draw.physics.layer(name[, slot])` | number | Регистрирует именованный слой (бит `1..32`); без `slot` выбирает свободный. |
+| `draw.physics.layers()` | table | Список слоёв `{name, bit, mask}` и таблица `named`. |
+| `draw.physics.shapeCast(shape, x1, y1, x2, y2[, cat[, mask]|filter])` | hit или `nil` | Промат фигуры: `{body, x, y, nx, ny, t}`. `shape`: `"point"`, `{shape="circle", radius}`, `{shape="box", width, height[, angle]}`. |
+| `draw.physics.overlap(shape, x, y[, cat[, mask]|filter])` | table<Body> | Тела, пересекающие фигуру. |
 | `draw.physics.queryPoint(x, y[, cat[, mask]])` | table<Body> | Тела, содержащие точку; включает `sensor`. |
 | `draw.physics.queryCircle(x, y, radius[, cat[, mask]])` | table<Body> | Точный overlap-запрос; включает `sensor`. |
-| `draw.physics.queryBox(x, y, width, height[, angle[, cat[, mask]]])` | table<Body> | `angle` в градусах. |
+| `draw.physics.queryBox(x, y, width, height[, angle[, cat[, mask]]])` | table<Body> | `angle` в градусах; `cat`/`mask` принимают числа, выражения слоёв (`"player|enemy"`, `"~player"`, `0x4`) или таблицу `{category=..., mask=...}`. |
 | `draw.physics.raycast(x1, y1, x2, y2[, cat[, mask]])` | `Body, x, y, nx, ny, t` или `nil` | Ближайшее попадание. |
 | `draw.physics.raycastAll(x1, y1, x2, y2[, cat[, mask]])` | table | Все попадания по пути, отсортированы по `t`. |
 | `draw.physics.raycastReflect(x, y, dx, dy, length, bounces[, cat[, mask]])` | table | Луч с отражениями; `t` — доля пройденного пути. |

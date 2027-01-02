@@ -663,7 +663,7 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
   draw.physics.step([dt]) -> contacts
   draw.physics.draw([color])
   draw.physics.update([dt]) -> contacts (step + draw + drawParticles + drawArcs + effects)
-  draw.physics.debug({ velocities, grid, heat }) -> boolean
+  draw.physics.debug({ velocities, grid, heat, bounds, aabb, joints, contacts }) -> boolean
   draw.physics.explode(x, y, radius, power[, heat[, color]]) -> affected
   draw.physics.bounds([minX,minY,maxX,maxY[,remove]]) -> ... (nil/false clears; remove=true auto-deletes out-of-bounds)
   draw.physics.limits([bodies, particles, effects] | {bodies,particles,effects}) -> bodies, particles, effects
@@ -671,6 +671,11 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
   draw.physics.prune() -> particles
   draw.physics.effectsClear() -> boolean
   draw.physics.sleeping([enabled]) -> enabled
+  draw.physics.pause([bool]) -> boolean; draw.physics.timeScale([scale]) -> number
+  draw.physics.substeps([count]) -> count; draw.physics.fixedStep([seconds|false]) -> seconds|nil
+  draw.physics.accumulator() -> number
+  draw.physics.save() -> snapshot; draw.physics.load(snapshot) -> boolean
+  snapshot:settings(); snapshot:counts(); snapshot:bodies()
 
 Тела (Body или числовой id):
   draw.physics.body(shape) -> Body
@@ -730,6 +735,10 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
 Контакты, соединения и запросы:
   draw.physics.contacts() -> table
   draw.physics.callback([fn]) -> boolean
+  draw.physics.contactEvents() -> table of {kind, a, b, sensor, px, py, nx, ny}
+  draw.physics.onContactStart([fn]) / onContactEnd([fn]) / onSensor([fn]) -> boolean
+  draw.physics.defer(fn) -> boolean (выполнить мутации вне шага Rapier)
+  callback: (a, b, px, py, nx, ny, sensor)
   draw.physics.joint(kind, a, b[, options]) -> id
   draw.physics.jointRemove(id) -> boolean
   kinds: distance, spring, pin, prismatic, pinSlot, rope, weld, motor
@@ -743,6 +752,11 @@ Deprecated aliases: draw.drawTileMap, draw.tilemapRemove, draw.tilemapCount."#,
   draw.physics.queryPoint(x, y[, cat[, mask]]) -> table
   draw.physics.queryCircle(x, y, radius[, cat[, mask]]) -> table
   draw.physics.queryBox(x, y, width, height[, angle[, cat[, mask]]]) -> table
+  draw.physics.layer(name[, slot]) -> mask; draw.physics.layers() -> table
+  cat/mask поддерживают выражения именованных слоёв: "player|enemy", "~player", 0x4
+  draw.physics.shapeCast(shape, x1, y1, x2, y2[, cat[, mask]|filter]) -> hit|nil
+  draw.physics.overlap(shape, x, y[, cat[, mask]|filter]) -> table of Body
+  shape: "point" или {shape="circle", radius=r} / {shape="box", width=w, height=h[, angle=deg]}
   draw.physics.raycast(x1, y1, x2, y2[, cat[, mask]]) -> Body, x, y, nx, ny, t
   draw.physics.raycastAll(x1, y1, x2, y2[, cat[, mask]]) -> table of hits
   draw.physics.raycastReflect(x, y, dx, dy, length, bounces[, cat[, mask]]) -> table
@@ -803,7 +817,7 @@ Body userdata:
   body:gravityScale([scale]); body:sleeping(); body:wake()
   body:mass(); body:weight(); body:inertia(); body:energy()
   body:containsPoint(x, y); body:filter([category[, mask]])
-  body:draw([color]); body:sprite([name]); body:lifetime([seconds]); body:remove()
+  body:clone([dx, dy]) -> Body; body:draw([color]); body:sprite([name]); body:lifetime([seconds]); body:remove()
   body spec: mass (alias weight); lifetime/ttl seconds; sprite name; body:weight() = mass * gravity length
 
 SoftBody userdata:
@@ -944,6 +958,10 @@ struct Draw {
     rumbles: Vec<(gilrs::ff::Effect, Instant)>,
     physics: World,
     physics_callback: Option<Function>,
+    contact_start_callback: Option<Function>,
+    contact_end_callback: Option<Function>,
+    sensor_callback: Option<Function>,
+    deferred: Vec<Function>,
     perf_overlay: bool,
     fps_frames: u32,
     fps_last: Instant,
@@ -1029,6 +1047,10 @@ impl Draw {
             rumbles: Vec::new(),
             physics: World::default(),
             physics_callback: None,
+            contact_start_callback: None,
+            contact_end_callback: None,
+            sensor_callback: None,
+            deferred: Vec::new(),
             perf_overlay: self.perf_overlay,
             fps_frames: self.fps_frames,
             fps_last: self.fps_last,
@@ -1128,6 +1150,10 @@ impl Default for Draw {
             rumbles: Vec::new(),
             physics: World::default(),
             physics_callback: None,
+            contact_start_callback: None,
+            contact_end_callback: None,
+            sensor_callback: None,
+            deferred: Vec::new(),
             perf_overlay: false,
             fps_frames: 0,
             fps_last: now,
@@ -1198,6 +1224,83 @@ struct BodyHandle {
     id: usize,
 }
 
+struct PhysicsSnapshot {
+    snapshot: Rc<physics::WorldSnapshot>,
+}
+
+impl UserData for PhysicsSnapshot {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!(
+                "PhysicsSnapshot(bodies={}, joints={})",
+                this.snapshot.bodies.len(),
+                this.snapshot.joints.len()
+            ))
+        });
+        methods.add_method("settings", |lua, this, ()| {
+            let table = lua.create_table()?;
+            let snap = &this.snapshot;
+            table.set("gravityX", snap.gravity.x)?;
+            table.set("gravityY", snap.gravity.y)?;
+            table.set("sleep", snap.sleep_enabled)?;
+            table.set("breakdown", snap.breakdown)?;
+            table.set("maxBodies", snap.max_bodies as i64)?;
+            table.set("maxParticles", snap.max_particles as i64)?;
+            table.set("maxEffects", snap.max_effects as i64)?;
+            table.set("autoRemove", snap.auto_remove_out_of_bounds)?;
+            table.set("paused", snap.paused)?;
+            table.set("timeScale", snap.time_scale)?;
+            table.set("substeps", snap.substeps as i64)?;
+            table.set("fixedStep", snap.fixed_step)?;
+            table.set(
+                "bounds",
+                snap.bounds
+                    .map(|(a, b, c, d)| lua.create_sequence_from([a, b, c, d]))
+                    .transpose()?,
+            )?;
+            Ok(table)
+        });
+        methods.add_method("counts", |lua, this, ()| {
+            let table = lua.create_table()?;
+            let snap = &this.snapshot;
+            table.set("bodies", snap.bodies.len() as i64)?;
+            table.set("joints", snap.joints.len() as i64)?;
+            table.set("fields", snap.fields.len() as i64)?;
+            table.set("particleSystems", snap.particle_systems.len() as i64)?;
+            let mut particles = 0usize;
+            for system in &snap.particle_systems {
+                particles += system.particles.len();
+            }
+            table.set("particles", particles as i64)?;
+            Ok(table)
+        });
+        methods.add_method("bodies", |lua, this, ()| {
+            let result = lua.create_table()?;
+            for body in &this.snapshot.bodies {
+                if !body.used {
+                    continue;
+                }
+                let entry = lua.create_table()?;
+                entry.set("id", body.id as i64)?;
+                entry.set("shape", format!("{:?}", body.shape))?;
+                entry.set("x", body.x)?;
+                entry.set("y", body.y)?;
+                entry.set("angle", physics::rad_to_deg(body.angle))?;
+                entry.set("vx", body.vx)?;
+                entry.set("vy", body.vy)?;
+                entry.set("mass", body.mass)?;
+                entry.set("temperature", body.temperature)?;
+                entry.set("category", body.category)?;
+                entry.set("mask", body.mask)?;
+                entry.set("sensor", body.sensor)?;
+                entry.set("lifetime", body.lifetime)?;
+                result.set(body.id as i64, entry)?;
+            }
+            Ok(result)
+        });
+    }
+}
+
 impl UserData for BodyHandle {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
@@ -1207,6 +1310,25 @@ impl UserData for BodyHandle {
         methods.add_method("alive", |_, this, ()| {
             Ok(this.state.borrow().physics.body(this.id).is_some())
         });
+        methods.add_method(
+            "clone",
+            |lua, this, (dx, dy): (Option<f64>, Option<f64>)| {
+                let dx = finite_number(dx.unwrap_or(0.0), "dx must be finite")?;
+                let dy = finite_number(dy.unwrap_or(0.0), "dy must be finite")?;
+                let new_id = this
+                    .state
+                    .borrow_mut()
+                    .physics
+                    .clone_body(this.id, physics::Vec2::new(dx, dy))
+                    .ok_or_else(|| {
+                        Error::RuntimeError(format!("body {} is not defined", this.id))
+                    })?;
+                Ok(Value::UserData(lua.create_userdata(BodyHandle {
+                    state: this.state.clone(),
+                    id: new_id,
+                })?))
+            },
+        );
         methods.add_method("position", |_, this, ()| {
             let draw = this.state.borrow();
             let body = draw
@@ -1573,7 +1695,27 @@ impl UserData for BodyHandle {
         });
         methods.add_method(
             "filter",
-            |_, this, (category, mask): (Option<u32>, Option<u32>)| {
+            |_, this, (category, mask): (Option<Value>, Option<Value>)| {
+                let (category, mask) = {
+                    let draw = this.state.borrow();
+                    let category = match category {
+                        Some(value) if !matches!(value, Value::Nil) => Some(parse_layer_value(
+                            &value,
+                            &draw.physics,
+                            "body.filter: category",
+                        )?),
+                        _ => None,
+                    };
+                    let mask = match mask {
+                        Some(value) if !matches!(value, Value::Nil) => Some(parse_layer_value(
+                            &value,
+                            &draw.physics,
+                            "body.filter: mask",
+                        )?),
+                        _ => None,
+                    };
+                    (category, mask)
+                };
                 let mut draw = this.state.borrow_mut();
                 if !draw.physics.set_filter(this.id, category, mask) {
                     return runtime(format!("body {} is not defined", this.id));
@@ -2684,6 +2826,23 @@ fn body_userdata(lua: &Lua, state: &Rc<RefCell<Draw>>, id: usize) -> mlua::Resul
         state: state.clone(),
         id,
     })?))
+}
+
+fn call_contact_event(
+    lua: &Lua,
+    state: &Rc<RefCell<Draw>>,
+    callback: &Function,
+    event: &physics::ContactEvent,
+) -> mlua::Result<()> {
+    callback.call::<()>((
+        body_userdata(lua, state, event.a)?,
+        body_userdata(lua, state, event.b)?,
+        event.px,
+        event.py,
+        event.nx,
+        event.ny,
+        event.sensor,
+    ))
 }
 
 fn soft_body_id(value: Value) -> mlua::Result<usize> {
@@ -6630,7 +6789,90 @@ fn draw_physics_effects(state: &mut Draw) {
     state.physics.effects = effects;
 }
 
-fn draw_physics_debug(state: &mut Draw, velocities: bool, grid: bool, heat: bool) {
+fn body_aabb_half(body: &physics::Body) -> (f64, f64) {
+    match body.shape {
+        physics::ShapeKind::Circle => {
+            let r = body.radius.max(0.0);
+            (r, r)
+        }
+        physics::ShapeKind::Capsule => {
+            let r = body.radius.max(0.0);
+            let h = body.capsule_half_height.max(0.0);
+            if body.capsule_vertical {
+                (r, r + h)
+            } else {
+                (r + h, r)
+            }
+        }
+        physics::ShapeKind::Box => {
+            let c = body.angle.cos().abs();
+            let s = body.angle.sin().abs();
+            let w = body.half_w.max(0.0);
+            let h = body.half_h.max(0.0);
+            (w * c + h * s, w * s + h * c)
+        }
+        physics::ShapeKind::Triangle | physics::ShapeKind::Polygon => {
+            let points = if body.points.is_empty() {
+                body.verts.to_vec()
+            } else {
+                body.points.clone()
+            };
+            let mut max_x = 0.0f64;
+            let mut max_y = 0.0f64;
+            for point in points {
+                max_x = max_x.max(point.x.abs());
+                max_y = max_y.max(point.y.abs());
+            }
+            (max_x, max_y)
+        }
+        physics::ShapeKind::Edge | physics::ShapeKind::Polyline => {
+            let mut max_x = 0.0f64;
+            let mut max_y = 0.0f64;
+            for point in &body.points {
+                max_x = max_x.max(point.x.abs());
+                max_y = max_y.max(point.y.abs());
+            }
+            (max_x, max_y)
+        }
+    }
+}
+
+#[derive(Default)]
+struct PhysicsDebugOptions {
+    velocities: bool,
+    grid: bool,
+    heat: bool,
+    bounds: bool,
+    aabb: bool,
+    joints: bool,
+    contacts: bool,
+}
+
+fn draw_physics_debug(state: &mut Draw, opts: PhysicsDebugOptions) {
+    let PhysicsDebugOptions {
+        velocities,
+        grid,
+        heat,
+        bounds,
+        aabb,
+        joints,
+        contacts,
+    } = opts;
+    if bounds && let Some((min_x, min_y, max_x, max_y)) = state.physics.bounds {
+        let (x0, y0) = (
+            physics::round_half_away(min_x) as i32,
+            physics::round_half_away(min_y) as i32,
+        );
+        let (x1, y1) = (
+            physics::round_half_away(max_x) as i32,
+            physics::round_half_away(max_y) as i32,
+        );
+        let color = [1.0, 0.4, 0.4, 0.9];
+        draw_line(state, x0, y0, x1, y0, color);
+        draw_line(state, x1, y0, x1, y1, color);
+        draw_line(state, x1, y1, x0, y1, color);
+        draw_line(state, x0, y1, x0, y0, color);
+    }
     if grid {
         let cell = 32.0;
         let width = state.width as f64;
@@ -6686,6 +6928,66 @@ fn draw_physics_debug(state: &mut Draw, velocities: bool, grid: bool, heat: bool
                 physics::round_half_away(body.x + body.vx * 0.1) as i32,
                 physics::round_half_away(body.y + body.vy * 0.1) as i32,
                 [0.2, 1.0, 0.4, 0.8],
+            );
+        }
+        if aabb {
+            let (hx, hy) = body_aabb_half(body);
+            let x0 = physics::round_half_away(body.x - hx) as i32;
+            let y0 = physics::round_half_away(body.y - hy) as i32;
+            let x1 = physics::round_half_away(body.x + hx) as i32;
+            let y1 = physics::round_half_away(body.y + hy) as i32;
+            let color = [0.3, 0.8, 1.0, 0.6];
+            draw_line(state, x0, y0, x1, y0, color);
+            draw_line(state, x1, y0, x1, y1, color);
+            draw_line(state, x1, y1, x0, y1, color);
+            draw_line(state, x0, y1, x0, y0, color);
+        }
+    }
+    if joints {
+        let joints = state.physics.joints.clone();
+        let bodies = state.physics.bodies.clone();
+        for joint in &joints {
+            if !joint.used {
+                continue;
+            }
+            let a = bodies.iter().find(|body| body.used && body.id == joint.a);
+            let b = bodies.iter().find(|body| body.used && body.id == joint.b);
+            let transform = |body: &physics::Body, local: physics::Vec2| {
+                let c = body.angle.cos();
+                let s = body.angle.sin();
+                (
+                    physics::round_half_away(body.x + local.x * c - local.y * s) as i32,
+                    physics::round_half_away(body.y + local.x * s + local.y * c) as i32,
+                )
+            };
+            let pa = a.map(|body| transform(body, joint.local_a));
+            let pb = b.map(|body| transform(body, joint.local_b));
+            let color = [1.0, 0.9, 0.2, 0.9];
+            if let (Some((ax, ay)), Some((bx, by))) = (pa, pb) {
+                draw_line(state, ax, ay, bx, by, color);
+                fill_circle(state, ax, ay, 2, color);
+                fill_circle(state, bx, by, 2, color);
+            } else if let Some((ax, ay)) = pa {
+                fill_circle(state, ax, ay, 2, color);
+            } else if let Some((bx, by)) = pb {
+                fill_circle(state, bx, by, 2, color);
+            }
+        }
+    }
+    if contacts {
+        let contacts = state.physics.contacts.clone();
+        for contact in &contacts {
+            let px = physics::round_half_away(contact.px) as i32;
+            let py = physics::round_half_away(contact.py) as i32;
+            let color = [1.0, 0.3, 0.9, 0.9];
+            fill_circle(state, px, py, 2, color);
+            draw_line(
+                state,
+                px,
+                py,
+                physics::round_half_away(contact.px + contact.nx * 8.0) as i32,
+                physics::round_half_away(contact.py + contact.ny * 8.0) as i32,
+                color,
             );
         }
     }
@@ -7392,8 +7694,20 @@ fn parse_physics_body(draw: &Draw, value: Value) -> mlua::Result<Body> {
     let scale = field_number(table, "scale", 1.0)?;
     body.sensor = field_bool(table, "sensor", false)?;
     body.ccd = field_bool(table, "ccd", field_bool(table, "bullet", false)?)?;
-    body.category = field_u32(table, "category", u32::MAX)?;
-    body.mask = field_u32(table, "mask", u32::MAX)?;
+    body.category = field_layer(
+        table,
+        "category",
+        u32::MAX,
+        &draw.physics,
+        "draw.physicsbody: category",
+    )?;
+    body.mask = field_layer(
+        table,
+        "mask",
+        u32::MAX,
+        &draw.physics,
+        "draw.physicsbody: mask",
+    )?;
     body.charge = field_number(table, "charge", 0.0)?;
     body.resistance = field_number(table, "resistance", 1.0)?;
     body.pole = field_number_ci(table, "pole", field_number_ci(table, "magneticPole", 0.0)?)?;
@@ -8642,6 +8956,98 @@ fn parse_u32_value(value: &Value, label: &str) -> mlua::Result<u32> {
         return runtime(format!("{} must be 0..4294967295", label));
     }
     Ok(number as u32)
+}
+
+fn field_layer(
+    table: &Table,
+    key: &str,
+    default: u32,
+    world: &physics::World,
+    label: &str,
+) -> mlua::Result<u32> {
+    let value: Value = table.get(key)?;
+    if matches!(value, Value::Nil) {
+        return Ok(default);
+    }
+    parse_layer_value(&value, world, label)
+}
+
+fn parse_layer_value(value: &Value, world: &physics::World, label: &str) -> mlua::Result<u32> {
+    if let Value::String(text) = value {
+        let text = text.to_str()?;
+        return world
+            .layer_mask(&text)
+            .ok_or_else(|| Error::RuntimeError(format!("{}: invalid layer expression", label)));
+    }
+    parse_u32_value(value, label)
+}
+
+fn parse_query_filter(
+    value: &Value,
+    world: &physics::World,
+    label: &str,
+) -> mlua::Result<(u32, u32)> {
+    if let Value::Table(table) = value {
+        let category = match table.get::<Option<Value>>("category")? {
+            Some(value) if !matches!(value, Value::Nil) => {
+                parse_layer_value(&value, world, &format!("{}: category", label))?
+            }
+            _ => u32::MAX,
+        };
+        let mask = match table.get::<Option<Value>>("mask")? {
+            Some(value) if !matches!(value, Value::Nil) => {
+                parse_layer_value(&value, world, &format!("{}: mask", label))?
+            }
+            _ => u32::MAX,
+        };
+        return Ok((category, mask));
+    }
+    let mask = parse_layer_value(value, world, label)?;
+    Ok((u32::MAX, mask))
+}
+
+fn parse_query_shape(value: Value) -> mlua::Result<physics::QueryShape> {
+    match value {
+        Value::String(text) => {
+            let text = text.to_str()?;
+            match text.to_ascii_lowercase().as_str() {
+                "point" => Ok(physics::QueryShape::Point),
+                _ => runtime(r#"shape must be "point" or {shape="circle"|"box", ...}"#),
+            }
+        }
+        Value::Table(table) => {
+            let kind: String = table.get("shape")?;
+            match kind.to_ascii_lowercase().as_str() {
+                "point" => Ok(physics::QueryShape::Point),
+                "circle" => {
+                    let radius: f64 = table.get("radius")?;
+                    let radius = finite_number(radius, "circle radius must be finite")?;
+                    if !(0.0..=100_000.0).contains(&radius) {
+                        return runtime("circle radius must be 0..100000");
+                    }
+                    Ok(physics::QueryShape::Circle { radius })
+                }
+                "box" => {
+                    let width: f64 = table.get("width")?;
+                    let height: f64 = table.get("height")?;
+                    let width = finite_number(width, "box width must be finite")?;
+                    let height = finite_number(height, "box height must be finite")?;
+                    let angle: Option<f64> = table.get("angle")?;
+                    let angle = finite_number(angle.unwrap_or(0.0), "box angle must be finite")?;
+                    if !(0.0..=100_000.0).contains(&width) || !(0.0..=100_000.0).contains(&height) {
+                        return runtime("box width and height must be 0..100000");
+                    }
+                    Ok(physics::QueryShape::Box {
+                        width,
+                        height,
+                        angle: physics::deg_to_rad(angle),
+                    })
+                }
+                _ => runtime(r#"shape.shape must be "point", "circle", or "box""#),
+            }
+        }
+        _ => runtime(r#"shape must be "point" or {shape="circle"|"box", ...}"#),
+    }
 }
 
 fn physics_id(value: Value) -> mlua::Result<usize> {
@@ -10240,6 +10646,10 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 draw.auto_click.clear();
                 draw.events.clear();
                 draw.physics.reset();
+                draw.contact_start_callback = None;
+                draw.contact_end_callback = None;
+                draw.sensor_callback = None;
+                draw.deferred.clear();
                 clear_tilemap_body_ids(&mut draw, None);
                 if let Some(runtime) = draw.runtime.as_mut() {
                     runtime.close();
@@ -10814,7 +11224,11 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
         let state = state.clone();
         table.set(
             "physicsstep",
-            lua.create_function(move |_, dt: Option<Value>| {
+            lua.create_function(move |lua, dt: Option<Value>| {
+                let deferred = std::mem::take(&mut state.borrow_mut().deferred);
+                for action in deferred {
+                    action.call::<()>(())?;
+                }
                 let dt = match dt {
                     Some(value) if !matches!(value, Value::Nil) => {
                         let dt = number_f64(&value).ok_or_else(|| {
@@ -10832,31 +11246,61 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 if dt <= 0.0 {
                     return Ok(state.borrow().physics.contacts.len() as i64);
                 }
-                let contacts = {
+                let (contacts, events) = {
                     let mut draw = state.borrow_mut();
                     draw.physics.step(dt);
-                    draw.physics
-                        .contacts
-                        .iter()
-                        .map(|contact| {
-                            (
-                                contact.a as i64,
-                                contact.b as i64,
-                                contact.px,
-                                contact.py,
-                                contact.nx,
-                                contact.ny,
-                                contact.sensor,
-                            )
-                        })
-                        .collect::<Vec<_>>()
+                    (
+                        draw.physics
+                            .contacts
+                            .iter()
+                            .map(|contact| {
+                                (
+                                    contact.a as i64,
+                                    contact.b as i64,
+                                    contact.px,
+                                    contact.py,
+                                    contact.nx,
+                                    contact.ny,
+                                    contact.sensor,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        draw.physics.contact_events.clone(),
+                    )
                 };
                 let count = contacts.len() as i64;
-                let callback = state.borrow().physics_callback.clone();
+                let (callback, start_cb, end_cb, sensor_cb) = {
+                    let draw = state.borrow();
+                    (
+                        draw.physics_callback.clone(),
+                        draw.contact_start_callback.clone(),
+                        draw.contact_end_callback.clone(),
+                        draw.sensor_callback.clone(),
+                    )
+                };
                 if let Some(function) = callback {
                     for contact in contacts {
                         function.call::<()>(contact)?;
                     }
+                }
+                for event in &events {
+                    let target = match event.kind {
+                        physics::ContactEventKind::Started => &start_cb,
+                        physics::ContactEventKind::Ended => &end_cb,
+                    };
+                    if let Some(function) = target {
+                        call_contact_event(lua, &state, function, event)?;
+                    }
+                    if event.sensor
+                        && event.kind == physics::ContactEventKind::Started
+                        && let Some(function) = &sensor_cb
+                    {
+                        call_contact_event(lua, &state, function, event)?;
+                    }
+                }
+                let deferred = std::mem::take(&mut state.borrow_mut().deferred);
+                for action in deferred {
+                    action.call::<()>(())?;
                 }
                 Ok(count)
             })?,
@@ -11245,15 +11689,19 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                     let origin = Vec2::new(read(&x1, "x1")?, read(&y1, "y1")?);
                     let end = Vec2::new(read(&x2, "x2")?, read(&y2, "y2")?);
                     let category = match category {
-                        Some(value) if !matches!(value, Value::Nil) => {
-                            parse_u32_value(&value, "physicsraycast: category")?
-                        }
+                        Some(value) if !matches!(value, Value::Nil) => parse_layer_value(
+                            &value,
+                            &state.borrow().physics,
+                            "physicsraycast: category",
+                        )?,
                         _ => u32::MAX,
                     };
                     let mask = match mask {
-                        Some(value) if !matches!(value, Value::Nil) => {
-                            parse_u32_value(&value, "physicsraycast: mask")?
-                        }
+                        Some(value) if !matches!(value, Value::Nil) => parse_layer_value(
+                            &value,
+                            &state.borrow().physics,
+                            "physicsraycast: mask",
+                        )?,
                         _ => u32::MAX,
                     };
                     let mut draw = state.borrow_mut();
@@ -14319,15 +14767,19 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 lua.create_function(
                     move |lua, (x, y, category, mask): (f64, f64, Option<Value>, Option<Value>)| {
                         let category = match category {
-                            Some(value) if !matches!(value, Value::Nil) => {
-                                parse_u32_value(&value, "physics.queryPoint: category")?
-                            }
+                            Some(value) if !matches!(value, Value::Nil) => parse_layer_value(
+                                &value,
+                                &state.borrow().physics,
+                                "physics.queryPoint: category",
+                            )?,
                             _ => u32::MAX,
                         };
                         let mask = match mask {
-                            Some(value) if !matches!(value, Value::Nil) => {
-                                parse_u32_value(&value, "physics.queryPoint: mask")?
-                            }
+                            Some(value) if !matches!(value, Value::Nil) => parse_layer_value(
+                                &value,
+                                &state.borrow().physics,
+                                "physics.queryPoint: mask",
+                            )?,
                             _ => u32::MAX,
                         };
                         let ids =
@@ -14356,15 +14808,19 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                         Option<Value>,
                     )| {
                         let category = match category {
-                            Some(value) if !matches!(value, Value::Nil) => {
-                                parse_u32_value(&value, "physics.queryCircle: category")?
-                            }
+                            Some(value) if !matches!(value, Value::Nil) => parse_layer_value(
+                                &value,
+                                &state.borrow().physics,
+                                "physics.queryCircle: category",
+                            )?,
                             _ => u32::MAX,
                         };
                         let mask = match mask {
-                            Some(value) if !matches!(value, Value::Nil) => {
-                                parse_u32_value(&value, "physics.queryCircle: mask")?
-                            }
+                            Some(value) if !matches!(value, Value::Nil) => parse_layer_value(
+                                &value,
+                                &state.borrow().physics,
+                                "physics.queryCircle: mask",
+                            )?,
                             _ => u32::MAX,
                         };
                         let ids = state.borrow_mut().physics.query_circle(
@@ -14407,15 +14863,19 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                             _ => 0.0,
                         };
                         let category = match category {
-                            Some(value) if !matches!(value, Value::Nil) => {
-                                parse_u32_value(&value, "physics.queryBox: category")?
-                            }
+                            Some(value) if !matches!(value, Value::Nil) => parse_layer_value(
+                                &value,
+                                &state.borrow().physics,
+                                "physics.queryBox: category",
+                            )?,
                             _ => u32::MAX,
                         };
                         let mask = match mask {
-                            Some(value) if !matches!(value, Value::Nil) => {
-                                parse_u32_value(&value, "physics.queryBox: mask")?
-                            }
+                            Some(value) if !matches!(value, Value::Nil) => parse_layer_value(
+                                &value,
+                                &state.borrow().physics,
+                                "physics.queryBox: mask",
+                            )?,
                             _ => u32::MAX,
                         };
                         let ids = state.borrow_mut().physics.query_box(
@@ -14795,13 +15255,17 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
             physics.set(
                 "debug",
                 lua.create_function(move |_, options: Option<Table>| {
-                    let (mut velocities, mut grid, mut heat) = (false, false, false);
+                    let mut opts = PhysicsDebugOptions::default();
                     if let Some(options) = options {
-                        velocities = field_bool(&options, "velocities", false)?;
-                        grid = field_bool(&options, "grid", false)?;
-                        heat = field_bool(&options, "heat", false)?;
+                        opts.velocities = field_bool(&options, "velocities", false)?;
+                        opts.grid = field_bool(&options, "grid", false)?;
+                        opts.heat = field_bool(&options, "heat", false)?;
+                        opts.bounds = field_bool(&options, "bounds", false)?;
+                        opts.aabb = field_bool(&options, "aabb", false)?;
+                        opts.joints = field_bool(&options, "joints", false)?;
+                        opts.contacts = field_bool(&options, "contacts", false)?;
                     }
-                    draw_physics_debug(&mut state.borrow_mut(), velocities, grid, heat);
+                    draw_physics_debug(&mut state.borrow_mut(), opts);
                     Ok(true)
                 })?,
             )?;
@@ -14992,6 +15456,310 @@ pub fn create_module(lua: &Lua) -> mlua::Result<Table> {
                 lua.create_function(move |_, id: Value| {
                     Ok(state.borrow_mut().physics.remove_model(physics_id(id)?))
                 })?,
+            )?;
+        }
+        {
+            let shared = state.clone();
+            let state = shared.clone();
+            physics.set(
+                "contactEvents",
+                lua.create_function(move |lua, ()| {
+                    let events = state.borrow().physics.contact_events.clone();
+                    let result = lua.create_table()?;
+                    for event in &events {
+                        let entry = lua.create_table()?;
+                        entry.set(
+                            "kind",
+                            match event.kind {
+                                physics::ContactEventKind::Started => "start",
+                                physics::ContactEventKind::Ended => "end",
+                            },
+                        )?;
+                        entry.set("a", body_userdata(lua, &state, event.a)?)?;
+                        entry.set("b", body_userdata(lua, &state, event.b)?)?;
+                        entry.set("sensor", event.sensor)?;
+                        entry.set("px", event.px)?;
+                        entry.set("py", event.py)?;
+                        entry.set("nx", event.nx)?;
+                        entry.set("ny", event.ny)?;
+                        result.raw_push(entry)?;
+                    }
+                    Ok(result)
+                })?,
+            )?;
+            for (name, field) in [
+                ("onContactStart", "contact_start_callback"),
+                ("onContactEnd", "contact_end_callback"),
+                ("onSensor", "sensor_callback"),
+            ] {
+                let state = shared.clone();
+                physics.set(
+                    name,
+                    lua.create_function(move |_, callback: Option<Function>| {
+                        let mut draw = state.borrow_mut();
+                        let slot = match field {
+                            "contact_start_callback" => &mut draw.contact_start_callback,
+                            "contact_end_callback" => &mut draw.contact_end_callback,
+                            _ => &mut draw.sensor_callback,
+                        };
+                        match callback {
+                            Some(function) => {
+                                *slot = Some(function);
+                                Ok(true)
+                            }
+                            None => {
+                                *slot = None;
+                                Ok(false)
+                            }
+                        }
+                    })?,
+                )?;
+            }
+            let state = shared.clone();
+            physics.set(
+                "defer",
+                lua.create_function(move |_, action: Function| {
+                    state.borrow_mut().deferred.push(action);
+                    Ok(true)
+                })?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "pause",
+                lua.create_function(move |_, enabled: Option<bool>| {
+                    let mut draw = state.borrow_mut();
+                    Ok(match enabled {
+                        Some(value) => draw.physics.set_paused(value),
+                        None => draw.physics.paused,
+                    })
+                })?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "timeScale",
+                lua.create_function(move |_, scale: Option<f64>| {
+                    let mut draw = state.borrow_mut();
+                    match scale {
+                        Some(scale) => draw.physics.set_time_scale(scale).ok_or_else(|| {
+                            Error::RuntimeError("physics.timeScale: scale must be 0..100".into())
+                        }),
+                        None => Ok(draw.physics.time_scale),
+                    }
+                })?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "substeps",
+                lua.create_function(move |_, count: Option<i64>| {
+                    let mut draw = state.borrow_mut();
+                    Ok(match count {
+                        Some(count) => {
+                            if count < 1 {
+                                return runtime("physics.substeps: count must be positive");
+                            }
+                            draw.physics.set_substeps(count as usize) as i64
+                        }
+                        None => draw.physics.substeps as i64,
+                    })
+                })?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "fixedStep",
+                lua.create_function(move |_, step: Option<Value>| {
+                    let mut draw = state.borrow_mut();
+                    match step {
+                        None => Ok(draw.physics.fixed_step),
+                        Some(Value::Boolean(false)) | Some(Value::Nil) => {
+                            draw.physics.set_fixed_step(None);
+                            Ok(None)
+                        }
+                        Some(value) => {
+                            let step = number_f64(&value).ok_or_else(|| {
+                                Error::RuntimeError(
+                                    "physics.fixedStep: step must be a number".into(),
+                                )
+                            })?;
+                            draw.physics
+                                .set_fixed_step(Some(step))
+                                .map(Some)
+                                .ok_or_else(|| {
+                                    Error::RuntimeError(
+                                        "physics.fixedStep: step must be 1/240..0.25".into(),
+                                    )
+                                })
+                        }
+                    }
+                })?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "accumulator",
+                lua.create_function(move |_, ()| Ok(state.borrow().physics.accumulator))?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "save",
+                lua.create_function(move |lua, ()| {
+                    let snapshot = state.borrow().physics.snapshot();
+                    Ok(Value::UserData(lua.create_userdata(PhysicsSnapshot {
+                        snapshot: Rc::new(snapshot),
+                    })?))
+                })?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "load",
+                lua.create_function(move |_, snapshot: Value| {
+                    let handle = snapshot.as_userdata().ok_or_else(|| {
+                        Error::RuntimeError("physics.load: snapshot required".into())
+                    })?;
+                    let snapshot = handle.borrow::<PhysicsSnapshot>()?;
+                    state
+                        .borrow_mut()
+                        .physics
+                        .restore(&snapshot.snapshot)
+                        .map_err(Error::RuntimeError)?;
+                    Ok(true)
+                })?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "layer",
+                lua.create_function(move |_, (name, slot): (String, Option<Value>)| {
+                    let slot = match slot {
+                        Some(value) if !matches!(value, Value::Nil) => {
+                            Some(parse_u32_value(&value, "physics.layer: slot")?)
+                        }
+                        _ => None,
+                    };
+                    state
+                        .borrow_mut()
+                        .physics
+                        .register_layer(&name, slot)
+                        .map(|mask| mask as i64)
+                        .ok_or_else(|| {
+                            Error::RuntimeError("physics.layer: invalid or used slot".into())
+                        })
+                })?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "layers",
+                lua.create_function(move |lua, ()| {
+                    let entries = state.borrow().physics.layer_names();
+                    let named = lua.create_table()?;
+                    let result = lua.create_table()?;
+                    for (name, mask) in entries {
+                        named.set(name.clone(), mask)?;
+                        let entry = lua.create_table()?;
+                        entry.set("name", name)?;
+                        entry.set("bit", (mask.trailing_zeros() + 1) as i64)?;
+                        entry.set("mask", mask)?;
+                        result.raw_push(entry)?;
+                    }
+                    result.set("named", named)?;
+                    Ok(result)
+                })?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "shapeCast",
+                lua.create_function(
+                    move |lua,
+                          (shape, x1, y1, x2, y2, category, mask): (
+                        Value,
+                        f64,
+                        f64,
+                        f64,
+                        f64,
+                        Option<Value>,
+                        Option<Value>,
+                    )| {
+                        let shape = parse_query_shape(shape)?;
+                        let origin = physics::Vec2::new(
+                            finite_number(x1, "physics.shapeCast: x1 must be finite")?,
+                            finite_number(y1, "physics.shapeCast: y1 must be finite")?,
+                        );
+                        let end = physics::Vec2::new(
+                            finite_number(x2, "physics.shapeCast: x2 must be finite")?,
+                            finite_number(y2, "physics.shapeCast: y2 must be finite")?,
+                        );
+                        let (category, mask) = match category {
+                            Some(value) if matches!(value, Value::Table(_)) => parse_query_filter(
+                                &value,
+                                &state.borrow().physics,
+                                "physics.shapeCast",
+                            )?,
+                            Some(value) if !matches!(value, Value::Nil) => {
+                                let category = parse_layer_value(
+                                    &value,
+                                    &state.borrow().physics,
+                                    "physics.shapeCast: category",
+                                )?;
+                                let mask = match mask {
+                                    Some(value) if !matches!(value, Value::Nil) => {
+                                        parse_layer_value(
+                                            &value,
+                                            &state.borrow().physics,
+                                            "physics.shapeCast: mask",
+                                        )?
+                                    }
+                                    _ => u32::MAX,
+                                };
+                                (category, mask)
+                            }
+                            _ => (u32::MAX, u32::MAX),
+                        };
+                        let hit = state
+                            .borrow_mut()
+                            .physics
+                            .shape_cast(shape, origin, end, category, mask);
+                        let result: Value = if let Some(hit) = hit {
+                            let entry = lua.create_table()?;
+                            entry.set("body", body_userdata(lua, &state, hit.id)?)?;
+                            entry.set("x", hit.x)?;
+                            entry.set("y", hit.y)?;
+                            entry.set("nx", hit.nx)?;
+                            entry.set("ny", hit.ny)?;
+                            entry.set("t", hit.t)?;
+                            Value::Table(entry)
+                        } else {
+                            Value::Nil
+                        };
+                        Ok(result)
+                    },
+                )?,
+            )?;
+            let state = shared.clone();
+            physics.set(
+                "overlap",
+                lua.create_function(
+                    move |lua, (shape, x, y, filter): (Value, f64, f64, Option<Value>)| {
+                        let shape = parse_query_shape(shape)?;
+                        let center = physics::Vec2::new(
+                            finite_number(x, "physics.overlap: x must be finite")?,
+                            finite_number(y, "physics.overlap: y must be finite")?,
+                        );
+                        let (category, mask) = match filter {
+                            Some(value) if !matches!(value, Value::Nil) => parse_query_filter(
+                                &value,
+                                &state.borrow().physics,
+                                "physics.overlap",
+                            )?,
+                            _ => (u32::MAX, u32::MAX),
+                        };
+                        let ids = state
+                            .borrow_mut()
+                            .physics
+                            .overlap_shape(shape, center, category, mask);
+                        let result = lua.create_table()?;
+                        for id in ids {
+                            result.raw_push(body_userdata(lua, &state, id)?)?;
+                        }
+                        Ok(result)
+                    },
+                )?,
             )?;
         }
         if let Ok(function) = table.get::<Function>("physicscallback") {
@@ -18306,6 +19074,111 @@ mod tests {
         let draw = Draw::default();
         let values = color_value(&draw, color)?;
         assert_eq!(values[3], 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn l5_physics_contacts_controls_snapshot_layers_and_queries() -> mlua::Result<()> {
+        let lua = Lua::new();
+        let draw = create_module(&lua)?;
+        lua.globals().set("draw", draw)?;
+        lua.load(
+            r##"
+            local started, ended, sensors, deferred = 0, 0, 0, 0
+            draw.physics.world(0, 0)
+            assert(draw.physics.onContactStart(function(a, b, px, py, nx, ny, sensor)
+                assert(type(a:id()) == "number" and type(b:id()) == "number")
+                assert(type(px) == "number" and type(ny) == "number")
+                started = started + 1
+                assert(draw.physics.defer(function() deferred = deferred + 1 end))
+            end))
+            assert(draw.physics.onContactEnd(function(a, b, px, py, nx, ny, sensor)
+                ended = ended + 1
+            end))
+            assert(draw.physics.onSensor(function(a, b, px, py, nx, ny, sensor)
+                assert(sensor == true)
+                sensors = sensors + 1
+            end))
+
+            local a = draw.physics.body({ circle = { radius = 10 }, x = 0, y = 0 })
+            local b = draw.physics.body({ circle = { radius = 10 }, x = 5, y = 0 })
+            local s = draw.physics.body({ circle = { radius = 10 }, x = 0, y = 0, sensor = true })
+            draw.physics.step(1 / 60)
+            assert(started >= 2, "started")
+            assert(sensors >= 1, "sensors")
+            assert(deferred == started, "deferred")
+            assert(#draw.physics.contactEvents() == started, "contactEvents")
+            assert(draw.physics.contactEvents()[1].kind == "start")
+
+            b:setPosition(200, 0)
+            draw.physics.step(1 / 60)
+            assert(ended >= 2, "ended")
+            assert(draw.physics.contactEvents()[1].kind == "end")
+            assert(draw.physics.onContactStart(nil) == false)
+            assert(draw.physics.onContactEnd(nil) == false)
+            assert(draw.physics.onSensor(nil) == false)
+
+            assert(draw.physics.pause(true) == true)
+            assert(draw.physics.step(1 / 60) == 0)
+            assert(draw.physics.pause(false) == false)
+            assert(draw.physics.timeScale(1.5) == 1.5)
+            assert(draw.physics.substeps(3) == 3)
+            assert(draw.physics.fixedStep(1 / 60) == 1 / 60)
+            draw.physics.step(1 / 60)
+            assert(type(draw.physics.accumulator()) == "number")
+            assert(draw.physics.fixedStep(false) == nil)
+            assert(draw.physics.timeScale(1.0) == 1.0)
+            assert(draw.physics.substeps(1) == 1)
+
+            assert(draw.physics.layer("player") == 1)
+            assert(draw.physics.layer("enemy") == 2)
+            assert(draw.physics.layer("pickup", 4) == 8)
+            assert(#draw.physics.layers() == 3)
+            assert(draw.physics.layers().named.enemy == 2)
+
+            local e = draw.physics.body({
+                circle = { radius = 10 }, x = 60, y = 0,
+                category = "enemy", mask = "player|enemy",
+            })
+            local p = draw.physics.body({
+                circle = { radius = 10 }, x = 60, y = 40,
+                category = "player", mask = "enemy",
+            })
+            local hit = draw.physics.shapeCast(
+                { shape = "circle", radius = 5 }, 0, 0, 100, 0, "player|enemy"
+            )
+            assert(hit ~= nil and hit.body:id() == e:id(), "shapeCast")
+            assert(#draw.physics.overlap({ shape = "circle", radius = 12 }, 60, 0, "enemy") == 1)
+            assert(#draw.physics.overlap("point", 60, 0, { category = "player", mask = "enemy" }) == 1)
+            assert(#draw.physics.queryCircle(60, 0, 12, "player", "enemy") == 1)
+            local ray_body = draw.physics.raycast(40, 0, 100, 0, "player", "enemy")
+            assert(ray_body ~= nil and ray_body:id() == e:id(), "raycast layer")
+
+            local snap = draw.physics.save()
+            local counts = snap:counts()
+            assert(counts.bodies >= 5)
+            assert(snap:settings().gravityY == 0)
+            assert(snap:bodies()[a:id()].shape == "Circle")
+            local clone = a:clone(0, 30)
+            assert(clone:alive() and clone:id() ~= a:id())
+            local ax, ay = a:position()
+            local cx, cy = clone:position()
+            assert(math.abs(cx - ax) < 1e-6 and math.abs(cy - (ay + 30)) < 1e-6)
+
+            draw.physics.clear()
+            assert(draw.physics.bodyCount() == 0)
+            assert(draw.physics.load(snap) == true)
+            assert(draw.physics.bodyCount() == counts.bodies)
+            assert(a:alive() and e:alive() and p:alive())
+
+            assert(draw.physics.debug({
+                velocities = true, grid = true, heat = true,
+                bounds = true, aabb = true, joints = true, contacts = true,
+            }))
+            draw.physics.onContactStart(nil)
+            "##,
+        )
+        .exec()?;
         Ok(())
     }
 }

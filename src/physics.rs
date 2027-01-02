@@ -409,6 +409,51 @@ pub struct RayHit {
     pub t: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactEventKind {
+    Started,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ContactEvent {
+    pub kind: ContactEventKind,
+    pub a: usize,
+    pub b: usize,
+    pub sensor: bool,
+    pub px: f64,
+    pub py: f64,
+    pub nx: f64,
+    pub ny: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum QueryShape {
+    Point,
+    Circle { radius: f64 },
+    Box { width: f64, height: f64, angle: f64 },
+}
+
+#[derive(Clone, Debug)]
+pub struct WorldSnapshot {
+    pub gravity: Vec2,
+    pub sleep_enabled: bool,
+    pub breakdown: f64,
+    pub max_bodies: usize,
+    pub max_particles: usize,
+    pub max_effects: usize,
+    pub bounds: Option<(f64, f64, f64, f64)>,
+    pub auto_remove_out_of_bounds: bool,
+    pub paused: bool,
+    pub time_scale: f64,
+    pub substeps: usize,
+    pub fixed_step: Option<f64>,
+    pub bodies: Vec<Body>,
+    pub joints: Vec<Joint>,
+    pub fields: Vec<Field>,
+    pub particle_systems: Vec<ParticleSystem>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SoftBodyEntry {
     pub id: usize,
@@ -948,6 +993,13 @@ pub struct World {
     pub max_effects: usize,
     pub bounds: Option<(f64, f64, f64, f64)>,
     pub auto_remove_out_of_bounds: bool,
+    pub contact_events: Vec<ContactEvent>,
+    pub paused: bool,
+    pub time_scale: f64,
+    pub substeps: usize,
+    pub fixed_step: Option<f64>,
+    pub accumulator: f64,
+    pub layers: HashMap<String, u32>,
     rigid_bodies: RigidBodySet,
     colliders: ColliderSet,
     impulse_joints: ImpulseJointSet,
@@ -964,6 +1016,7 @@ pub struct World {
     joint_handles: HashMap<usize, ImpulseJointHandle>,
     removed_colliders: Vec<ColliderHandle>,
     queries_dirty: bool,
+    prev_contacts: Vec<(usize, usize, bool)>,
     em_active: Vec<usize>,
     last_step_ms: f64,
     last_em_ms: f64,
@@ -1001,6 +1054,13 @@ impl Default for World {
             max_effects: 256,
             bounds: None,
             auto_remove_out_of_bounds: false,
+            contact_events: Vec::new(),
+            paused: false,
+            time_scale: 1.0,
+            substeps: 1,
+            fixed_step: None,
+            accumulator: 0.0,
+            layers: HashMap::new(),
             rigid_bodies: RigidBodySet::new(),
             colliders: ColliderSet::new(),
             impulse_joints: ImpulseJointSet::new(),
@@ -1017,6 +1077,7 @@ impl Default for World {
             joint_handles: HashMap::new(),
             removed_colliders: Vec::new(),
             queries_dirty: false,
+            prev_contacts: Vec::new(),
             em_active: Vec::new(),
             last_step_ms: 0.0,
             last_em_ms: 0.0,
@@ -1549,6 +1610,9 @@ impl World {
         self.bodies.clear();
         self.joints.clear();
         self.contacts.clear();
+        self.contact_events.clear();
+        self.prev_contacts.clear();
+        self.accumulator = 0.0;
         self.arcs.clear();
         self.fields.clear();
         self.custom_field_fns.clear();
@@ -1588,6 +1652,12 @@ impl World {
         self.breakdown = DEFAULT_BREAKDOWN;
         self.bounds = None;
         self.auto_remove_out_of_bounds = false;
+        self.paused = false;
+        self.time_scale = 1.0;
+        self.substeps = 1;
+        self.fixed_step = None;
+        self.accumulator = 0.0;
+        self.layers.clear();
     }
 
     pub fn wake(&mut self, id: usize) {
@@ -2720,6 +2790,88 @@ impl World {
     }
 
     pub fn step(&mut self, dt: f64) -> usize {
+        self.contacts.clear();
+        self.arcs.clear();
+        self.contact_events.clear();
+        if !dt.is_finite() || dt <= 0.0 || self.paused {
+            self.prev_contacts.clear();
+            return 0;
+        }
+        let scaled = (dt * self.time_scale.clamp(0.0, 100.0)).min(4.0);
+        let mut all_contacts = Vec::new();
+        let mut all_arcs = Vec::new();
+        if let Some(fixed) = self.fixed_step.filter(|v| v.is_finite() && *v > 0.0) {
+            self.accumulator = (self.accumulator + scaled).min(fixed * 16.0);
+            let mut iterations = 0;
+            while self.accumulator >= fixed && iterations < 16 {
+                self.step_single(fixed);
+                all_contacts.append(&mut self.contacts);
+                all_arcs.append(&mut self.arcs);
+                self.accumulator -= fixed;
+                iterations += 1;
+            }
+        } else {
+            let substeps = self.substeps.clamp(1, 16);
+            let sub_dt = scaled / substeps as f64;
+            for _ in 0..substeps {
+                self.step_single(sub_dt);
+                all_contacts.append(&mut self.contacts);
+                all_arcs.append(&mut self.arcs);
+            }
+        }
+        self.contacts = all_contacts;
+        self.arcs = all_arcs;
+        self.compute_contact_events();
+        self.contacts.len()
+    }
+
+    fn compute_contact_events(&mut self) {
+        let mut current: Vec<(usize, usize, bool, usize)> = self
+            .contacts
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.a.min(c.b), c.a.max(c.b), c.sensor, i))
+            .collect();
+        current.sort_unstable_by_key(|&(a, b, sensor, _)| (a, b, sensor));
+        let mut keys = Vec::with_capacity(current.len());
+        for (a, b, sensor, index) in &current {
+            let key = (*a, *b, *sensor);
+            if keys.last().map(|last| *last == key).unwrap_or(false) {
+                continue;
+            }
+            keys.push(key);
+            let contact = self.contacts[*index];
+            if !self.prev_contacts.contains(&key) {
+                self.contact_events.push(ContactEvent {
+                    kind: ContactEventKind::Started,
+                    a: contact.a,
+                    b: contact.b,
+                    sensor: contact.sensor,
+                    px: contact.px,
+                    py: contact.py,
+                    nx: contact.nx,
+                    ny: contact.ny,
+                });
+            }
+        }
+        for &(a, b, sensor) in &self.prev_contacts {
+            if !keys.contains(&(a, b, sensor)) {
+                self.contact_events.push(ContactEvent {
+                    kind: ContactEventKind::Ended,
+                    a,
+                    b,
+                    sensor,
+                    px: 0.0,
+                    py: 0.0,
+                    nx: 0.0,
+                    ny: 0.0,
+                });
+            }
+        }
+        self.prev_contacts = keys;
+    }
+
+    fn step_single(&mut self, dt: f64) -> usize {
         self.contacts.clear();
         self.arcs.clear();
         if !dt.is_finite() || dt <= 0.0 {
@@ -4877,6 +5029,318 @@ impl World {
         ids.dedup();
         ids
     }
+    pub fn set_paused(&mut self, paused: bool) -> bool {
+        self.paused = paused;
+        if paused {
+            self.contact_events.clear();
+            self.prev_contacts.clear();
+        }
+        self.paused
+    }
+
+    pub fn set_time_scale(&mut self, scale: f64) -> Option<f64> {
+        if !scale.is_finite() || !(0.0..=100.0).contains(&scale) {
+            return None;
+        }
+        self.time_scale = scale;
+        Some(self.time_scale)
+    }
+
+    pub fn set_substeps(&mut self, substeps: usize) -> usize {
+        self.substeps = substeps.clamp(1, 16);
+        self.substeps
+    }
+
+    pub fn set_fixed_step(&mut self, fixed: Option<f64>) -> Option<f64> {
+        match fixed {
+            None => {
+                self.fixed_step = None;
+                self.accumulator = 0.0;
+                None
+            }
+            Some(dt) if dt.is_finite() && ((1.0 / 240.0)..=0.25).contains(&dt) => {
+                self.fixed_step = Some(dt);
+                Some(dt)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn snapshot(&self) -> WorldSnapshot {
+        WorldSnapshot {
+            gravity: self.gravity,
+            sleep_enabled: self.sleep_enabled,
+            breakdown: self.breakdown,
+            max_bodies: self.max_bodies,
+            max_particles: self.max_particles,
+            max_effects: self.max_effects,
+            bounds: self.bounds,
+            auto_remove_out_of_bounds: self.auto_remove_out_of_bounds,
+            paused: self.paused,
+            time_scale: self.time_scale,
+            substeps: self.substeps,
+            fixed_step: self.fixed_step,
+            bodies: self.bodies.clone(),
+            joints: self.joints.clone(),
+            fields: self.fields.clone(),
+            particle_systems: self.particle_systems.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, snap: &WorldSnapshot) -> Result<(), String> {
+        for (expected, body) in snap.bodies.iter().enumerate() {
+            if body.id != expected + 1 {
+                return Err("snapshot body ids must be sequential".into());
+            }
+        }
+        for (expected, joint) in snap.joints.iter().enumerate() {
+            if joint.id != expected + 1 {
+                return Err("snapshot joint ids must be sequential".into());
+            }
+        }
+        for (expected, field) in snap.fields.iter().enumerate() {
+            if field.id != expected + 1 {
+                return Err("snapshot field ids must be sequential".into());
+            }
+        }
+        self.clear();
+        self.gravity = snap.gravity;
+        self.sleep_enabled = snap.sleep_enabled;
+        self.breakdown = snap.breakdown;
+        self.max_bodies = snap.max_bodies;
+        self.max_particles = snap.max_particles;
+        self.max_effects = snap.max_effects;
+        self.bounds = snap.bounds;
+        self.auto_remove_out_of_bounds = snap.auto_remove_out_of_bounds;
+        self.paused = snap.paused;
+        self.time_scale = snap.time_scale;
+        self.substeps = snap.substeps;
+        self.fixed_step = snap.fixed_step;
+        self.accumulator = 0.0;
+        for body in &snap.bodies {
+            if body.used {
+                if self.add_body(body.clone()).is_none() {
+                    return Err("snapshot body could not be restored".into());
+                }
+            } else {
+                self.bodies.push(Body {
+                    id: body.id,
+                    ..Body::default()
+                });
+            }
+        }
+        for joint in &snap.joints {
+            if joint.used {
+                if self.add_joint(*joint).is_none() {
+                    return Err("snapshot joint could not be restored".into());
+                }
+            } else {
+                self.joints.push(Joint {
+                    id: joint.id,
+                    ..Joint::default()
+                });
+            }
+        }
+        for field in &snap.fields {
+            if field.used {
+                if self.add_field(*field).is_none() {
+                    return Err("snapshot field could not be restored".into());
+                }
+            } else {
+                self.fields.push(Field {
+                    id: field.id,
+                    ..Field::default()
+                });
+            }
+        }
+        self.particle_systems = snap.particle_systems.clone();
+        for (index, system) in self.particle_systems.iter_mut().enumerate() {
+            system.id = index + 1;
+            system.used = true;
+        }
+        self.queries_dirty = true;
+        Ok(())
+    }
+
+    pub fn clone_body(&mut self, id: usize, offset: Vec2) -> Option<usize> {
+        let mut body = self.body(id)?.clone();
+        body.id = 0;
+        body.used = false;
+        body.x += offset.x;
+        body.y += offset.y;
+        self.add_body(body)
+    }
+
+    pub fn register_layer(&mut self, name: &str, slot: Option<u32>) -> Option<u32> {
+        if let Some(&mask) = self.layers.get(name) {
+            return Some(mask);
+        }
+        let slot = match slot {
+            Some(slot) if (1..=32).contains(&slot) => slot,
+            None => {
+                let mut used = 0u32;
+                for &mask in self.layers.values() {
+                    used |= mask;
+                }
+                (0..32).find(|index| used & (1u32 << index) == 0)? + 1
+            }
+            _ => return None,
+        };
+        let mask = 1u32 << (slot - 1);
+        if self.layers.values().any(|&existing| existing == mask) {
+            return None;
+        }
+        self.layers.insert(name.to_string(), mask);
+        Some(mask)
+    }
+
+    pub fn layer_mask(&self, expression: &str) -> Option<u32> {
+        fn parse_and(input: &str, layers: &HashMap<String, u32>) -> Option<u32> {
+            let mut value = u32::MAX;
+            for part in input.split('&') {
+                value &= parse_factor(part.trim(), layers)?;
+            }
+            Some(value)
+        }
+        fn parse_factor(input: &str, layers: &HashMap<String, u32>) -> Option<u32> {
+            if let Some(rest) = input.strip_prefix('~').or_else(|| input.strip_prefix('!')) {
+                return Some(!parse_factor(rest.trim(), layers)?);
+            }
+            if let Some(rest) = input
+                .strip_prefix("0x")
+                .or_else(|| input.strip_prefix("0X"))
+            {
+                return u32::from_str_radix(rest, 16).ok();
+            }
+            if let Ok(number) = input.parse::<u32>() {
+                return Some(number);
+            }
+            layers.get(input).copied()
+        }
+        let mut value = 0u32;
+        for term in expression.split('|') {
+            value |= parse_and(term.trim(), &self.layers)?;
+        }
+        Some(value)
+    }
+
+    pub fn layer_names(&self) -> Vec<(String, u32)> {
+        let mut result: Vec<_> = self
+            .layers
+            .iter()
+            .map(|(name, &mask)| (name.clone(), mask))
+            .collect();
+        result.sort_by_key(|(_, mask)| *mask);
+        result
+    }
+
+    pub fn shape_cast(
+        &mut self,
+        shape: QueryShape,
+        origin: Vec2,
+        end: Vec2,
+        category: u32,
+        mask: u32,
+    ) -> Option<RayHit> {
+        let delta = Vec2::new(end.x - origin.x, end.y - origin.y);
+        let ray_length = length(delta);
+        let dir = normalize(delta)?;
+        self.refresh_queries();
+        let filter = QueryFilter::new().groups(interaction_groups(category, mask));
+        let dispatcher = self.narrow_phase.query_dispatcher();
+        let pipeline = self.broad_phase.as_query_pipeline(
+            dispatcher,
+            &self.rigid_bodies,
+            &self.colliders,
+            filter,
+        );
+        let velocity = vector(Vec2::new(dir.x * ray_length, dir.y * ray_length));
+        let options = ShapeCastOptions {
+            max_time_of_impact: 1.0,
+            target_distance: 0.0,
+            stop_at_penetration: false,
+            compute_impact_geometry_on_penetration: false,
+        };
+        let (collider, hit, angle) = match shape {
+            QueryShape::Point => return self.raycast(origin, end, category, mask),
+            QueryShape::Circle { radius } => {
+                if !radius.is_finite() || radius <= 0.0 {
+                    return None;
+                }
+                let pose = Pose::new(vector(origin), 0.0);
+                let ball = Ball::new(radius as f32);
+                let (collider, hit) = pipeline.cast_shape(&pose, velocity, &ball, options)?;
+                (collider, hit, 0.0)
+            }
+            QueryShape::Box {
+                width,
+                height,
+                angle,
+            } => {
+                if !width.is_finite()
+                    || !height.is_finite()
+                    || !angle.is_finite()
+                    || width <= 0.0
+                    || height <= 0.0
+                {
+                    return None;
+                }
+                let pose = Pose::new(vector(origin), angle as f32);
+                let cuboid = Cuboid::new(Vector::new(width as f32 * 0.5, height as f32 * 0.5));
+                let (collider, hit) = pipeline.cast_shape(&pose, velocity, &cuboid, options)?;
+                (collider, hit, angle)
+            }
+        };
+        let id = self.body_id_for_collider(collider)?;
+        let mut nx = hit.normal1.x as f64;
+        let mut ny = hit.normal1.y as f64;
+        if nx * dir.x + ny * dir.y > 0.0 {
+            nx = -nx;
+            ny = -ny;
+        }
+        let toi = hit.time_of_impact as f64;
+        let (px, py) = if angle != 0.0 {
+            let c = (-angle).cos();
+            let s = (-angle).sin();
+            let lx = hit.witness2.x as f64;
+            let ly = hit.witness2.y as f64;
+            (
+                origin.x + dir.x * ray_length * toi + lx * c - ly * s,
+                origin.y + dir.y * ray_length * toi + lx * s + ly * c,
+            )
+        } else {
+            (
+                origin.x + dir.x * ray_length * toi,
+                origin.y + dir.y * ray_length * toi,
+            )
+        };
+        Some(RayHit {
+            id,
+            x: px,
+            y: py,
+            nx,
+            ny,
+            t: toi,
+        })
+    }
+
+    pub fn overlap_shape(
+        &mut self,
+        shape: QueryShape,
+        center: Vec2,
+        category: u32,
+        mask: u32,
+    ) -> Vec<usize> {
+        match shape {
+            QueryShape::Point => self.query_point(center, category, mask),
+            QueryShape::Circle { radius } => self.query_circle(center, radius, category, mask),
+            QueryShape::Box {
+                width,
+                height,
+                angle,
+            } => self.query_box(center, width, height, angle, category, mask),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4973,5 +5437,151 @@ mod tests {
         world.step(1.0 / 60.0);
         assert!(world.particle_systems[1].particles[0].temperature > 20.0);
         assert!(world.particle_systems[0].particles[0].wetness > 0.0);
+    }
+
+    #[test]
+    fn contact_events_and_step_controls() {
+        let mut world = World::default();
+        let a = Body {
+            used: true,
+            radius: 10.0,
+            x: 0.0,
+            ..Default::default()
+        };
+        let b = Body {
+            used: true,
+            radius: 10.0,
+            x: 5.0,
+            ..Default::default()
+        };
+        let id_a = world.add_body(a).unwrap();
+        let id_b = world.add_body(b).unwrap();
+
+        world.step(1.0 / 60.0);
+        assert_eq!(world.contact_events.len(), 1);
+        assert_eq!(world.contact_events[0].kind, ContactEventKind::Started);
+        assert_eq!(world.contact_events[0].a, id_a);
+        assert_eq!(world.contact_events[0].b, id_b);
+        world.step(1.0 / 60.0);
+        assert!(world.contact_events.is_empty());
+
+        assert!(world.set_position(id_b, 100.0, 0.0, 0.0));
+        world.step(1.0 / 60.0);
+        assert_eq!(world.contact_events.len(), 1);
+        assert_eq!(world.contact_events[0].kind, ContactEventKind::Ended);
+
+        assert!(world.set_paused(true));
+        assert_eq!(world.step(1.0 / 60.0), 0);
+        assert!(!world.set_paused(false));
+        assert_eq!(world.set_time_scale(0.0), Some(0.0));
+        world.step(1.0 / 60.0);
+        assert!(world.prev_contacts.is_empty());
+        assert_eq!(world.set_time_scale(2.0), Some(2.0));
+        assert_eq!(world.set_substeps(3), 3);
+        assert_eq!(world.set_fixed_step(Some(1.0 / 60.0)), Some(1.0 / 60.0));
+        world.step(1.0 / 60.0);
+        assert!(world.accumulator >= 0.0);
+        assert_eq!(world.set_fixed_step(None), None);
+        assert_eq!(world.set_fixed_step(Some(5.0)), None);
+    }
+
+    #[test]
+    fn snapshot_restore_and_clone_body() {
+        let mut world = World {
+            gravity: Vec2::new(10.0, -20.0),
+            ..Default::default()
+        };
+        world.set_paused(true);
+        world.set_time_scale(1.5);
+        world.set_substeps(2);
+        world.set_fixed_step(Some(1.0 / 60.0));
+        world.bounds = Some((-100.0, -100.0, 100.0, 100.0));
+        world.auto_remove_out_of_bounds = true;
+        world.set_limits(10, 20, 30);
+
+        let a = Body {
+            used: true,
+            radius: 10.0,
+            x: 15.0,
+            temperature: 42.0,
+            ..Default::default()
+        };
+        let id = world.add_body(a).unwrap();
+        let snap = world.snapshot();
+        let clone = world.clone_body(id, Vec2::new(50.0, -5.0)).unwrap();
+        assert_eq!(world.body(clone).unwrap().x, 65.0);
+        assert_eq!(world.body(clone).unwrap().y, -5.0);
+        assert_eq!(world.body(clone).unwrap().temperature, 42.0);
+
+        world.clear();
+        world.gravity = Vec2::new(0.0, 0.0);
+        assert_eq!(world.body_count(), 0);
+        world.restore(&snap).unwrap();
+        assert_eq!(world.body_count(), 1);
+        assert_eq!(world.body(id).unwrap().x, 15.0);
+        assert_eq!(world.gravity, Vec2::new(10.0, -20.0));
+        assert!(world.paused);
+        assert_eq!(world.time_scale, 1.5);
+        assert_eq!(world.substeps, 2);
+        assert_eq!(world.fixed_step, Some(1.0 / 60.0));
+        assert_eq!(world.bounds, Some((-100.0, -100.0, 100.0, 100.0)));
+        assert_eq!(world.max_bodies, 10);
+        assert_eq!(world.max_particles, 20);
+        assert_eq!(world.max_effects, 30);
+
+        let mut bad = snap.clone();
+        bad.bodies[0].id = 5;
+        assert!(world.restore(&bad).is_err());
+    }
+
+    #[test]
+    fn layer_expressions_and_shape_queries() {
+        let mut world = World::default();
+        assert_eq!(world.register_layer("player", None), Some(1));
+        assert_eq!(world.register_layer("enemy", None), Some(2));
+        assert_eq!(world.register_layer("pickup", Some(4)), Some(8));
+        assert_eq!(world.register_layer("pickup", None), Some(8));
+        assert_eq!(world.register_layer("bad", Some(0)), None);
+        assert_eq!(world.layer_mask("player|enemy"), Some(3));
+        assert_eq!(world.layer_mask("player&~enemy"), Some(1));
+        assert_eq!(world.layer_mask("0x8"), Some(8));
+        assert_eq!(world.layer_mask("unknown"), None);
+        assert_eq!(world.layer_names().len(), 3);
+
+        let target = Body {
+            used: true,
+            shape: ShapeKind::Box,
+            half_w: 10.0,
+            half_h: 10.0,
+            x: 60.0,
+            category: world.layer_mask("enemy").unwrap(),
+            ..Default::default()
+        };
+        let id = world.add_body(target).unwrap();
+        assert_eq!(
+            world.overlap_shape(QueryShape::Point, Vec2::new(60.0, 0.0), u32::MAX, 2),
+            vec![id]
+        );
+        assert!(
+            world
+                .overlap_shape(
+                    QueryShape::Circle { radius: 6.0 },
+                    Vec2::new(40.0, 0.0),
+                    u32::MAX,
+                    2
+                )
+                .is_empty()
+        );
+        let hit = world
+            .shape_cast(
+                QueryShape::Circle { radius: 5.0 },
+                Vec2::new(0.0, 0.0),
+                Vec2::new(100.0, 0.0),
+                u32::MAX,
+                2,
+            )
+            .unwrap();
+        assert_eq!(hit.id, id);
+        assert!(hit.x > 40.0 && hit.x < 60.0);
     }
 }

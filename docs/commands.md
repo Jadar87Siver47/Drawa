@@ -598,6 +598,25 @@ end)
 Callback вызывается при `step`, поэтому не вызывайте его повторно без необходимости: обработка
 контактов из callback и из таблицы за один шаг может продублировать действие игры.
 
+Контактные события и отложенные мутации:
+
+```lua
+draw.physics.onContactStart(function(a, b, x, y, nx, ny, sensor)
+    if a:alive() and b:alive() then
+        draw.physics.defer(function() a:applyImpulse(0, -20) end)
+    end
+end)
+draw.physics.onContactEnd(function(a, b, x, y, nx, ny, sensor) end)
+draw.physics.onSensor(function(a, b, x, y, nx, ny, sensor) end)
+-- Или разбор списка после step:
+for _, event in ipairs(draw.physics.contactEvents()) do
+    -- event.kind == "start" | "end"
+end
+```
+
+`defer(fn)` выполняется после завершения шага Rapier: из контактных колбэков можно безопасно
+удалять и создавать тела.
+
 `step` возвращает **число** контактов, а `draw.physics.contacts()` — таблицу контактов.
 `dt` ограничивается сверху `1/30` секунды; передавайте рассчитанный шаг явно. Для точной
 симуляции при разной частоте кадров используйте фиксированный шаг и аккумулятор.
@@ -616,8 +635,15 @@ Callback вызывается при `step`, поэтому не вызывай�
 | `body:friction([v])` / `body:restitution([v])` | Трение и упругость collider без пересоздания тела. |
 | `body:sensor([enabled])` | Включить / выключить sensor. |
 | `body:id()` / `body:alive()` / `body:remove()` | Получить id, проверить существование, удалить тело. |
+| `body:clone([dx, dy])` | Создать копию тела со смещением. |
 | `body:draw([color])` / `draw.physics.draw([color])` | Нарисовать одно тело / все тела. |
 | `draw.physics.callback(fn)` | Вызывать функцию при контактах; `nil` отключает callback. |
+| `draw.physics.onContactStart(fn)` / `onContactEnd(fn)` / `onSensor(fn)` | События начала/окончания контакта и сенсора; `nil` отключает. |
+| `draw.physics.defer(fn)` | Отложить мутации до конца шага Rapier. |
+| `draw.physics.pause([bool])` / `timeScale([scale])` / `substeps([n])` / `fixedStep([dt|false])` / `accumulator()` | Управление временем и шагом симуляции. |
+| `draw.physics.save()` / `load(snapshot)` | Снимок мира и восстановление после `clear()`/`reset()`. |
+| `draw.physics.layer(name[, slot])` / `layers()` | Именованные слои коллизий. |
+| `draw.physics.shapeCast(shape, x1, y1, x2, y2[, cat[, mask]])` / `overlap(shape, x, y[, cat[, mask]])` | Проверка промата и перекрытия фигуры (`"point"`, `{shape="circle", radius}`, `{shape="box", width, height[, angle]}`); `cat`/`mask` принимают выражения слоёв. |
 | `draw.physics.raycast(x1, y1, x2, y2, [category], [mask])` | Найти первое пересечение луча с телом; возвращает тело и данные попадания либо `nil`. |
 | `draw.physics.joint(kind, a, b, [options])` | Соединить два тела; тип `"distance"`, `"spring"`, `"pin"`, `"prismatic"`, `"pinSlot"`, `"rope"`, `"weld"` или `"motor"`. `stiffness`/`damping` поддерживаются для `spring`, `distance`, `rope`, а для `pin`/`prismatic`/`pinSlot` доступен `damping` мотора; для остальных типов эти опции отклоняются. |
 | `draw.physics.jointRemove(id)` / `draw.physics.clear()` | Удалить соединение / очистить мир (`clear` сохраняет гравитацию, автосон и `breakdown`). |
